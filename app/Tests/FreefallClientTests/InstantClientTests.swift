@@ -204,6 +204,40 @@ import Testing
         }
     }
 
+    /// Status ticks must leave a pending launch for the next input command.
+    /// Count lookups so the regression doesn't depend on machine speed.
+    @Test func reportingStateLeavesTheLaunchForTheNextKey() throws {
+        let e = Executor(mode: .background, poster: RecordingPoster())
+        let path = "/Fixture/Browser.app"
+        e.resolveOpen = { _ in .app(path: path) }
+        e.performOpen = { _, _ in nil }
+        e.launchWait = 0
+        var lookups = 0
+        var running: pid_t?
+        e.runningPID = { _ in
+            lookups += 1
+            return running
+        }
+        try #require(e.execute(.open(target: "Browser"), mapping: nil).ok)
+        try #require(lookups == 1 && e.launchingPath == path)
+        func report() -> String? {
+            ClientSession.reportedBundle("fixture.front", frontPID: 4343,
+                                         keysPID: e.targetPID(at: nil, waitForLaunch: false))
+        }
+        #expect(report() == nil)
+        #expect(lookups == 1)
+        // A missed key lookup keeps the path, even if the app appears before the next report.
+        #expect(e.targetPID(at: nil) == nil)
+        #expect(lookups == 2 && e.launchingPath == path && e.lastPID == nil)
+        running = 4343
+        #expect(report() == nil)
+        #expect(lookups == 2 && e.launchingPath == path && e.lastPID == nil)
+        #expect(e.targetPID(at: nil) == 4343)
+        #expect(lookups == 3 && e.launchingPath == nil && e.lastPID == 4343)
+        #expect(report() == "fixture.front")
+        #expect(lookups == 3 && e.postedCount == 0)
+    }
+
     /// Public benchmark: "open calculator and add 2 and 2" typed into Finder.
     /// In Background, `open` launched Calculator without bringing it forward,
     /// and NSWorkspace's running list (updated on the main run loop) did not
