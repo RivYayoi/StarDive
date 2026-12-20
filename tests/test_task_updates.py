@@ -171,7 +171,7 @@ def test_live_reports_the_outcome_of_a_delegated_task(monkeypatch, verb, outcome
             if outcome is None:
                 # The client reactivates the task before the old watcher wakes up.
                 s.job.add_done_callback(lambda _: s.tasks.activate(key))
-            await asyncio.gather(s.job, *agent.tasks)
+            await asyncio.gather(s.job, *agent.delegates)
 
             expected = await s.call("task_status", id=key)
             assert expected["outcome"] == outcome
