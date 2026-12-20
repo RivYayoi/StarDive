@@ -426,6 +426,8 @@ class Session:
         self.ax_windows = []  # target window rects from the last ax.result, frame px
         self.ax_frame = None  # [w, h] of the frame those rects belong to
         self.elements = ElementStore()  # accessibility element tables (ax.elements)
+        self._first_table_wait_used = False
+        self._observe_epoch = 0
         # Acting modes: earlier tasks and how they ended, oldest first, so
         # "make it bigger" or "go back to the game" means something. Part of
         # the user's Memory: kept only while memory is on (memory.set with
@@ -2298,6 +2300,7 @@ class Session:
     async def stop(self, notify=True):
         async with self._stop_lock:
             self.stopping = True
+            self._observe_epoch += 1
             if self.display_inbox:
                 self.display_inbox.clear()
             try:
@@ -2443,7 +2446,26 @@ class Session:
                 # with no target app reports no key, not an empty list an
                 # agent could read as "this app has no controls" (#1685).
                 if self.target_app and not self.local:
-                    table = await self.elements.wait_for(f.seq, f.width, f.height)
+                    # The client sends the JPEG before it reads the first table.
+                    # Use the existing timeout once if that table never arrives.
+                    scope = self.target_app, self.capture_mode, self._observe_epoch
+                    first = (
+                        self.elements.received == 0
+                        and not self._first_table_wait_used
+                        and self.private_capture
+                        and "ax.elements" in self.capabilities
+                    )
+                    table = await self.elements.wait_for(f.seq, f.width, f.height, wait_first=first)
+                    if self.frame_hold(f) is not None:
+                        raise ValueError(self.held_message())
+                    # Stop can finish and another reader can clear fresh_after while we wait.
+                    if self._closed or scope != (self.target_app, self.capture_mode, self._observe_epoch):
+                        raise ValueError("capture changed during observation")
+                    if first:
+                        self._first_table_wait_used = True
+                        # The first reply may already belong to another JPEG.
+                        if table is not None and table.frame_seq != f.seq:
+                            table = None
                     out["elements"] = table.lines() if table else []
                 return out
             case "tasks":
