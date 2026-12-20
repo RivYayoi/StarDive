@@ -322,6 +322,23 @@ class WireSink(Executor):
         self.releasing = lambda: False
         self.live_action = None
 
+    def sync_held(self) -> None:
+        """Mirror client.state for planning and cleanup. The gate reads the original report."""
+        self.held.keys.clear()
+        self.held.button = None
+        names = self.s.state.get("held")
+        if not isinstance(names, list):
+            return
+        for name in names:
+            if not isinstance(name, str):
+                continue
+            if name in ("mouse_left", "mouse_right", "mouse_middle"):
+                # HeldState tracks one button. Keep the first still down.
+                if self.held.button is None:
+                    self.held.button = name.removeprefix("mouse_")
+            elif key := normalize_key(name):
+                self.held.keys.append(key)
+
     async def execute(self, cmd, frame):
         s = self.s
         # Only a Background field write can use the proof. Even a refused line expires it.
@@ -645,7 +662,7 @@ class SessionBrain(Brain):
         if self.refuses_long_type(cmd, timing, assessment):
             return  # too long for Windows Drive: no command id, the model splits it next turn
         if not s.local:
-            self.executor.held.keys = list(s.state.get("held", []))
+            self.executor.sync_held()
         s.serial += 1
         s.cmd_id = f"c_{s.serial:012d}"
         # Where the line will act, so the overlay can fly there while the gate
