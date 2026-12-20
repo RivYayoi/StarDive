@@ -49,6 +49,68 @@ private func watchState(_ mic: FakeMic) -> AppState {
     return s
 }
 
+@MainActor @Test func liveUnconfirmedStepDoesNotReplaceTheReplyOrFollowAnotherSession() throws {
+    let state = watchState(FakeMic())
+    let s = try #require(state.session)
+    state.wire(s)
+    state.live = true
+    state.liveDetail = "Example · 1 fps"
+    state.showAnswer("Existing answer")
+
+    func prompt(_ id: String) {
+        s.events.confirmationShown(ConfirmRequest(confirmID: id, cmdID: "c1", summary: "Private sample", countdown: 3))
+    }
+    prompt("old")
+    prompt("new")
+    s.events.confirmationAnswered("old", false)
+    #expect(state.liveConfirmationNote == nil)
+    s.events.confirmationAnswered("new", false)
+    #expect(state.liveConfirmationNote == tr("上一步未获确认", "Step not confirmed"))
+    #expect(state.answer == "Existing answer" && !state.answerIsProblem)
+    #expect(state.liveDetail == "Example · 1 fps" && state.tasks.isEmpty)
+    state.label = .waiting
+    #expect(state.liveConfirmationNote == nil)
+    state.label = .listening
+    #expect(state.liveConfirmationNote != nil)
+    prompt("next")
+    #expect(state.liveConfirmationNote == nil)
+    s.events.confirmationAnswered("next", true)
+    s.events.confirmationAnswered("new", false)
+    #expect(state.liveConfirmationNote == nil)
+
+    prompt("gone")
+    let replacement = ClientSession(config: SessionConfig())
+    state.session = replacement
+    state.wire(replacement)
+    s.events.confirmationAnswered("gone", false)
+    #expect(state.liveConfirmationNote == nil)
+}
+
+@MainActor @Test func liveUnconfirmedStepOnlyLastsForTheCurrentVoiceTurn() throws {
+    let state = watchState(FakeMic())
+    let s = try #require(state.session)
+    state.wire(s)
+    func miss() {
+        s.events.confirmationShown(ConfirmRequest(confirmID: "p", cmdID: "c1", summary: "Example", countdown: 3))
+        s.events.confirmationAnswered("p", false)
+    }
+    miss()
+    #expect(state.liveConfirmationNote == nil)
+    state.live = true
+    miss()
+    #expect(state.liveConfirmationNote != nil)
+    let activity = try JSONDecoder().decode(LiveActivity.self, from: Data(#"{"who":"user","active":true}"#.utf8))
+    s.events.liveActivity(activity)
+    #expect(state.liveConfirmationNote == nil)
+    miss()
+    state.endLive(notify: false)
+    state.live = true
+    #expect(state.liveConfirmationNote == nil)
+    state.showProblem("Existing problem")
+    miss()
+    #expect(state.liveConfirmationNote == nil && state.answer == "Existing problem")
+}
+
 // MARK: - Pure watchdog
 
 @Test func watchWarnsOnceAfterNoAudioAndRecoversWhenAudioReturns() {

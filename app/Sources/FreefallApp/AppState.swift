@@ -489,6 +489,15 @@ final class AppState: ObservableObject {
         didSet { session?.confirmCountdown = confirmationWait }
     }
     @Published var liveDetail: String?
+    // Ephemeral feedback for Live actions without a task in Recent. Never retain the prompt text.
+    private enum LiveConfirmation: Equatable { case pending(String), unconfirmed }
+    @Published private var liveConfirmation: LiveConfirmation?
+
+    var liveConfirmationNote: String? {
+        guard live, status == .connected, current == nil, !answerIsProblem,
+              label == .idle || label == .listening, liveConfirmation == .unconfirmed else { return nil }
+        return tr("上一步未获确认", "Step not confirmed")
+    }
     let speechModels = SpeechModels()
     /// The model that transcribes on this Mac (LocalSpeechModel id); "" = in the cloud.
     @Published var speechModel: String {
@@ -1470,6 +1479,7 @@ final class AppState: ObservableObject {
     /// What the app does with a session's events. Separate from opening it,
     /// so tests can drive a session that never connects anywhere.
     func wire(_ s: ClientSession) {
+        liveConfirmation = nil
         s.confirmCountdown = confirmationWait
         s.events.connected = { [weak self, weak s] created in
             guard let self, let s, self.session === s else { return }
@@ -1616,7 +1626,9 @@ final class AppState: ObservableObject {
             partialReply = line.final == true ? nil : self.answer
         }
         s.events.liveActivity = { [weak self, weak s] activity in
-            guard let self, let s, self.session === s, self.live, self.usesSeedModel else { return }
+            guard let self, let s, self.session === s, self.live else { return }
+            if activity.who == "user", activity.active, self.liveConfirmation == .unconfirmed { self.liveConfirmation = nil }
+            guard self.usesSeedModel else { return }
             if self.usesSeedRealtime && activity.who == "agent" {
                 if activity.interrupted == true, let partialReply, self.answer == partialReply, !self.answerIsProblem {
                     self.answer = nil
@@ -1654,10 +1666,17 @@ final class AppState: ObservableObject {
         var pending: HistoryDecision?
         s.events.confirmationShown = { [weak self, weak s] request in
             guard let self, let s, self.session === s else { return }
+            let direct = self.live && self.status == .connected && self.current == nil
+                && (s.config.mode == .background || s.config.mode == .drive)
+            self.liveConfirmation = direct ? .pending(request.confirm_id) : nil
             pending = HistoryDecision(request, session: self.brainSession, tasks: self.tasks)
         }
         s.events.confirmationAnswered = { [weak self, weak s] id, approved in
-            guard let self, let s, self.session === s, pending?.id == id else { return }
+            guard let self, let s, self.session === s else { return }
+            if self.liveConfirmation == .pending(id) {
+                self.liveConfirmation = !approved && self.live && self.current == nil ? .unconfirmed : nil
+            }
+            guard pending?.id == id else { return }
             defer { pending = nil }
             if pending?.resolve(approved, session: self.brainSession, tasks: &self.tasks) == true {
                 HistoryStore.shared.save(self.tasks, session: self.brainSession)
@@ -2292,6 +2311,7 @@ final class AppState: ObservableObject {
         guard live else { return }
         live = false
         liveDetail = nil
+        liveConfirmation = nil
         mic.stop()
         endAudioCapture()
         if notify { session?.stopLive() }
@@ -2488,6 +2508,7 @@ final class AppState: ObservableObject {
     // MARK: - Task bookkeeping
 
     func taskUpdated(_ t: TaskUpdated) {
+        if t.state == "active", liveConfirmation != nil { liveConfirmation = nil }
         let key = TaskBook.run(session: brainSession, task: t.task_id)
         let wasCurrent = current?.run == key
         if t.state == "active" && !wasCurrent {
