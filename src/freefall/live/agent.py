@@ -1,5 +1,5 @@
 """The always-on live session: one realtime model hears the user and watches
-the screen; its function calls become SeedDive line commands.
+the screen; its function calls become StarDive line commands.
 
     mic PCM ──────────────┐
     screen frames (≤fps) ─┼─> LiveBackend (Gemini Live / OpenAI Realtime / Qwen)
@@ -35,15 +35,15 @@ from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Ambiguous, Found, Resolver
 
-LIVE_PROMPT = f"""You are SeedDive, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+LIVE_PROMPT = f"""You are StarDive, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
 Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
 
 Tools:
-- act(lines): run SeedDive command lines in order, one per item:
+- act(lines): run StarDive command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
-  @"target" is a short description of a visible element ("search field", "Search button", "second result"); SeedDive locates it. A ref from find (@t1) also works. Never write pixel coordinates.
+  @"target" is a short description of a visible element ("search field", "Search button", "second result"); StarDive locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
@@ -69,7 +69,7 @@ HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
 TOOLS = [
     ToolSpec(
         "act",
-        'Run SeedDive command lines in order (click @"target", type "text", press KEY, scroll, wait). Use @"description" or a find ref instead of coordinates.',
+        'Run StarDive command lines in order (click @"target", type "text", press KEY, scroll, wait). Use @"description" or a find ref instead of coordinates.',
         {
             "type": "object",
             "properties": {
@@ -354,14 +354,15 @@ class LiveAgent:
         self.closed = True
         job = self._delegated_job
         pending = self.cancel_tools()
+        # Stop both media pumps before waiting on any delegated operation.
+        # A provider disconnect may initiate shutdown from the event task itself.
+        others = [t for t in self.loops if t is not asyncio.current_task()]
+        for t in others:
+            t.cancel()
         if job is not None and not job.done() and job is self.s.job and self.s.live in (None, self):
             await self.s.stop(notify=False)
         if getattr(self.backend, "wait_for_delegate", False) is True:
             await asyncio.gather(*pending, return_exceptions=True)
-        # A provider disconnect initiates shutdown from the event loop task itself.
-        others = [t for t in self.loops if t is not asyncio.current_task()]
-        for t in others:
-            t.cancel()
         await asyncio.gather(*others, return_exceptions=True)
         await self.backend.close()
 
@@ -577,18 +578,22 @@ class LiveAgent:
                     await self._barge_in()
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
-            if getattr(self.backend, "cancel_on_interrupt", False) is True:
+            cancel = getattr(self.backend, "cancel_on_interrupt", False) is True
+            if cancel:
                 self.refs.clear()
                 job = self._delegated_job
                 pending = self.cancel_tools()
-                if job is not None and job is s.job and not job.done():
-                    await s.stop(notify=False)
-                await asyncio.gather(*pending, return_exceptions=True)
-            # Discard the partial reply before either turn_complete or the next reply arrives.
+            # Flush the speaker before waiting for a tool or planner to unwind.
             self.agent_text = ""
             self.playing_until = NOT_PLAYING
             self.metrics.interrupts += 1
-            await s.emit("live.activity", who="agent", active=False, interrupted=True)
+            try:
+                await s.emit("live.activity", who="agent", active=False, interrupted=True)
+            finally:
+                if cancel:
+                    if job is not None and job is s.job and not job.done():
+                        await s.stop(notify=False)
+                    await asyncio.gather(*pending, return_exceptions=True)
         elif ev.kind == "turn_complete":
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
@@ -630,17 +635,20 @@ class LiveAgent:
         await s.stop()
 
     # ------------------------------------------------------------------- tools
-    async def _tool(self, ev: LiveEvent) -> None:
-        t0 = self.s.clock.now()
-        self.last_tool_t = t0
-        handler = {
+    def _tool_handler(self, name: str):
+        return {
             "act": self.tool_act,
             "find": self.tool_find,
             "check": self.tool_check,
             "say": self.tool_say,
             "task": self.tool_task,
             "draw": self.tool_draw,
-        }.get(ev.name)
+        }.get(name)
+
+    async def _tool(self, ev: LiveEvent) -> None:
+        t0 = self.s.clock.now()
+        self.last_tool_t = t0
+        handler = self._tool_handler(ev.name)
         try:
             result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
         except asyncio.CancelledError:
@@ -969,7 +977,7 @@ class LiveAgent:
             return
         note = (d.get("notes") or [""])[-1]
         ending = "needs user input" if d["outcome"] == "needs_input" else f"ended ({d['state']})"
-        await self.backend.send_text(f"[SeedDive note] Delegated task #{task_id} {ending}: {note}"[:500])
+        await self.backend.send_text(f"[StarDive note] Delegated task #{task_id} {ending}: {note}"[:500])
 
     # ----------------------------------------------------------------- report
     def summary(self) -> dict[str, Any]:

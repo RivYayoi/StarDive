@@ -3,6 +3,7 @@ import Foundation
 
 public enum Doubao {
     public static let key = "ARK_API_KEY"
+    public static let realtimeKey = "SEED_REALTIME_API_KEY"
     public static let name = "Doubao"
     public static let model = "coze-2-2-turbo-261215"
 }
@@ -71,6 +72,8 @@ public enum BrainLaunch {
                  defaultModel: "qwen3-vl:4b-instruct", keyHint: "Runs on this Mac with Ollama, no key needed"),
         Provider(name: ChatGPTPlan.providerName, vendor: "chatgpt", keyAccount: nil,
                  defaultModel: "default", keyHint: "Uses your own Codex CLI (codex login), no API key"),
+        Provider(name: RaixisAccount.providerName, vendor: "raixis", keyAccount: nil,
+                 defaultModel: RaixisAccount.defaultModel, keyHint: "Sign in with your Raixis account (raixis.com)"),
         Provider(name: "Demo", vendor: "fake", keyAccount: nil,
                  defaultModel: "demo", keyHint: "A scripted model for a first look: no key, no network"),
     ]
@@ -82,11 +85,11 @@ public enum BrainLaunch {
     }
 
     /// Every Keychain account the app can store (Settings > Models > API keys).
-    public static var keyAccounts: [String] { providers.compactMap(\.keyAccount) }
+    public static var keyAccounts: [String] { providers.compactMap(\.keyAccount) + [Doubao.realtimeKey] }
 
     /// Keychain accounts exposed in Settings > Models > API keys for `edition`.
     public static func keyAccounts(for edition: AppEdition) -> [String] {
-        providers(for: edition).compactMap(\.keyAccount)
+        providers(for: edition).compactMap(\.keyAccount) + [Doubao.realtimeKey]
     }
 
     /// The accounts handed to the brain the app starts: the selected
@@ -97,7 +100,9 @@ public enum BrainLaunch {
     public static func brainKeyAccounts(provider name: String, liveProvider: String,
                                         edition: AppEdition = .openSource) -> [String] {
         let selected = provider(named: name, edition: edition)
+        if selected.vendor == "raixis" { return [] }
         if selected.vendor == "bailian" { return [Bailian.key] }
+        if selected.vendor == "ark", liveProvider == LiveProviders.seedRealtime { return [Doubao.key, Doubao.realtimeKey] }
         if selected.vendor == "ark", LiveProviders.isDoubao(liveProvider) { return [Doubao.key] }
         let liveVendor = liveProvider.split(separator: ":").first.map { $0.lowercased() } ?? ""
         let liveKeyMap: [String: String] = edition.supportsOpenAI
@@ -118,7 +123,11 @@ public enum BrainLaunch {
     /// and every Keychain account name, in any case (public #1220).
     static func isInheritedAPIKeyEnv(_ name: String) -> Bool {
         let upper = name.uppercased()
-        return upper.hasSuffix("_API_KEY") || keyAccounts.contains(upper)
+        return upper.hasSuffix("_API_KEY")
+            || keyAccounts.contains(upper)
+            || upper == "RAIXIS_ACCESS_TOKEN"
+            || upper.hasPrefix("STARDIVE_RAIXIS_")
+            || upper.hasPrefix("SEEDDIVE_RAIXIS_")
     }
 
     /// Environment for the brain the app starts: the app's own environment
@@ -135,12 +144,12 @@ public enum BrainLaunch {
                                         extraEnv: [String: String] = [:]) -> [String: String] {
         var env = base.filter { !isInheritedAPIKeyEnv($0.key) }
         env.removeValue(forKey: ownerTokenEnv)  // only the token made for this launch
-        if providerSpec.hasPrefix("bailian:") || providerSpec.hasPrefix("ark:") {
+        if providerSpec.hasPrefix("bailian:") || providerSpec.hasPrefix("ark:") || providerSpec.hasPrefix("raixis:") {
             let allowed = ["HOME", "PATH", "SHELL", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"]
             env = env.filter { allowed.contains($0.key) }
             if providerSpec.hasPrefix("bailian:") { env["FREEFALL_BAILIAN_PLATFORM"] = "qianwen" }
         }
-        let given = keys.filter { !$0.value.isEmpty }
+        let given = providerSpec.hasPrefix("raixis:") ? [:] : keys.filter { !$0.value.isEmpty }
         for (k, v) in given { env[k] = v }
         for (k, v) in extraEnv where !v.isEmpty && !isInheritedAPIKeyEnv(k) && k != ownerTokenEnv {
             env[k] = v
@@ -186,21 +195,21 @@ public enum BrainLaunch {
     /// would start. That program gets no session.
     public static func foreignListenerNote(url: String) -> String {
         let place = localEndpoint(url).map { "port \($0.port)" } ?? "the brain's port"
-        return "A SeedDive brain this app did not start is using \(place), so SeedDive did not connect to it. "
+        return "A StarDive brain this app did not start is using \(place), so StarDive did not connect to it. "
             + "Quit that brain, or to use a brain you started yourself, turn off Start the brain automatically "
             + "in Settings > Brain."
     }
 
     /// The brain URL's port and the next `count` are all held by other programs.
     public static func portsTakenMessage(port: Int, count: Int) -> String {
-        "Port \(port) and the next \(count) are used by other programs (not a SeedDive brain), so SeedDive's brain "
+        "Port \(port) and the next \(count) are used by other programs (not a StarDive brain), so StarDive's brain "
             + "could not start. Quit one of them (to see which: lsof -nP -iTCP:\(port) -sTCP:LISTEN), "
             + "or set another port in Settings > Brain."
     }
 
     /// What the app says when auto-start is on but the brain it started is
     /// not there to prove itself; it opens no session then.
-    public static let ownBrainMissingNote = "The brain SeedDive started is not running, so SeedDive did not connect. Retry, "
+    public static let ownBrainMissingNote = "The brain StarDive started is not running, so StarDive did not connect. Retry, "
         + "or to use a brain you started yourself, turn off Start the brain automatically in Settings > Brain."
 
     /// Constant-time comparison of two proofs.
@@ -227,7 +236,7 @@ public enum BrainLaunch {
         let p = provider(named: name)
         var note = "Using the brain already running at \(brainURL)."
         if let account = p.keyAccount, keySaved {
-            note += " Your \(p.name) key is saved in SeedDive, but this brain was started outside the app and uses its own environment (\(account))."
+            note += " Your \(p.name) key is saved in StarDive, but this brain was started outside the app and uses its own environment (\(account))."
         }
         return note
     }
@@ -309,7 +318,7 @@ public enum BrainLaunch {
     /// another provider than the one selected now.
     public static func everyKeyAccount(stored: [String]) -> [String] {
         var out: [String] = []
-        let known = providers.compactMap(\.keyAccount) + ["GEMINI_API_KEY", "OPENAI_API_KEY"]
+        let known = keyAccounts + ["GEMINI_API_KEY", "OPENAI_API_KEY"]
         for a in known + stored where !a.isEmpty && !out.contains(a) { out.append(a) }
         return out
     }
@@ -327,14 +336,14 @@ public enum BrainLaunch {
 
     /// What to run once before the Local model works: the exact `ollama pull`
     /// for the model that will be used (the default when the field is empty).
-    /// SeedDive never downloads it, so the onboarding names the command.
+    /// StarDive never downloads it, so the onboarding names the command.
     public static func localPullHint(model: String) -> String {
         let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let local = provider(named: "Local")
         let name = m.isEmpty ? local.defaultModel : m
         let size = name == local.defaultModel ? " (a 3.3 GB download)" : ""
         return "Ollama on this Mac. No key, no cloud. Install Ollama, then run ollama pull \(name) once in "
-            + "Terminal\(size). SeedDive never downloads it for you."
+            + "Terminal\(size). StarDive never downloads it for you."
     }
 
     /// "OpenRouter" + "google/gemini-3.1-flash-lite" -> "openrouter:google/gemini-3.1-flash-lite".
@@ -383,11 +392,11 @@ public enum BrainLaunch {
     public struct Command: Equatable, Sendable {
         public var executable: String
         public var arguments: [String]
-        /// True for the brain shipped inside SeedDive.app (the DMG build).
+        /// True for the brain shipped inside StarDive.app (the DMG build).
         public var bundled = false
     }
 
-    /// The brain shipped inside SeedDive.app by scripts/build_dmg.sh: a
+    /// The brain shipped inside StarDive.app by scripts/build_dmg.sh: a
     /// relocatable CPython with the pinned brain in its site-packages.
     public static let bundledBrainDir = "Contents/Resources/brain"
     public static func bundledPython(bundlePath: String) -> String {
@@ -404,7 +413,7 @@ public enum BrainLaunch {
         case notInstalled
     }
 
-    /// The repo root when the app runs from `<root>/app/build/SeedDive.app`.
+    /// The repo root when the app runs from `<root>/app/build/StarDive.app`.
     public static func rootNextTo(bundlePath: String) -> String {
         URL(fileURLWithPath: bundlePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().path
@@ -474,7 +483,7 @@ public enum BrainLaunch {
                                  exists: exists)
     }
 
-    /// Any `seeddive-client` subcommand (Settings > Voice runs `speech-model`), with the
+    /// Any `stardive-client` subcommand (Settings > Voice runs `speech-model`), with the
     /// same Python as the brain: the one bundled in the app first.
     public static func tool(install: Install?, bundlePath: String, uvCandidates: [String], arguments: [String],
                             exists: (String) -> Bool) throws -> Command {
@@ -504,7 +513,7 @@ public enum BrainLaunch {
     }
 
     public static let notInstalledMessage =
-        "SeedDive could not find its brain. In the SeedDive folder, run: make app"
+        "StarDive could not find its brain. In the StarDive folder, run: make app"
 
     /// Turn the tail of the brain's log into one plain sentence. `bundled`:
     /// the brain shipped inside the app, so the fix is a fresh download, not
@@ -513,16 +522,16 @@ public enum BrainLaunch {
         let t = logTail
         if bundled && (t.contains("No module named") || t.contains("ModuleNotFoundError")
             || t.contains("Library not loaded") || t.contains("code signature")) {
-            return "SeedDive's built-in brain is damaged. Download SeedDive again and replace the app."
+            return "StarDive's built-in brain is damaged. Download StarDive again and replace the app."
         }
         if t.contains("No module named") || t.contains("ModuleNotFoundError") {
-            return "The brain's Python setup is incomplete. In the SeedDive folder, run: make app"
+            return "The brain's Python setup is incomplete. In the StarDive folder, run: make app"
         }
         if t.contains("already in use") || t.contains("Address already in use") || t.contains("Errno 48") {
             return "Port \(port) is taken by another program. Quit it, or change the brain URL in Settings."
         }
         if t.contains("must be private") {
-            return "The folder ~/.seeddive is shared with other users. Run: chmod 700 ~/.seeddive"
+            return "The folder ~/.stardive is shared with other users. Run: chmod 700 ~/.stardive"
         }
         if t.contains("requires a different Python") || t.contains("SyntaxError") {
             return "The brain needs Python 3.11 or newer. Run: make app"
@@ -531,6 +540,6 @@ public enum BrainLaunch {
         if let last, !last.isEmpty {
             return "The brain stopped: \(last.prefix(160))"
         }
-        return "The brain did not start. See ~/Library/Logs/SeedDive/brain.log"
+        return "The brain did not start. See ~/Library/Logs/StarDive/brain.log"
     }
 }

@@ -3,7 +3,7 @@
 A live backend is one persistent realtime session with a multimodal model:
 mic audio and screen frames go in continuously, and events come out (user and
 agent transcripts, agent audio, function calls, barge-in, usage). The
-`LiveAgent` (agent.py) turns function calls into SeedDive line commands.
+`LiveAgent` (agent.py) turns function calls into StarDive line commands.
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ class LiveEvent:
     """One thing that happened in the live session.
 
     kind: transcript_in | transcript_out | audio_out | tool_call | tool_cancel |
-          interrupted | activity | turn_complete | usage | error | closed
+          interrupted | activity | response_started | turn_complete | usage | error | closed
     """
 
     kind: str

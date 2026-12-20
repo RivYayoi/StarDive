@@ -6,6 +6,19 @@ import FreefallCore
 /// No screen capture or system permission prompt. Only exercise the failure callback.
 @MainActor
 @Suite struct CaptureStartTests {
+    @Test func screenChoiceOverridesPointerButNotAppCapture() {
+        var config = SessionConfig()
+        config.captureEnabled = false
+        config.captureMode = .screen
+        config.sharedDisplayID = 123456
+        #expect(ClientSession(config: config).configCapture().displayID == 123456)
+        config.captureMode = .app
+        config.capture.displayID = 7654
+        config.targetApp = "FixtureApp"
+        let options = ClientSession(config: config).configCapture()
+        #expect(options.displayID == 7654 && options.guardsFrames)
+    }
+
     @Test func reportsOneActionableErrorPerFailureAndAllowsRetry() {
         var config = SessionConfig()
         config.captureMode = .app
@@ -18,7 +31,7 @@ import FreefallCore
         var logs: [String] = []
         session.events.error = { errors.append($0) }
         session.events.log = { logs.append($0) }
-        let refused = NSError(domain: "SeedDive", code: 2, userInfo: [NSLocalizedDescriptionKey: "PrivateTestTarget"])
+        let refused = NSError(domain: "StarDive", code: 2, userInfo: [NSLocalizedDescriptionKey: "PrivateTestTarget"])
         session.captureStartFailed(source, error: refused, permitted: false)
         session.captureStartFailed(source, error: refused, permitted: false)
         #expect(!session.capturing)
@@ -38,7 +51,7 @@ import FreefallCore
         session.capturer = source
         var errors: [String] = []
         session.events.error = { errors.append($0.message) }
-        session.captureStartFailed(source, error: NSError(domain: "SeedDive", code: 2), permitted: true)
+        session.captureStartFailed(source, error: NSError(domain: "StarDive", code: 2), permitted: true)
         session.captureStartFailed(source, error: NSError(domain: "Different", code: 2), permitted: true)
         #expect(errors == ["Choose an app to share", "Screen capture failed. Try reconnecting."])
         #expect(session.configCapture().mode == .app && session.configCapture().targetApp == nil)

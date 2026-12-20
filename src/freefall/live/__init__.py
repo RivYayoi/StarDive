@@ -1,5 +1,5 @@
 """Live mode: one always-on realtime session (voice + screen) that acts
-through SeedDive line commands. See the Live mode section of the README."""
+through StarDive line commands. See the Live mode section of the README."""
 
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ LIVE_VENDORS = {
     "openai-realtime": "openai",
     "realtime": "openai",
     "openai": "openai",
+    "seed-realtime": "seed_realtime",
     "qwen": "qwen",
     "qwen-omni": "qwen",
     "dashscope": "qwen",

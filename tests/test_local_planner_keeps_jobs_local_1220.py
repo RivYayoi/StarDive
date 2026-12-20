@@ -87,9 +87,9 @@ def test_the_user_config_names_the_job(env, tmp_path):
 
 
 def test_a_cloned_repo_config_cannot_name_a_hosted_job(env, tmp_path, capsys):
-    # ./seeddive.toml may not pick the decider or stt (CWD_CONFIG_UNTRUSTED),
+    # ./stardive.toml may not pick the decider or stt (CWD_CONFIG_UNTRUSTED),
     # so it does not count as the user naming them either.
-    (tmp_path / "seeddive.toml").write_text(f'decider = "{HOSTED_DECIDER}"\nstt = "{HOSTED_STT}"\n')
+    (tmp_path / "stardive.toml").write_text(f'decider = "{HOSTED_DECIDER}"\nstt = "{HOSTED_STT}"\n')
     env.setattr(config_mod, "CONFIG_PATHS", [tmp_path / "none.toml", config_mod.CWD_CONFIG])
     cfg = load_config(overrides={"provider": "ollama:m"})
     assert (cfg.decider, cfg.stt) == ("local", "off")
@@ -108,7 +108,7 @@ def test_named_and_kept_local_cannot_be_set_from_outside(env, tmp_path):
     assert "x" not in cfg.kept_local
 
 
-@pytest.mark.parametrize("stt", ["parakeet:v3", "whisper-local:base", "fake:hello", "off"])
+@pytest.mark.parametrize("stt", ["sensevoice:small", "whisper-local:base", "fake:hello", "off"])
 def test_speech_on_this_computer_is_kept(env, stt):
     cfg = load_config(overrides={"provider": "ollama:m"})
     cfg.stt, cfg.named = stt, frozenset()

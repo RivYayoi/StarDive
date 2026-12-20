@@ -1,14 +1,14 @@
-"""Upload verified SeedDive release artifacts to Starixs's Aliyun OSS mirror.
+"""Upload verified StarDive release artifacts to Starixs's Aliyun OSS mirror.
 
 Zero third-party dependencies (Python stdlib only) so CI runners do not need
 unpinned external CLIs. Credentials are read strictly from environment
 variables (`OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET`) and never logged.
 
 Upload order is intentional:
-  1. Re-verify `seeddive-update.json`, `.sig`, and every listed asset's SHA-256.
+  1. Re-verify `stardive-update.json`, `.sig`, and every listed asset's SHA-256.
   2. Upload immutable versioned installers (`<prefix>/<tag>/<asset>`) first,
      then flat latest installers (`<prefix>/<asset>`) and `SHA256SUMS`.
-  3. Upload `.sig` and `seeddive-update.json` LAST so auto-update clients never
+  3. Upload `.sig` and `stardive-update.json` LAST so auto-update clients never
      observe a manifest ahead of its binary.
 """
 
@@ -31,7 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BUCKET = "starixs-downloads"
 DEFAULT_ENDPOINT = "oss-cn-hangzhou.aliyuncs.com"
-DEFAULT_PREFIX = "seeddive"
+DEFAULT_PREFIX = "stardive"
 CHUNK_BYTES = 1 << 20
 TIMEOUT_S = 120.0
 MAX_RETRIES = 3
@@ -77,18 +77,20 @@ def sign_v1(
     key: str,
     access_key_id: str,
     access_key_secret: str,
+    public_read: bool = False,
 ) -> str:
-    """Aliyun OSS V1 Authorization header for requests without x-oss-* headers."""
+    """Include the exact object ACL header in the OSS V1 canonical request."""
     canonical_resource = f"/{bucket}/{key.lstrip('/')}"
-    string_to_sign = f"{method}\n{content_md5}\n{content_type}\n{date_gmt}\n{canonical_resource}"
+    acl = "x-oss-object-acl:public-read\n" if public_read else ""
+    string_to_sign = f"{method}\n{content_md5}\n{content_type}\n{date_gmt}\n{acl}{canonical_resource}"
     sig = hmac.new(access_key_secret.encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha1).digest()
     return f"OSS {access_key_id}:{base64.b64encode(sig).decode('ascii')}"
 
 
 def upload_plan(dist_dir: Path, prefix: str = DEFAULT_PREFIX) -> tuple[str, list[tuple[Path, str, str, str]]]:
     """Return `(tag, [(local_path, object_key, content_type, cache_control), ...])`."""
-    manifest_path = dist_dir / "seeddive-update.json"
-    sig_path = dist_dir / "seeddive-update.json.sig"
+    manifest_path = dist_dir / "stardive-update.json"
+    sig_path = dist_dir / "stardive-update.json.sig"
     sums_path = dist_dir / "SHA256SUMS"
     for req in (manifest_path, sig_path, sums_path):
         if not req.is_file():
@@ -134,6 +136,7 @@ def put_object(
     scheme: str = "https",
     port: int | None = None,
     timeout: float = TIMEOUT_S,
+    public_read: bool = False,
 ) -> None:
     size = path.stat().st_size
     md5_b64 = file_md5_b64(path)
@@ -150,6 +153,7 @@ def put_object(
             key=key,
             access_key_id=access_key_id,
             access_key_secret=access_key_secret,
+            public_read=public_read,
         )
         conn: http.client.HTTPConnection
         if scheme == "https":
@@ -164,6 +168,8 @@ def put_object(
             conn.putheader("Content-MD5", md5_b64)
             conn.putheader("Content-Length", str(size))
             conn.putheader("Cache-Control", cache_control)
+            if public_read:
+                conn.putheader("x-oss-object-acl", "public-read")
             conn.putheader("Authorization", auth)
             conn.endheaders()
             with path.open("rb") as fh:
@@ -201,11 +207,20 @@ def publish_dir(
     scheme: str = "https",
     port: int | None = None,
     dry_run: bool = False,
+    public_windows: bool = False,
 ) -> dict:
     signer = _load_signer()
     verified = signer.verify_dir(dist_dir, keys_file=keys_file)
     tag, plan = upload_plan(dist_dir, prefix=prefix)
     host = host_override or f"{bucket}.{endpoint}"
+    if public_windows:
+        if (bucket, endpoint, prefix) != (DEFAULT_BUCKET, DEFAULT_ENDPOINT, "stardive/windows"):
+            raise SystemExit("public Windows downloads require the official Windows prefix")
+        if verified["assets"] != ["StarDive-windows-x64.exe"]:
+            raise SystemExit("public Windows downloads require a Windows-only EXE manifest")
+        expected = hashlib.sha256((dist_dir / verified["assets"][0]).read_bytes()).hexdigest()
+        if (dist_dir / "SHA256SUMS").read_text(encoding="ascii").split() != [expected, verified["assets"][0]]:
+            raise SystemExit("public Windows checksum file does not match the EXE")
 
     uploaded: list[str] = []
     for local_path, key, ct, cc in plan:
@@ -224,6 +239,7 @@ def publish_dir(
                 access_key_secret=access_key_secret,
                 scheme=scheme,
                 port=port,
+                public_read=public_windows,
             )
         uploaded.append(key)
     return {"ok": True, "version": verified["version"], "tag": tag, "uploaded": uploaded}
@@ -232,11 +248,23 @@ def publish_dir(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--dir", type=Path, default=ROOT / "dist")
-    ap.add_argument("--bucket", default=os.environ.get("SEEDDIVE_OSS_BUCKET") or DEFAULT_BUCKET)
-    ap.add_argument("--endpoint", default=os.environ.get("SEEDDIVE_OSS_ENDPOINT") or DEFAULT_ENDPOINT)
-    ap.add_argument("--prefix", default=os.environ.get("SEEDDIVE_OSS_PREFIX") or DEFAULT_PREFIX)
+    ap.add_argument(
+        "--bucket",
+        default=os.environ.get("STARDIVE_OSS_BUCKET") or os.environ.get("SEEDDIVE_OSS_BUCKET") or DEFAULT_BUCKET,
+    )
+    ap.add_argument(
+        "--endpoint",
+        default=os.environ.get("STARDIVE_OSS_ENDPOINT") or os.environ.get("SEEDDIVE_OSS_ENDPOINT") or DEFAULT_ENDPOINT,
+    )
+    ap.add_argument(
+        "--prefix",
+        default=os.environ.get("STARDIVE_OSS_PREFIX") or os.environ.get("SEEDDIVE_OSS_PREFIX") or DEFAULT_PREFIX,
+    )
     ap.add_argument("--keys-file", type=Path, default=None)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument(
+        "--public-windows", action="store_true", help="Set public-read only on this Windows release's files"
+    )
     args = ap.parse_args(argv)
 
     ak_id = os.environ.get("OSS_ACCESS_KEY_ID", "").strip()
@@ -253,6 +281,7 @@ def main(argv: list[str] | None = None) -> int:
         access_key_secret=ak_secret,
         keys_file=args.keys_file,
         dry_run=args.dry_run,
+        public_windows=args.public_windows,
     )
     print(json.dumps(res, ensure_ascii=False))
     return 0

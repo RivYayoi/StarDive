@@ -28,6 +28,12 @@ def make_bench(tmp_path):
     return bench_live.Bench(Config(), freefall=tmp_path / "freefall", fixture=tmp_path / "fixture", out_dir=tmp_path)
 
 
+def test_unpriced_stream_does_not_report_a_free_run():
+    run = bench_live.RunResult("live", 1, cost_usd=None, cost_per_min=None)
+    assert "unpriced" in bench_live._progress(run, 1)
+    assert "0.0000" not in bench_live.table([run])
+
+
 @pytest.mark.parametrize("source_rate", [16_000, 24_000, 44_100, 48_000])
 def test_read_wav_preserves_speech_timing_at_wire_rate(tmp_path, source_rate):
     path = tmp_path / "request.wav"
@@ -141,7 +147,7 @@ def test_bench_picks_bundled_native_client_or_override(monkeypatch, tmp_path, ov
     build.mkdir(parents=True)
     (build / "FixtureApp.app").mkdir()
     # Spelled as one path so the public export renames it with the default.
-    expected = tmp_path / "chosen-client" if override else root / "app/build/seeddive-client"
+    expected = tmp_path / "chosen-client" if override else root / "app/build/stardive-client"
     expected.touch()
     argv = ["bench", "live", "--wav", "synthetic.wav", "--out-dir", str(tmp_path)]
     if override:
@@ -236,7 +242,7 @@ def test_bench_runs_each_client_and_writes_the_summary(monkeypatch, tmp_path):
 
     monkeypatch.setattr(bench_live, "__file__", str(tmp_path / "src/freefall/bench_live.py"))
     (tmp_path / "app/build/FixtureApp.app").mkdir(parents=True)
-    (tmp_path / "app/build/seeddive-client").touch()
+    (tmp_path / "app/build/stardive-client").touch()
     monkeypatch.setattr(bench_live, "read_wav", lambda _path: (b"\x00\x00" * 480, 24000))
     monkeypatch.setattr(bench_live.subprocess, "run", lambda *a, **k: None)
     seen = []
@@ -290,7 +296,7 @@ def test_bench_refuses_an_unknown_client_before_any_run(monkeypatch, tmp_path):
 
     monkeypatch.setattr(bench_live, "__file__", str(tmp_path / "src/freefall/bench_live.py"))
     (tmp_path / "app/build/FixtureApp.app").mkdir(parents=True)
-    (tmp_path / "app/build/seeddive-client").touch()
+    (tmp_path / "app/build/stardive-client").touch()
     monkeypatch.setattr(bench_live, "read_wav", lambda _path: (b"\x00\x00" * 480, 24000))
 
     class FakeBench(bench_live.Bench):

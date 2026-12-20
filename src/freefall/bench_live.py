@@ -1,4 +1,4 @@
-"""`seeddive bench live`: Live mode vs the planner loop on FixtureApp.
+"""`stardive bench live`: Live mode vs the planner loop on FixtureApp.
 
 Each run: fresh FixtureApp (opened in the background, never activated), the
 headless `freefall` client in background mode limited to FixtureApp, an
@@ -79,8 +79,9 @@ class RunResult:
     frames_to_model: int = 0
     active_s: float = 0.0
     frames_per_min: float = 0.0
-    cost_usd: float = 0.0
-    cost_per_min: float = 0.0
+    cost_usd: float | None = 0.0
+    cost_per_min: float | None = 0.0
+    seed_realtime: dict | None = None
     model_calls: int = 0
     decisions: int = 0
     grounder_calls: int = 0
@@ -295,7 +296,7 @@ class Bench:
             raise RuntimeError(
                 "FixtureApp is not on screen (another Space?): the client captures nothing, so the bench cannot run"
             )
-        raise RuntimeError(f"seeddive-client did not connect or send frames (see {log_path})")
+        raise RuntimeError(f"stardive-client did not connect or send frames (see {log_path})")
 
     async def stream_audio(self, s, pcm: bytes, rate: int, *, tail_s: float, stop: asyncio.Event) -> None:
         """Send the WAV in 40 ms chunks at real-time pace, then silence."""
@@ -343,7 +344,7 @@ class Bench:
         self.cfg.provider = planner
         await self.fixture_up()
         tag = mode if client == "headless" else f"{mode}-{client}"
-        proc, s, fh = await self.client_up(self.out_dir / f"seeddive-{tag}-{i}.log", client)
+        proc, s, fh = await self.client_up(self.out_dir / f"stardive-{tag}-{i}.log", client)
         tele = None
         guard = None
         watchdog = None
@@ -398,7 +399,8 @@ class Bench:
                 g = agent.resolver.grounder
                 r.grounder_calls = g.calls if g else 0
                 r.cost_usd = summ["cost_usd"]
-                if g and g.calls:
+                r.seed_realtime = summ.get("seed_realtime")
+                if g and g.calls and r.cost_usd is not None:
                     from .live.base import PRICES
 
                     gm = PRICES.get(g.spec.split(":", 1)[-1], PRICES["gemini-3.5-flash-lite"])
@@ -433,9 +435,12 @@ class Bench:
                     r.notes.append(f"error {s.last_error}")
             r.decisions = counter["calls"]
             paid_decider = self.cfg.decider.split(":", 1)[0] in {"openai", "openai-decisions", "decisions"}
-            r.cost_usd = round(r.cost_usd + (decision_cost(counter) if paid_decider else 0.0), 5)
             r.frames_per_min = round(r.frames_to_model / mins, 1)
-            r.cost_per_min = round(r.cost_usd / mins, 4)
+            if r.cost_usd is None:
+                r.cost_per_min = None
+            else:
+                r.cost_usd = round(r.cost_usd + (decision_cost(counter) if paid_decider else 0.0), 5)
+                r.cost_per_min = round(r.cost_usd / mins, 4)
             if r.first_action is not None:
                 r.end_to_first_ms = round((r.first_action - r.speech_end) * 1000)
                 r.start_to_first_ms = round((r.first_action - r.speech_start) * 1000)
@@ -463,7 +468,7 @@ class Bench:
                 (self.out_dir / f"guard-{tag}-{i}.json").write_text(json.dumps(guard.log), encoding="utf-8")
             await s.stop(False)
             if proc.returncode is not None:
-                r.notes.append(f"seeddive-client exited early with code {proc.returncode}")
+                r.notes.append(f"stardive-client exited early with code {proc.returncode}")
             try:
                 proc.terminate()
                 async with asyncio.timeout(5):
@@ -582,11 +587,12 @@ def _progress(r: RunResult, i: int) -> str:
     """One line per run. The mode and client come first in a column of their
     own, padded by the columns a terminal draws rather than by characters, so
     the numbers stay in line whatever the name is."""
+    cost = f"${r.cost_usd:.4f}" if r.cost_usd is not None else "unpriced"
     return (
         f"{pad(_col(r), 18)} run {i:>2}: {'OK ' if r.ok else 'FAIL'} end->act {_fmt(r.end_to_first_ms)} ms, "
         f"act->verified {_fmt(r.action_to_verified_ms)} ms, end->verified {_fmt(r.end_to_verified_ms)} ms, "
         f"frame->decided {_fmt(r.frame_to_decided_ms)} ms, decided->posted {_fmt(r.decided_to_posted_ms)} ms, "
-        f"frames/min {r.frames_per_min}, ${r.cost_usd:.4f}, guard held {r.guard_held} "
+        f"frames/min {r.frames_per_min}, {cost}, guard held {r.guard_held} "
         f"blocked {r.guard_blocked} | {'; '.join(r.actions)[:120]}"
     )
 
@@ -640,7 +646,7 @@ async def bench_live(args, cfg: Config) -> int:
         print("bench live requires a realtime tool backend. Use Doubao Live in the macOS app.")
         return 2
     root = Path(__file__).resolve().parents[2]
-    freefall = Path(args.freefall or root / "app/build/seeddive-client")
+    freefall = Path(args.freefall or root / "app/build/stardive-client")
     fixture = Path(args.fixture or root / "app/build/FixtureApp.app")
     for p in (freefall, fixture):
         if not p.exists():
@@ -650,14 +656,14 @@ async def bench_live(args, cfg: Config) -> int:
     if unknown := [c for c in clients if c not in CLIENTS]:
         print(f"unknown client {unknown[0]!r} for --clients ({', '.join(CLIENTS)})")
         return 2
-    out_dir = Path(args.out_dir or tempfile.mkdtemp(prefix="seeddive-bench-"))
+    out_dir = Path(args.out_dir or tempfile.mkdtemp(prefix="stardive-bench-"))
     out_dir.mkdir(parents=True, exist_ok=True)
     wav = Path(args.wav) if args.wav else make_wav(REQUEST, out_dir / "request.wav")
     pcm, rate = read_wav(wav)
     span = voiced_span(pcm, rate)
     print(f"request: {wav} ({len(pcm) / 2 / rate:.2f} s, voiced {span[0]:.2f}-{span[1]:.2f} s)")
     # Offline: fake models, fake STT, local decider, no grounder. Nothing
-    # leaves the machine; this measures SeedDive's own pipeline.
+    # leaves the machine; this measures StarDive's own pipeline.
     if args.live_provider.startswith("fake"):
         cfg.grounder = ""
     if args.planner.startswith("fake"):

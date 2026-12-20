@@ -1,6 +1,5 @@
-import AppKit
+@testable import FreefallClient
 import FreefallCore
-import SwiftUI
 import Testing
 @testable import FreefallApp
 
@@ -32,37 +31,34 @@ import Testing
 }
 
 @MainActor
-@Test func driveButtonDescribesOnlyTheActionItCanTake() throws {
-    for (allowed, canOpen) in [(false, true), (false, false), (true, true), (true, false)] {
-        var mode = InputMode.background
-        var openings = 0
-        let lockedAction: (() -> Void)? = canOpen ? { openings += 1 } : nil
-        let rail = ModeRail(mode: Binding(get: { mode }, set: { mode = $0 }),
-                            driveAllowed: allowed, lockedAction: lockedAction)
-            .environment(\.accessibilityEnabled, true)
-            .frame(width: 460, height: 52)
-        let host = NSHostingView(rootView: rail)
-        host.frame = CGRect(x: 0, y: 0, width: 460, height: 52)
-        host.layoutSubtreeIfNeeded()
-        var buttons = [String: AnyObject]()
-        func visit(_ node: AnyObject) {
-            if node.accessibilityRole?() == .button { buttons[node.accessibilityLabel?() ?? ""] = node }
-            for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject) }
-        }
-        visit(host)
-        let label = allowed ? InputMode.drive.title : tr("前台已锁定", "Drive is locked")
-        let drive = try #require(buttons[label])
-        let opens = tr("打开“安全”设置，不会切换模式", "Opens Safety settings without switching modes")
-        let disabled = tr("请先在安全设置中允许前台控制", "Enable Drive in Safety settings first")
-        #expect(drive.accessibilityHelp?() == (allowed ? InputMode.drive.note : canOpen ? opens : disabled))
-        #expect(drive.isAccessibilityEnabled?() == (allowed || canOpen))
-        for other in InputMode.allCases where other != .drive {
-            #expect(buttons[other.title]?.accessibilityHelp?() == other.note)
-        }
-        // Only the local binding and counter above can change. No windows or OS input.
-        #expect(host.window == nil)
-        _ = drive.accessibilityPerformPress?()
-        #expect(mode == (allowed ? .drive : .background))
-        #expect(openings == (!allowed && canOpen ? 1 : 0))
-    }
+@Test func noSpeechHeardLocalizesAndOpensVoiceSettings() throws {
+    let state = onboardingState()
+
+    state.speechModel = "sensevoice:small"
+    state.voiceLanguage = ""
+    let zhNotice = try #require(state.voiceErrorNotice(for: ErrorEvent(code: "audio", message: "No speech heard"), chineseUI: true))
+    #expect(zhNotice.short == "未识别到语音")
+    #expect(zhNotice.full.contains("未识别到语音"))
+    #expect(zhNotice.full.contains("设置 → 语音"))
+
+    let enNotice = try #require(state.voiceErrorNotice(for: ErrorEvent(code: "audio", message: "No speech heard"), chineseUI: false))
+    #expect(enNotice.short == "No speech heard")
+    #expect(enNotice.full.contains("Settings > Voice"))
+
+    // Receiving the brain's "No speech heard" error routes Settings to Voice and updates overlay + card.
+    let session = ClientSession(config: SessionConfig())
+    state.session = session
+    state.wire(session)
+    session.handle(try Envelope(type: EventType.error, ts: 0,
+                                data: JSONValue.from(ErrorEvent(code: "audio", message: "No speech heard"))))
+    #expect(state.answerIsProblem)
+    #expect(state.problemSettingsPane == .voice)
+    #expect(state.overlay.model.labelText == tr("未识别到语音", "No speech heard"))
+
+    // Non-voice task error routes back to General; privacy/capture issues route to Privacy.
+    session.handle(try Envelope(type: EventType.error, ts: 0,
+                                data: JSONValue.from(ErrorEvent(code: "task", message: "HTTP 429 rate limit"))))
+    #expect(state.problemSettingsPane == .general)
+    state.arkCaptureIssue = "screen recording denied"
+    #expect(state.problemSettingsPane == .privacy)
 }

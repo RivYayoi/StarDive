@@ -37,8 +37,9 @@ extension AppState {
     /// (the Demo model, or a provider with no key): the ChatGPT plan when the
     /// Codex CLI is signed in, else a provider whose key is saved, else Settings.
     var modelOffer: ModelChoice.Offer? {
-        ModelChoice.offer(provider: provider, chatgpt: edition.supportsChatGPTPlan ? chatgptSignIn : .missing,
-                          keySaved: keyIsSaved, edition: edition)
+        if RaixisAccount.officialRaixisOnly { return nil }
+        return ModelChoice.offer(provider: provider, chatgpt: edition.supportsChatGPTPlan ? chatgptSignIn : .missing,
+                                 keySaved: keyIsSaved, edition: edition)
     }
 
     /// The offer's button. Returns false when there is nothing to switch to
@@ -73,7 +74,7 @@ extension AppState {
     /// `codex login status`; its output becomes a category and is dropped.
     /// Codex's own credential files are never opened.
     func checkChatGPTPlan(then done: (() -> Void)? = nil) {
-        guard edition.supportsChatGPTPlan else {
+        guard edition.supportsChatGPTPlan && !RaixisAccount.officialRaixisOnly else {
             chatgptSignIn = .missing
             done?()
             return
@@ -249,7 +250,7 @@ extension AppState {
     /// each with its own deadline. Only categories are kept; no credential
     /// file of any of them is opened. Codex's answer also updates the ChatGPT plan state.
     func checkAgentAccounts() {
-        guard edition.supportsLocalAgentAccounts else {
+        guard edition.supportsLocalAgentAccounts && !RaixisAccount.officialRaixisOnly else {
             agentAccounts = [:]
             return
         }
@@ -314,7 +315,7 @@ struct ChatGPTPlanRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             PreferenceSwitch(tr("使用 ChatGPT 订阅", "Use my ChatGPT plan"),
-                             tr("通过已登录的 Codex CLI 进行规划。无需单独的 API 密钥，SeedDive 不会读取登录凭据。", ChatGPTPlan.explainer),
+                             tr("通过已登录的 Codex CLI 进行规划。无需单独的 API 密钥，StarDive 不会读取登录凭据。", ChatGPTPlan.explainer),
                              Binding(get: { state.useChatGPTPlan }, set: { state.setUseChatGPTPlan($0) }))
                 .disabled(!state.useChatGPTPlan && !state.chatgptSignIn.usable)
             HStack(spacing: 9) {

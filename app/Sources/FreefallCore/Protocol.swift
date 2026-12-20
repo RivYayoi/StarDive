@@ -120,9 +120,9 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     /// "draw" (shapes, ink and the answer card), "draw.visible" (drawings are in the frames).
     public var capabilities: [String]?
 
-    public init(client: String = SeedDive.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil,
+    public init(client: String = StarDive.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil,
                 capture: CaptureMode = .defaultMode, confirmations: Bool = true,
-                capabilities: [String]? = SeedDive.capabilities) {
+                capabilities: [String]? = StarDive.capabilities) {
         self.client = client
         self.displays = displays
         self.modes = mode == .dryRun ? ["dry-run"] : ["dry-run", mode.rawValue]
@@ -138,16 +138,21 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 // MARK: - Live mode (README: Live mode)
 
 /// Live backends the app may start. Untested ones (the Qwen Omni stub) and
-/// the offline fake stay reachable from `seeddive-client` for development only.
+/// the offline fake stay reachable from `stardive-client` for development only.
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-live-1"
     public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai"]
+    public static let seedRealtime = "seed-realtime:1.3.0.0"
     /// Selected separately, only when a matching Doubao Seed model or Ark endpoint is in use.
     public static let doubao = BrainLaunch.spec(provider: "Doubao", model: "")
 
     public static func isDoubao(_ spec: String?) -> Bool {
-        guard let s = spec?.trimmingCharacters(in: .whitespacesAndNewlines), s.hasPrefix("ark:") else { return false }
-        let model = String(s.dropFirst(4))
+        guard let s = spec?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let colon = s.firstIndex(of: ":") else { return false }
+        let vendor = s[..<colon].lowercased()
+        guard vendor == "ark" || vendor == "raixis" else { return false }
+        let model = String(s[s.index(after: colon)...])
+        guard !model.isEmpty else { return false }
         return s == doubao || model.hasPrefix("coze-") || model.hasPrefix("doubao-seed-") || model.hasPrefix("ep-")
     }
 
@@ -171,20 +176,16 @@ public struct LocalSpeechModel: Equatable, Sendable, Identifiable {
     public let note: String
 
     public static let all: [LocalSpeechModel] = [
-        .init(id: "parakeet:v3", name: "Parakeet v3", size: "670 MB",
-              note: "Recommended. Accurate and quick, 25 European languages."),
-        .init(id: "canary:180m-flash", name: "Canary 180M Flash", size: "580 MB",
-              note: "Fastest, but misses more words. English, French, German or Spanish. Uses your Mac's language by default."),
-        .init(id: "whisper:small", name: "Whisper Small", size: "250 MB",
-              note: "Smallest, 99 languages. About 2 s a sentence on an Intel Mac; weak on single words."),
-        .init(id: "whisper:turbo", name: "Whisper Turbo", size: "1.1 GB",
-              note: "Accurate, 99 languages. Slow without a recent Mac: about 10 s a sentence on Intel. Uses up to 4 GB of memory."),
+        .init(id: "sensevoice:small", name: "SenseVoice Small", size: "228 MB",
+              note: "Built-in default. Very fast on CPU; supports Chinese, English, Japanese, Korean, and Cantonese."),
+        .init(id: "qwen3-asr:1.7b", name: "Qwen3-ASR 1.7B", size: "2.5 GB",
+              note: "High accuracy on Apple Silicon (MLX), 30 languages including Chinese-English code-switching."),
     ]
 
     /// The saved choice, or nil (cloud) when it names no model here.
     public static func named(_ id: String?) -> LocalSpeechModel? { all.first { $0.id == id } }
 
-    /// `speech-model status` lines: "<spec> ready" or "<spec> missing".
+    /// `speech-model status` lines: "<spec> bundled|ready|missing|unsupported".
     public static func status(line: String) -> (id: String, state: SpeechModelState)? {
         let parts = line.split(separator: " ").map(String.init)
         guard parts.count == 2, named(parts[0]) != nil, let s = SpeechModelState(line: parts[1]) else { return nil }
@@ -192,17 +193,22 @@ public struct LocalSpeechModel: Equatable, Sendable, Identifiable {
     }
 }
 
-/// One line of `seeddive speech-model install` output.
+/// One line of `stardive speech-model install` output.
 public enum SpeechModelState: Equatable, Sendable {
-    case checking, unavailable, missing, ready
+    case checking, unavailable, unsupported, missing, bundled, ready
     case downloading(Double)
     case failed(String)
+
+    /// Ready to transcribe on this Mac (either shipped in the app bundle or downloaded).
+    public var isReady: Bool { self == .ready || self == .bundled }
 
     public init?(line: String) {
         let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
         switch parts.first {
         case "unavailable": self = .unavailable
+        case "unsupported": self = .unsupported
         case "missing": self = .missing
+        case "bundled": self = .bundled
         case "ready": self = .ready
         case "progress":
             guard parts.count == 2, let p = Double(parts[1]) else { return nil }
@@ -212,7 +218,7 @@ public enum SpeechModelState: Equatable, Sendable {
         }
     }
 
-    /// Why `seeddive speech-model remove` failed, or nil when it removed the
+    /// Why `stardive speech-model remove` failed, or nil when it removed the
     /// model (exit status 0). The tool prints `error <reason>` and exits 1
     /// when files stay behind; without such a line the reason is a general one.
     public static func removalError(succeeded: Bool, output: [String]) -> String? {
@@ -254,6 +260,8 @@ public struct LiveActivity: Codable, Equatable, Sendable {
     public var who: String  // user | agent
     public var active: Bool
     public var interrupted: Bool?
+    public var cancel_actions: Bool?
+    public var manual_input: Bool?
 }
 
 public struct AXQuery: Codable, Equatable, Sendable {
@@ -739,10 +747,10 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
     }
 }
 
-public enum SeedDive {
+public enum StarDive {
     public static let version = "0.0.3"
-    public static let clientName = "SeedDive.app/0.0"
-    /// Value put in kCGEventSourceUserData on every event SeedDive posts, so the
+    public static let clientName = "StarDive.app/0.0"
+    /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.
     public static let eventTag: Int64 = 0x05C7_D1FE
     public static let defaultBrainURL = "ws://127.0.0.1:8765/v1/session"

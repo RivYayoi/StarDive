@@ -14,8 +14,8 @@ using System.Windows.Controls;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-[assembly: AssemblyTitle("SeedDive 智能助手")]
-[assembly: AssemblyVersion("0.0.2.0")]
+[assembly: AssemblyTitle("StarDive 智能助手")]
+[assembly: AssemblyVersion("0.0.6.0")]
 
 public sealed partial class Desktop {
     static readonly string Root = Path.GetDirectoryName(typeof(Desktop).Assembly.Location);
@@ -40,7 +40,7 @@ public sealed partial class Desktop {
             var ui=new Desktop();
             return app.Run(ui.View);
         } catch(Exception e) {
-            MessageBox.Show("启动失败，请检查安装目录是否完整。\n"+e.GetBaseException().Message,"SeedDive 桌面助手");
+            MessageBox.Show("启动失败，请检查安装目录是否完整。\n"+e.GetBaseException().Message,"StarDive 桌面助手");
             return 1;
         }
     }
@@ -57,17 +57,48 @@ public sealed partial class Desktop {
         Get<PasswordBox>("Key").PasswordChanged+=delegate {Label("KeyHint").Visibility=Get<PasswordBox>("Key").SecurePassword.Length==0?Visibility.Visible:Visibility.Hidden;};
 
         Button("Stop").Click+=delegate {Cancel();};
-        RefreshTargets();SetupIsland();SetProvider();SettingsEvents();
+        RefreshTargets();SetupIsland();SetProvider();SettingsEvents();SetupUpdates();
+    }
+    static string[] OpenApps(){
+        var names=new System.Collections.Generic.SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach(var p in Process.GetProcesses()) using(p) {
+            try {if(p.MainWindowHandle!=IntPtr.Zero && !p.ProcessName.Equals("StarDiveDesktop",StringComparison.OrdinalIgnoreCase)
+                && !p.ProcessName.Equals("SeedDiveDesktop",StringComparison.OrdinalIgnoreCase)) names.Add(p.ProcessName);}
+            catch(Exception) { /* Window closed during enumeration. */ }
+        }
+        return names.ToArray();
     }
     void RefreshTargets(){
         var list=Choice("Target");
         string last=list.Text;
-        var names=new System.Collections.Generic.SortedSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach(var p in Process.GetProcesses()) using(p) {
-            try {if(p.MainWindowHandle!=IntPtr.Zero && !p.ProcessName.Equals("SeedDiveDesktop",StringComparison.OrdinalIgnoreCase)) names.Add(p.ProcessName);}
-            catch(Exception) { /* Window closed during enumeration. */ }
-        }
-        list.ItemsSource=names.Concat(new[]{All}).ToArray(); list.Text=last;
+        list.ItemsSource=OpenApps().Concat(new[]{All}).ToArray(); list.Text=last;
+    }
+    string taskTarget;
+    string CurrentTarget {get{return taskTarget??Choice("Target").Text.Trim();}}
+    static string SuggestApp(string[] apps,string prompt,string foreground){
+        bool feishu=prompt.Contains("飞书")||prompt.IndexOf("Feishu",StringComparison.OrdinalIgnoreCase)>=0;
+        var hits=apps.Where(name=>feishu?
+            name.Equals("Feishu",StringComparison.OrdinalIgnoreCase)||name.Equals("Lark",StringComparison.OrdinalIgnoreCase):
+            name.Length>=3&&prompt.IndexOf(name,StringComparison.OrdinalIgnoreCase)>=0).ToArray();
+        if(hits.Length==1)return hits[0];
+        if(hits.Length>1||feishu)return null;
+        return apps.FirstOrDefault(name=>name.Equals(foreground,StringComparison.OrdinalIgnoreCase));
+    }
+    void RefreshTaskApps(bool reset=false){
+        var list=At<ComboBox>("TaskApp");
+        var previous=reset?null:list.SelectedItem as string;
+        var apps=OpenApps();
+        var prompt=Box("Prompt").Text.Trim();
+        list.ItemsSource=apps;
+        list.SelectedItem=previous!=null?apps.FirstOrDefault(x=>x==previous):SuggestApp(apps,prompt,LastAppName());
+        Text("TaskPreview").Text=prompt.Replace('\r',' ').Replace('\n',' ');
+        UpdateChoiceHint();
+    }
+    void UpdateChoiceHint(){
+        var name=At<ComboBox>("TaskApp").SelectedItem as string;
+        IslandButton("ContinueTask").IsEnabled=name!=null;
+        Text("ChoiceHint").Text=name==null?"请选择一个应用。找不到时，请打开它的窗口后点刷新。":
+            (name.Equals("Feishu",StringComparison.OrdinalIgnoreCase)?"已找到飞书。":"")+"请核对应用，点“继续”使用原指令。";
     }
     void SetMode(){
         int mode=modeIndex;
@@ -104,14 +135,14 @@ public sealed partial class Desktop {
                 env.Remove(k);
         }
         env["FREEFALL_OWNER_TOKEN"]=token; env["FREEFALL_OWNER_BRAIN"]=url;
-        env["SEEDDIVE_DESKTOP_UI"]="1";env.Remove("SEEDDIVE_GUIDE_POINTS");
+        env["STARDIVE_DESKTOP_UI"]="1";env.Remove("STARDIVE_GUIDE_POINTS");
         if(server){
             env["FREEFALL_EXIT_WITH_APP"]="1";
-            env["SEEDDIVE_PACE"]=((int)Get<Slider>("Speed").Value).ToString();
+            env["STARDIVE_PACE"]=((int)Get<Slider>("Speed").Value).ToString();
             if(variable!=null) env[variable]=secret;
             // Keep the helper's runtime metadata separate from the command-line edition.
 
-            if(pins.Count!=0)env["SEEDDIVE_GUIDE_POINTS"]=json.Serialize(pins);
+            if(pins.Count!=0)env["STARDIVE_GUIDE_POINTS"]=json.Serialize(pins);
             string home=Path.Combine(Home,"Service");
             Directory.CreateDirectory(home);
             env["USERPROFILE"]=home;
@@ -141,7 +172,7 @@ public sealed partial class Desktop {
     }
     async Task<string> Call(string args,int timeout){
         string drive=args.Contains("--private ")&&modeIndex==3?"--desktop-drive ":"";
-        client=Launch(@"bin\seeddive-windows.exe",drive+"--brain "+url+" "+args,false,null);
+        client=Launch(@"bin\stardive-windows.exe",drive+"--brain "+url+" "+args,false,null);
         var output=client.StandardOutput.ReadToEndAsync(); var errors=ReadPipe(client,client.StandardError,false,generation);
         Process current=client;
         if(!await Task.Run(()=>current.WaitForExit(timeout))) {CancelRun();if(!current.WaitForExit(2200))End(current);cancelled=false;throw new Exception("客户端连接超时，请重试。");}
@@ -157,23 +188,31 @@ public sealed partial class Desktop {
         Box("Result").Text=text;Caption(text);
         SetPhase(failed?"problem":state=="已完成"?"reply":state=="已停止"?"ready":"working");
     }
-    public async Task Execute(){
+    public Task Execute(){return ExecuteFor(null);}
+    async Task ExecuteFor(string selected){
         if(busy||onboarding||finishing)return;
         int i=Choice("Provider").SelectedIndex,mode=modeIndex;
-        string target=Choice("Target").Text.Trim(),text=Box("Prompt").Text.Trim(),model=Box("Model").Text.Trim();
+        string target=selected??Choice("Target").Text.Trim(),text=Box("Prompt").Text.Trim(),model=Box("Model").Text.Trim();
         bool full=target==All;
         Box("Log").Clear();Get<Expander>("Details").Visibility=Visibility.Collapsed;
         {
-            if(full&&mode>=2){Status("待选择","实际操作前请选择单个应用。",true);return;}
             if(text.Length==0){Status("待填写","请先输入任务指令。",true);Box("Prompt").Focus();return;}
+            if((mode>=2&&(full||target.Length==0))||(selected!=null&&!OpenApps().Contains(selected,StringComparer.OrdinalIgnoreCase))){
+                StopVoice();
+                Label("State").Text="待选择";
+                RefreshTaskApps(true);ShowIsland();SetPhase("chooseApp");
+                if(selected!=null)Text("ChoiceHint").Text="原应用窗口已关闭，请重新选择或打开后刷新。";
+                return;
+            }
             if(target.EndsWith(".exe",StringComparison.OrdinalIgnoreCase))target=target.Substring(0,target.Length-4);
-            if(target.Length==0 || target.IndexOfAny(Path.GetInvalidFileNameChars())>=0 || target.Equals("SeedDiveDesktop",StringComparison.OrdinalIgnoreCase)){
+            if(target.Length==0 || target.IndexOfAny(Path.GetInvalidFileNameChars())>=0 || target.Equals("StarDiveDesktop",StringComparison.OrdinalIgnoreCase)){
                 Status("待选择","请点更多 → 隐私与安全，展开应用列表，选择要共享的应用。也可以填写进程名，例如 notepad。",true);return;}
             if(!Regex.IsMatch(model,@"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,159}$")){Status("待填写","请检查模型编号或接入点。",true);return;}
             secret=Get<PasswordBox>("Key").Password.Trim();
             if(String.IsNullOrEmpty(secret))secret=Environment.GetEnvironmentVariable(KeyVars[i]);
             if(String.IsNullOrWhiteSpace(secret)){Status("缺少密钥","请点更多 → 模型与语音，填写 "+KeyVars[i]+"，再提交任务。",true);return;}
         }
+        taskTarget=target;
         busy=true; cancelled=false;generation++;boundPid=0;
         masks.Clear();DrawCount=0;answer=steps=problem="";ClearLayer();ShowIsland();
 
@@ -238,7 +277,7 @@ public sealed partial class Desktop {
             generation++;pins.Clear();Remember(text,target+" · "+Names[mode]);
             At<TextBox>("Input").IsReadOnly=false;IslandButton("Go").IsEnabled=true;
             if(client!=null)client.Dispose();if(brain!=null)brain.Dispose();
-            client=null;brain=null;secret=token=null;busy=false;
+            client=null;brain=null;secret=token=taskTarget=null;busy=false;
             Get<Grid>("Options").IsEnabled=true;
             Get<Expander>("Details").Visibility=Box("Log").Text.Trim().Length>0?Visibility.Visible:Visibility.Collapsed;
         }

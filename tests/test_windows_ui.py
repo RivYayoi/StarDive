@@ -73,7 +73,7 @@ def test_element_geometry_without_accessible_text(monkeypatch):
 def test_screen_to_frame_for_two_anchors(monkeypatch):
     frame = SimpleNamespace(width=400, height=200, seq=7, meta=dict(region=[-100, 0, 800, 400]))
     session = SimpleNamespace(mode="guide", ring=SimpleNamespace(newest=lambda: frame), _guide_selection=lambda d: d)
-    monkeypatch.setenv("SEEDDIVE_GUIDE_POINTS", "[[0,0],[100,200]]")
+    monkeypatch.setenv("STARDIVE_GUIDE_POINTS", "[[0,0],[100,200]]")
     assert ui.selection(session) == {"seq": 7, "points": [{"x": 50, "y": 0}, {"x": 100, "y": 100}]}
     session.mode = "background"
     assert ui.selection(session) is None
@@ -88,3 +88,14 @@ def test_transcription_uses_ark_24khz(monkeypatch):
 
     monkeypatch.setattr(ArkTranscription, "transcribe", check)
     assert asyncio.run(ui.transcribe("doubao-seed-2-2-turbo-261215", bytes(48000))) == "ok"
+
+
+def test_transcription_supports_local_sensevoice_offline(monkeypatch):
+    from freefall.audio.local_speech import LocalTranscription
+
+    async def check(self, pcm, rate):
+        assert self.name == "sensevoice:small" and len(pcm) == 48000 and rate == 24000
+        return "本地识别成功"
+
+    monkeypatch.setattr(LocalTranscription, "transcribe", check)
+    assert asyncio.run(ui.transcribe("sensevoice:small", bytes(48000))) == "本地识别成功"

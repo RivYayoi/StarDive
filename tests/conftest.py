@@ -100,14 +100,31 @@ def _acting_lock_per_test(tmp_path_factory: pytest.TempPathFactory, monkeypatch:
 
 @pytest.fixture(autouse=True)
 def _no_installed_freefall_app(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
-    """`seeddive doctor` looks for SeedDive.app and its readiness.json: each test
+    """`stardive doctor` looks for StarDive.app and its readiness.json: each test
     sees an empty home and no /Applications copy, never this computer's."""
     from freefall import app_status
 
     home = tmp_path_factory.mktemp("app-home")
-    monkeypatch.setattr(app_status, "APP_PLACES", (home / "Applications/SeedDive.app",))
+    monkeypatch.setattr(app_status, "APP_PLACES", (home / "Applications/StarDive.app",))
     real_check = app_status.check
     monkeypatch.setattr(app_status, "check", lambda home_=None, now=None: real_check(home_ or home, now))
+
+
+@pytest.fixture(autouse=True)
+def _allow_anon_mcp_in_unrelated_tests(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """Existing MCP/server tests must not depend on this machine's Keychain Raixis login state.
+
+    Isolate default Raixis credential lookups to an empty per-test file, clear any
+    ambient RAIXIS_ACCESS_TOKEN, and opt into anonymous local MCP by default so tests
+    are deterministic on both signed-in and signed-out machines. Tests exercising the
+    MCP login gate or default_store() explicitly override these env vars.
+    """
+    cred_path = str(tmp_path_factory.mktemp("raixis-creds") / "raixis_session.json")
+    monkeypatch.setenv("STARDIVE_ALLOW_ANON_LOCAL", "1")
+    monkeypatch.setenv("SEEDDIVE_ALLOW_ANON_LOCAL", "1")
+    monkeypatch.delenv("RAIXIS_ACCESS_TOKEN", raising=False)
+    monkeypatch.setenv("STARDIVE_RAIXIS_CREDENTIAL_FILE", cred_path)
+    monkeypatch.setenv("SEEDDIVE_RAIXIS_CREDENTIAL_FILE", cred_path)
 
 
 @pytest.fixture(autouse=True)

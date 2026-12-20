@@ -14,7 +14,7 @@ public enum SeedLanguage {
             }
         }
     }
-    public static let preferenceKey = "seedDiveInterfaceLanguage"
+    public static let preferenceKey = "starDiveInterfaceLanguage"
     public static func preference(in defaults: UserDefaults) -> Choice {
         defaults.string(forKey: preferenceKey).flatMap(Choice.init(rawValue:)) ?? .system
     }
@@ -33,7 +33,8 @@ public enum SeedLanguage {
     /// Resolve once so a running task or an approval cannot change language
     /// halfway through. The menu explains that a new choice takes effect at launch.
     public static let current = resolve(preference(in: .standard),
-                                        override: ProcessInfo.processInfo.environment["SEEDDIVE_LANGUAGE"],
+                                        override: ProcessInfo.processInfo.environment["STARDIVE_LANGUAGE"]
+                                            ?? ProcessInfo.processInfo.environment["SEEDDIVE_LANGUAGE"],
                                         system: Locale.preferredLanguages.first ?? "zh-Hans")
     public static var chinese: Bool { current == .chinese }
 }
@@ -46,10 +47,8 @@ extension LocalSpeechModel {
     public var displayNote: String {
         guard SeedLanguage.chinese else { return note }
         switch id {
-        case "parakeet:v3": return "适合 25 种欧洲语言。"
-        case "canary:180m-flash": return "英语、法语、德语和西班牙语。"
-        case "whisper:small": return "包体较小，支持中文等 99 种语言。"
-        case "whisper:turbo": return "支持中文等 99 种语言，最多使用 4 GB 内存。"
+        case "sensevoice:small": return "默认内置，CPU 极速转写，支持中、英、日、韩、粤语。"
+        case "qwen3-asr:1.7b": return "Apple 芯片高精度模型（MLX），支持中英混说等 30 种语言。"
         default: return note
         }
     }
