@@ -216,6 +216,8 @@ public final class ClientSession {
     /// held, or Live on). The app owns the microphone, so it answers; nil
     /// counts Live alone. Read on the main thread, where brain events land.
     public var microphoneOpen: (() -> Bool)?
+    /// The app can stop Live or replace this session before the last caption arrives.
+    public var acceptsLiveCaption: (() -> Bool)?
     lazy var voice: any LiveVoiceOutput = VoicePlayer()
     private var reports = ClientStateReports()
     var lastFocus: (role: String, title: String, context: String)?
@@ -1268,7 +1270,11 @@ public final class ClientSession {
                     receiveSpokenDecision(t)
                     return
                 }
-                if t.role == "user" { overlay?.model.transcript(t.text) } else { overlay?.model.say(t.text) }
+                if t.role == "user" {
+                    if acceptsLiveCaption?() != false { overlay?.model.showLiveCaption(t.text) }
+                } else {
+                    overlay?.model.say(t.text)
+                }
                 events.liveTranscript(t)
             }
         case EventType.liveActivity:
