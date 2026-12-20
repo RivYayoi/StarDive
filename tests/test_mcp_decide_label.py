@@ -7,6 +7,8 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import pytest
+
 from freefall.config import Config
 from freefall.server.session import Session
 from freefall.types import Frame
@@ -69,3 +71,46 @@ def test_a_failed_decide_still_goes_back_to_listening():
             await s.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("other", ["question", "task", "live"])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_finishing_a_question_only_clears_its_own_thinking(monkeypatch, other, cancel):
+    async def run():
+        s = session(Config(decider="fake"))
+        s.emit = AsyncMock()
+        pending = asyncio.Queue()
+
+        async def decide(*args, **kwargs):
+            answer = asyncio.get_running_loop().create_future()
+            pending.put_nowait(answer)
+            return await answer
+
+        monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: SimpleNamespace(decide=decide))
+        try:
+            first = asyncio.create_task(s.call("decide", questions=[QUESTION]))
+            answer = await pending.get()
+            if other == "question":
+                second = asyncio.create_task(s.call("decide", questions=[QUESTION]))
+                later = await pending.get()
+            elif other == "task":
+                s.job = asyncio.create_task(asyncio.Event().wait())
+            else:
+                s.acting = True  # A Live turn does not publish a Thinking label of its own.
+            if cancel:
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+            else:
+                answer.set_result([])
+                await first
+            assert s.status == ("Listening" if other == "live" else "Thinking")
+            if other == "question":
+                later.set_result([])
+                await second
+                assert labels(s) == ["Thinking", "Listening"]
+        finally:
+            s.acting = False
+            await s.close()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
