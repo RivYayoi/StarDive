@@ -53,7 +53,8 @@ class StreamGuard:
             self._got += chunk
             return self._emit()
         if chunk.attempt < self.attempt:
-            self.repeats += 1  # a late chunk from an attempt that was replaced
+            if chunk:  # late text from an attempt that was replaced
+                self.repeats += 1
             return ""
         if chunk.attempt > self.attempt:
             self.attempt = chunk.attempt
@@ -63,6 +64,8 @@ class StreamGuard:
         o, s = chunk.offset, str(chunk)
         if o < 0:
             return self._stop("a chunk with a negative offset")
+        if not s:
+            return ""
         end = o + len(s)
         have = len(self._got)
         if end <= have:
@@ -71,12 +74,16 @@ class StreamGuard:
             self.repeats += 1
             return ""
         if o > have:
-            if self._pending.get(o, s) != s:
-                return self._stop("the same part of the reply arrived with different text")
-            if o in self._pending:
-                self.repeats += 1
-                return ""
-            if len(self._pending) >= MAX_PENDING:
+            pending = self._pending.get(o)
+            if pending is not None:
+                # A replay can end at a different boundary. Keep the longer
+                # fragment if the two agree on their overlap.
+                if pending.startswith(s):
+                    self.repeats += 1
+                    return ""
+                if not s.startswith(pending):
+                    return self._stop("the same part of the reply arrived with different text")
+            elif len(self._pending) >= MAX_PENDING:
                 return self._stop("too many chunks out of order")
             self._pending[o] = s
             self.reordered += 1

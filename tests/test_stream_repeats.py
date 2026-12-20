@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from freefall.brain.stream_guard import StreamGuard
+from freefall.brain.stream_guard import MAX_PENDING, StreamGuard
 from freefall.live.base import LiveEvent
 from freefall.providers.base import Delta
 from freefall.providers.fake import FakeProvider, unreliable
@@ -56,6 +56,32 @@ def test_the_same_offset_with_other_text_is_not_trusted():
     assert text == "click 1 1\n" and g.diverged
 
 
+@pytest.mark.parametrize("short_first", [True, False])
+def test_matching_fragments_at_a_gap_keep_the_longest_once(short_first):
+    prefix, tail = 'say "', 'café"\n'
+    parts = [Delta(tail[:3], len(prefix)), Delta(tail, len(prefix))]
+    if not short_first:
+        parts.reverse()
+    text, g = _through(parts)
+    assert text == "" and g.missing == 1 and g.diverged is None
+    assert g.feed(Delta(prefix, 0)) == prefix + tail
+    assert g.feed(parts[0]) == ""
+    assert g.text == prefix + tail and g.missing == 0 and g.diverged is None
+
+
+def test_conflicting_pending_fragments_still_stop_the_stream():
+    text, g = _through([Delta("cat", 5), Delta("carpet", 5), Delta('say "', 0)])
+    assert text == "" and g.diverged and g.missing == 0
+
+
+def test_extending_a_pending_fragment_needs_no_extra_slot():
+    text, g = _through([Delta("x", i) for i in range(1, MAX_PENDING + 1)])
+    assert text == "" and g.missing == MAX_PENDING
+    assert g.feed(Delta("xy", MAX_PENDING)) == ""
+    assert g.feed(Delta("a", 0)) == "a" + "x" * MAX_PENDING + "y"
+    assert g.missing == 0 and g.diverged is None
+
+
 def test_a_gap_that_never_fills_holds_back_what_follows():
     text, g = _through([Delta("click 1 1\n", 0), Delta("click 3 3\n", 20)])
     assert text == "click 1 1\n" and g.missing == 1
@@ -69,6 +95,45 @@ def test_late_chunks_from_a_replaced_attempt_are_dropped():
 def test_plain_text_passes_through_including_intended_repeats():
     text, _ = _through(["scroll 1 1 0 300\n", "scroll 1 1 0 300\n"])
     assert text == "scroll 1 1 0 300\nscroll 1 1 0 300\n"
+
+
+def test_empty_deltas_do_not_diverge_or_count_as_repeats():
+    # Empty Delta ahead of a gap must not conflict with a real chunk at the same offset
+    text, g = _through(
+        [
+            Delta("click 1 1\n", 0),
+            Delta("", 20),
+            Delta("click 3 3\n", 20),
+            Delta("", 20),
+            Delta("click 2 2\n", 10),
+        ]
+    )
+    assert text == "click 1 1\nclick 2 2\nclick 3 3\n"
+    assert g.diverged is None and g.missing == 0 and g.reordered == 1 and g.repeats == 0
+
+    # Empty Delta at or before the current cursor must not increment repeats
+    text2, g2 = _through([Delta("click 1 1\n", 0), Delta("", 10), Delta("", 0)])
+    assert text2 == "click 1 1\n"
+    assert g2.diverged is None and g2.repeats == 0 and g2.missing == 0
+
+
+def test_an_empty_chunk_can_start_a_retry_without_replaying_output():
+    text, g = _through([Delta("sa", 0), Delta("old", 5), Delta("", 0, attempt=1)])
+    assert text == "sa" and g.restarts == 1 and g.missing == g.repeats == 0
+    assert g.feed(Delta('say "ok"\n', 0, attempt=1)) == 'y "ok"\n'
+
+
+def test_a_late_empty_chunk_is_not_repeated_text():
+    text, g = _through([Delta("sa", 0, attempt=1), Delta("", 0, attempt=0)])
+    assert text == "sa" and g.repeats == 0
+    assert g.feed(Delta("y", 2, attempt=1)) == "y"
+    assert g.feed(Delta("old", 0, attempt=0)) == ""
+    assert g.repeats == 1 and g.diverged is None
+
+
+def test_an_empty_chunk_still_needs_a_valid_offset():
+    text, g = _through([Delta("", -1)])
+    assert text == "" and g.diverged
 
 
 def test_pending_chunks_are_bounded():
