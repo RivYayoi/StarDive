@@ -182,3 +182,15 @@ def test_the_turn_planned_again_still_gets_the_feedback_of_the_turn_before():
     assert said in failed, "turn 2 is told what went wrong in turn 1"
     assert said in retried, "and so is the same turn planned again"
     assert turn_of(provider.calls[1]) == turn_of(provider.calls[2])
+
+
+@pytest.mark.parametrize("busy_first", [True, False])
+def test_mixed_model_failures_still_share_one_retry(busy_first):
+    busy = ProviderError("HTTP 503 from fixture", status=503)
+    unreadable = ProviderError("ollama error: XML syntax error on line 3: unexpected EOF")
+    failures = (busy, unreadable) if busy_first else (unreadable, busy)
+    result, provider, backend, waits = run(*failures, max_turns=1)
+    assert len(provider.calls) == 2
+    assert waits == ([1.0] if busy_first else [])
+    assert result.status == "error"
+    assert not backend.posted
