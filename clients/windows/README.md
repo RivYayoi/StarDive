@@ -5,9 +5,9 @@ backends. One binary, `stardive-windows`, talks to the brain over the loopback
 WebSocket like the macOS app does.
 
 ```
-stardive-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
-                 [--stay SECONDS]
+stardive-windows [--brain ws://127.0.0.1:8765/v1/session]
+                 [--text "..." | --stay SECONDS] [--seconds N]
+                 [--mode dry-run|background|guide] [--private APP]
 stardive-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -40,20 +40,22 @@ its next turn. The client never automatically resends
 the text. An error during the write still stops the task because some
 text may already have reached the app.
 
-Command results and replies go to stdout. The exit status is 0 when the task
-is done, when you stopped it with Esc twice, when there was no `--text`
-(a connection check), or when `--stay` ran out; 1 when the brain stopped the
-task, `--seconds` ran out
-first or the run failed (no brain, for one), with the reason on stderr; 2 for bad arguments, including a blank
-`--text`. The Linux client (`stardive-linux`) shares this runner.
+For a connection check without screen capture, omit both `--text` and
+`--stay`. A zero `--stay` duration is the same as omitting it.
 
-`--stay SECONDS` keeps the session open with no task of its own, so an
-external driver can run it: the MCP `freefall_observe` tool returns this
-client's newest frame and accessibility element table (`#N` ids), and
+A positive `--stay` duration keeps capture active even in dry-run. Use
+`--fake` for synthetic frames. The client sends no task of its own, so an
+external driver can use the session. The MCP tool `freefall_observe`
+returns the newest frame and accessibility element table (`#N` ids).
 `freefall_act` sends commands down the same socket. Frames refresh about
-once a second like they do while a task runs, and Esc twice still stops
-everything. `--stay` and `--text` refuse each other — a session busy with
-its own task cannot be driven from outside.
+once a second. You cannot combine a positive `--stay` with `--text`.
+
+Command results and replies go to stdout. The client exits 0 when a task
+finishes, you stop it with Esc twice, a connection check succeeds, or the
+stay duration runs out. It exits 1 on a timeout or failure, 2 for bad
+arguments such as a blank `--text`, and 3 when another StarDive instance's
+brain refuses the connection. Errors go to stderr. The Linux client
+(`stardive-linux`) shares this runner.
 
 If every build script fails on Windows with `LNK1104: cannot open file
 ...build_script_build-*.exe`, the checkout path is too long: files under

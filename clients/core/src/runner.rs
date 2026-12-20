@@ -1,9 +1,9 @@
 //! The command line both client binaries share.
 //!
 //! ```text
-//! stardive-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-//!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
-//!                  [--stay SECONDS]
+//! stardive-windows [--fake] [--brain ws://127.0.0.1:8765/v1/session]
+//!                  [--text "..." | --stay SECONDS]
+//!                  [--mode dry-run|background|guide] [--private NAME] [--seconds N]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
@@ -36,7 +36,7 @@ pub struct Args {
     pub yes: bool,
     /// Seconds to hold the session open with no task of its own, so an MCP
     /// `freefall_observe`/`freefall_act` driver (or the app) can use this
-    /// client's captures, element table and input. 0: connection check only.
+    /// client's captures, element table and input. 0 is the same as omitting --stay.
     pub stay: u64,
 }
 
@@ -102,7 +102,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--stay SECONDS]";
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT | --stay SECONDS] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
 
 /// Print a local help page without starting a service, opening a capture
 /// portal or requesting input permissions. Keep machine-readable runs quiet.
@@ -122,9 +122,10 @@ pub fn local_help(args: &[String], name: &str, platform: &str, extra: Option<&st
             println!("\n  dry-run      Preview the plan without clicking or typing (default).");
             println!("  guide        Ask for guidance. You control the desktop.");
             println!("  background   Send input to the selected app. Press Esc twice to stop.");
-            println!("\nA task shares the full display unless you select an app with --private.");
+            println!("\n--text runs one task. A positive --stay keeps the session open for MCP.");
+            println!("Both share the full display by default, even in dry-run. Use --private for one app.");
             println!("--fake uses a synthetic desktop. --yes accepts the data recipients.");
-            println!("Without --text or --stay the client checks the connection only.");
+            println!("For a connection check, omit --text and --stay (--stay 0 is the default).");
             println!("\nTry  {name} --fake --mode dry-run --text \"find the search field\"");
         }
         _ => return false,
@@ -140,7 +141,7 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
 /// Brain errors that refuse the request itself: the model has no key, or a
 /// scripted demo model was asked to act outside dry-run.
 const REFUSED_REQUEST: [&str; 2] = ["missing_key", "dry_run_only"];
-/// What a run without `--text` prints: it captured nothing.
+/// What a connection check prints when there is no task or positive stay.
 pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connection check only)";
 /// Printed for a brain this launch did not start: it holds no token we
 /// gave it, so it cannot prove what it is.
@@ -1026,6 +1027,9 @@ mod tests {
         assert!(parse_args(&s(&["--fake"])).unwrap().connection_check());
         assert!(parse_args(&s(&[])).unwrap().connection_check());
         assert!(!parse_args(&s(&["--stay", "60"])).unwrap().connection_check());
+        assert!(parse_args(&s(&["--stay", "0"])).unwrap().connection_check());
+        let task = parse_args(&s(&["--text", "hi", "--stay", "0"])).unwrap();
+        assert!(!task.connection_check());
         assert!(!parse_args(&s(&["--text", "hi"])).unwrap().connection_check());
     }
 
