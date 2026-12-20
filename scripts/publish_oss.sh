@@ -39,13 +39,20 @@ run_oss() {
     aliyun oss "$@"
 }
 
-# 1. Immutable versioned installer (long cache)
+# 1. Immutable versioned installers (long cache)
 run_oss cp -f "$DIST/SeedDive-macOS.dmg" "oss://$BUCKET/$PREFIX/$TAG/SeedDive-macOS.dmg" \
   --meta 'Content-Type:application/x-apple-diskimage#Cache-Control:public, max-age=31536000, immutable'
 
-# 2. Flat latest installer (short/no cache so download button always gets latest)
+# 2. Flat latest installers (short/no cache so download button always gets latest)
 run_oss cp -f "$DIST/SeedDive-macOS.dmg" "oss://$BUCKET/$PREFIX/SeedDive-macOS.dmg" \
   --meta 'Content-Type:application/x-apple-diskimage#Cache-Control:no-cache'
+
+if [ -f "$DIST/SeedDive-windows-x64.msi" ]; then
+  run_oss cp -f "$DIST/SeedDive-windows-x64.msi" "oss://$BUCKET/$PREFIX/$TAG/SeedDive-windows-x64.msi" \
+    --meta 'Content-Type:application/x-msi#Cache-Control:public, max-age=31536000, immutable'
+  run_oss cp -f "$DIST/SeedDive-windows-x64.msi" "oss://$BUCKET/$PREFIX/SeedDive-windows-x64.msi" \
+    --meta 'Content-Type:application/x-msi#Cache-Control:no-cache'
+fi
 
 # 3. Checksums
 run_oss cp -f "$DIST/SHA256SUMS" "oss://$BUCKET/$PREFIX/SHA256SUMS" \
@@ -64,5 +71,9 @@ run_oss cp -f "$DIST/seeddive-update.json" "oss://$BUCKET/$PREFIX/seeddive-updat
 echo "==> Published $TAG:"
 echo "    https://www.starixs.com/downloads/seeddive/SeedDive-macOS.dmg"
 echo "    https://www.starixs.com/downloads/seeddive/$TAG/SeedDive-macOS.dmg"
+if [ -f "$DIST/SeedDive-windows-x64.msi" ]; then
+  echo "    https://www.starixs.com/downloads/seeddive/SeedDive-windows-x64.msi"
+  echo "    https://www.starixs.com/downloads/seeddive/$TAG/SeedDive-windows-x64.msi"
+fi
 echo "    https://www.starixs.com/downloads/seeddive/seeddive-update.json"
 echo "    https://www.starixs.com/downloads/seeddive/seeddive-update.json.sig"

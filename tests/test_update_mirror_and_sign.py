@@ -204,6 +204,7 @@ def test_mirror_404_falls_back_to_github_and_tampered_mirror_fails_closed(tmp_pa
             update.check("0.7.0", "macos-arm64")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not enforced on Windows")
 def test_signer_rejects_world_readable_private_key(tmp_path):
     signer = _load_signer()
     priv_path, keys_file = _make_keypair(tmp_path)

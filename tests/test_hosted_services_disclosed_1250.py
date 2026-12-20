@@ -145,7 +145,8 @@ def test_session_created_reports_speech_to_text():
 
     from freefall.server.session import Session
 
-    spec = json.loads((Path(__file__).resolve().parents[1] / "protocol" / "freefall-protocol.v1.json").read_text())
+    spec_path = Path(__file__).resolve().parents[1] / "protocol" / "freefall-protocol.v1.json"
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
 
     class WS:
         def __init__(self):
