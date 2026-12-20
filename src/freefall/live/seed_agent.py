@@ -121,6 +121,11 @@ def _tool_outcome(result: dict) -> str:
     return "failed"
 
 
+def _capture_seq(frame: Frame) -> int:
+    """Other shared displays consume wire IDs but cannot fill a missing input frame."""
+    return frame.meta.get("source_seq", frame.seq)
+
+
 def _focus(s):
     focus = s.state.get("ax_focus")
     if isinstance(focus, dict):
@@ -166,6 +171,7 @@ class SeedAction:
     needs_confirmation: bool = False
     verified_through: Frame | None = None
     invalidated: bool = False
+    display_versions: dict[int, int] | None = None
     # Session.live_act copies the action for each line. Only this batch can
     # consume a click as a continuation, never a concurrent or later tool.
     batch: object = field(default_factory=object)
@@ -173,6 +179,15 @@ class SeedAction:
     pixel_target: str = ""
 
     def valid(self) -> bool:
+        inbox = getattr(self.agent.s, "display_inbox", None)
+        if inbox:
+            if inbox.live_request.read_only:
+                return False
+            required = inbox.live_read_set(self.agent._response_displays)
+            if self.display_versions is None:
+                self.display_versions = required
+            if self.display_versions != required or not inbox.still_current(required, self.agent.s.clock.now()):
+                return False
         return bool(
             self.reply
             and self.agent.backend.response_id == self.reply
@@ -316,6 +331,7 @@ class SeedRealtimeAgent(LiveAgent):
         self._history: deque[Frame] = deque(maxlen=24)
         self._duplicate_frames = 0
         self._response_view: SentView | None = None
+        self._response_displays: dict[int, int] = {}
         self._opening: tuple[str, str | None] | None = None
         self._recent_tools: deque[dict] = deque(maxlen=24)
         self._flow: deque[dict] = deque(maxlen=96)
@@ -359,6 +375,17 @@ class SeedRealtimeAgent(LiveAgent):
             )
         if self._multi_display():
             instructions += "\nREAD ONLY 是其他共享屏的只读上下文，只能操作带 CLICK AREA 的主画面。"
+        inbox = getattr(self.s, "display_inbox", None)
+        if inbox:
+            locations = "、".join(
+                f"第{i}屏 DISPLAY {d['id']} 原点{d['origin']} 宽{d['width_pt']} 高{d['height_pt']}"
+                for i, d in enumerate(inbox.displays.values(), 1)
+            )
+            instructions += (
+                f"\n共享范围按操作屏在前排序，坐标向右向下增大。{locations}。"
+                "根据屏号、左右位置、指针和可见文字辨认来源，比较时注明屏号。不同屏可能并非同时采集。"
+                "重名、看不清或缺少该屏画面时先询问。目标在只读屏时请用户先将其选为操作屏，禁止照搬坐标。"
+            )
         if self._jev and self._mode != "guide":
             instructions += (
                 "\n数字单击可见控件时填写 target，保留坐标作为附近位置提示。"
@@ -369,6 +396,8 @@ class SeedRealtimeAgent(LiveAgent):
         if self.s.mode != self._mode or self.s._closed or self.s.guard_tripped():
             raise ValueError("Desktop session changed while starting Seed-Realtime")
         self.metrics.started_t = self.s.clock.now()
+        if inbox:
+            inbox.clear(new_session=True)
         self._initial_seq = self.s.ring.seq
         self.loops = [asyncio.create_task(self._run(pump)) for pump in (self._events, self._frames, self._audio)]
 
@@ -461,9 +490,9 @@ class SeedRealtimeAgent(LiveAgent):
         if not 0 <= self._age(frames[-1]) <= MAX_AGE_S:
             return "stream_stalled"
         anchor = verified_through or sent.identical_through or sent.frame
-        expected = frames[-1].seq
+        expected = _capture_seq(frames[-1])
         for frame in reversed(frames):
-            if self._native and frame.seq != expected:
+            if self._native and _capture_seq(frame) != expected:
                 return "frame_gap"
             expected -= 1
             if not self._ready(frame):
@@ -497,11 +526,11 @@ class SeedRealtimeAgent(LiveAgent):
             if old.scope != sent.scope or old.focus != sent.focus:
                 continue
             anchor = old.identical_through or old.frame
-            expected = sent.frame.seq
+            expected = _capture_seq(sent.frame)
             for frame in reversed(frames):
                 if frame.seq > sent.frame.seq:
                     continue
-                if frame.seq != expected or not self._ready(frame) or not old.view.matches(frame):
+                if _capture_seq(frame) != expected or not self._ready(frame) or not old.view.matches(frame):
                     break
                 expected -= 1
                 if frame is anchor:
@@ -542,6 +571,8 @@ class SeedRealtimeAgent(LiveAgent):
         await self._mic_ready.wait()
         ring = self.s.ring
         seq = self._initial_seq
+        inbox = getattr(self.s, "display_inbox", None)
+        allow_context = False
         next_send = 0.0
         encode_s = 0.0
         last_cursor = None
@@ -559,15 +590,23 @@ class SeedRealtimeAgent(LiveAgent):
                 frame = ring.newest()
             previous = seq
             active = frame
-            frame = self._shared_batch(active, previous)[0]
+            if inbox:
+                # The two-fps provider budget is shared. Never let a flood of
+                # reference changes take two consecutive foreground slots.
+                if allow_context and self._ready(active):
+                    frame = inbox.live_candidate(self.s.clock.now(), self._initial_seq) or active
+                allow_context = False
+            else:
+                frame = self._shared_batch(active, previous)[0]
             context_only = frame is not active
-            seq = frame.seq
+            if not inbox or not context_only:
+                seq = frame.seq
             if not self._ready(frame):
                 self.metrics.frames_skipped += 1
                 continue
             scope = self._scope()
             focus = _focus(self.s)
-            cursor = None if context_only else shared_cursor(self.s, frame)
+            cursor = None if context_only and not inbox else shared_cursor(self.s, frame)
             last = self._views[-1] if self._views else None
             if (
                 self._native
@@ -600,7 +639,15 @@ class SeedRealtimeAgent(LiveAgent):
             self.timing.sample("encode", encode_s)
             await asyncio.sleep(max(0.0, next_send - time.monotonic()))
             sent = SentView(view, frame, scope, focus)
-            if context_only:
+            if context_only and inbox:
+                valid = (
+                    scope == self._scope()
+                    and inbox.references.get(frame.meta["display"]) is frame
+                    and self._ready(frame)
+                    and self._ready(active)
+                    and 0 <= self._age(frame) <= MAX_AGE_S
+                )
+            elif context_only:
                 valid = (
                     scope == self._scope()
                     and ring.newest() is active
@@ -616,6 +663,10 @@ class SeedRealtimeAgent(LiveAgent):
             next_send = time.monotonic() + 1 / self.backend.max_fps
             self.timing.sample("capture_to_send", self._age(frame))
             self.metrics.frames_sent += 1
+            if inbox and context_only:
+                inbox.sent_live(frame)
+            elif inbox:
+                allow_context = True
             if not context_only and self.current(sent):
                 last_cursor = cursor
                 if self._views and not self.current(self._views[-1]):
@@ -651,6 +702,9 @@ class SeedRealtimeAgent(LiveAgent):
         await asyncio.gather(flush(), self.s.stop(), cancel_cloud())
 
     def _forget(self):
+        self._response_displays = {}
+        if inbox := getattr(self.s, "display_inbox", None):
+            inbox.clear()
         self._encoder = ViewEncoder()
         self._opening = None
         self._click = None
@@ -706,6 +760,8 @@ class SeedRealtimeAgent(LiveAgent):
             self._record(ev.kind)
         if ev.kind == "response_started":
             self._superseded = False
+            if inbox := getattr(self.s, "display_inbox", None):
+                self._response_displays = inbox.live_snapshot()
             job = self._delegated_job
             self.cancel_tools()
             if job is not None and job is self.s.job and not job.done():
@@ -742,6 +798,8 @@ class SeedRealtimeAgent(LiveAgent):
                 return
         if ev.kind == "transcript_in":
             text = ev.text if ev.final or ev.replace else self.user_text + ev.text
+            if inbox := getattr(self.s, "display_inbox", None):
+                inbox.live_request = inbox.route(text)
             if ev.final and is_stop(text):
                 await self.takeover()
             elif not self._superseded and self.backend.reply_predates_speech() and _CORRECTION.match(text.strip()):
@@ -874,6 +932,9 @@ class SeedRealtimeAgent(LiveAgent):
         return await self._command(True, view, commands, line, lines)
 
     async def _command(self, drawing, view, commands, line, lines, *, pixel_target=""):
+        inbox = getattr(self.s, "display_inbox", None)
+        if inbox and inbox.live_request.read_only:
+            return {"ok": False, "error": "read_only_display", "hint": "请先确认目标屏幕，并将它设为操作屏。"}
         if commands is not None and (line is not None or lines is not None):
             return {"ok": False, "error": "Choose commands (0–1000) or lines (pixels), never both."}
         batch = _command_lines(line, commands if commands is not None else lines)

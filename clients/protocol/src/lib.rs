@@ -334,6 +334,9 @@ pub struct AxResult {
 pub struct SessionCreated {
     pub session: String,
     pub brain: String,
+    /// Owner-only opt-in for segmented views. Absent for single-display clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_segments: Option<bool>,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
