@@ -196,6 +196,7 @@ class OpenAIRealtimeBackend:
         # later. Keep only recent speech IDs, never any audio or text.
         speech_items: deque[str] = deque(maxlen=64)
         cancelled_responses: set[str] = set()
+        recent_cancellations: deque[tuple[str, str]] = deque(maxlen=64)
         output_events = (*self.text_delta_events, *self.audio_delta_events, self.function_call_event)
         while True:
             try:
@@ -249,6 +250,13 @@ class OpenAIRealtimeBackend:
                 if resp.get("status") == "cancelled":
                     response_id = resp.get("id")
                     if isinstance(response_id, str) and response_id:
+                        # A replay can interrupt the next reply and count usage twice.
+                        event_id = ev.get("event_id")
+                        if isinstance(event_id, str) and event_id:
+                            key = (response_id, event_id)
+                            if key in recent_cancellations:
+                                continue
+                            recent_cancellations.append(key)
                         cancelled_responses.add(response_id)
                     yield LiveEvent("interrupted")
                 if resp.get("usage"):

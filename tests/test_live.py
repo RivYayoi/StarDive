@@ -447,6 +447,53 @@ def test_realtime_ignores_late_output_from_cancelled_responses(backend_type, tex
     ]
 
 
+@pytest.mark.parametrize(
+    ("backend_type", "text_event", "audio_event"),
+    [
+        (OpenAIRealtimeBackend, "response.output_text.delta", "response.output_audio.delta"),
+        (QwenOmniBackend, "response.text.delta", "response.audio.delta"),
+    ],
+)
+def test_replayed_cancellation_does_not_interrupt_the_next_response(backend_type, text_event, audio_event):
+    cancelled = {
+        "type": "response.done",
+        "event_id": "e1",
+        "response": {"id": "A", "status": "cancelled", "usage": {"input_tokens": 3}},
+    }
+    messages = [
+        cancelled,
+        {"type": text_event, "response_id": "B", "delta": "new "},
+        {"type": audio_event, "response_id": "B", "delta": "AgA="},
+        cancelled,  # Replaying A must not flush B's audio or count A's usage twice.
+        {"type": text_event, "response_id": "B", "delta": "reply"},
+        {"type": audio_event, "response_id": "B", "delta": "AwA="},
+        {"type": "response.done", "response": {"id": "B", "status": "completed", "usage": {"input_tokens": 5}}},
+        {"type": "input_audio_buffer.speech_stopped"},
+    ]
+
+    async def run():
+        backend = backend_type(api_key="fixture")
+        backend._ws = Mock(recv=AsyncMock(side_effect=map(json.dumps, messages)))
+        async with aclosing(backend.events()) as stream:
+            events = []
+            async for event in stream:
+                if event.kind == "activity":
+                    return events
+                events.append(event)
+
+    assert asyncio.run(run()) == [
+        LiveEvent("interrupted"),
+        LiveEvent("usage", usage=Usage(in_text=3)),
+        LiveEvent("turn_complete"),
+        LiveEvent("transcript_out", text="new "),
+        LiveEvent("audio_out", audio=b"\x02\x00"),
+        LiveEvent("transcript_out", text="reply"),
+        LiveEvent("audio_out", audio=b"\x03\x00"),
+        LiveEvent("usage", usage=Usage(in_text=5)),
+        LiveEvent("turn_complete"),
+    ]
+
+
 def local_session():
     cfg = Config(provider="fake:scripted", decider="local", grounder="", live_provider="fake:fixture")
     s = Session(cfg)
