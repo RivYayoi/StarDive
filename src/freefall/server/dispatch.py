@@ -122,8 +122,9 @@ def _reported_name(name: str) -> str:
 
 
 class WireGate(SafetyGate):
-    def __init__(self, session, decider):
+    def __init__(self, session, decider, *, direct=False):
         self.s = session
+        self.direct = direct
         cfg = session.cfg
         live = session.mode != "dry-run"
         super().__init__(
@@ -132,18 +133,15 @@ class WireGate(SafetyGate):
             confirm=self.ask,
             threshold=cfg.risk_threshold,
             timeout_s=cfg.risk_timeout_s,
-            # risk_check = "off" only applies to dry runs. In background and
-            # drive mode, sends, deletes, purchases, payments and credentials
-            # are always risk-checked, whatever the config file says; they ask
-            # first unless the user turned confirmations off in the app.
-            mode=cfg.risk_check if not live else "mutating",
-            confirmations=getattr(session, "confirmations", True),
+            mode="off" if direct else "mutating" if live else cfg.risk_check,
+            confirmations=not direct and getattr(session, "confirmations", True),
             platform=getattr(session, "platform", None),
             fast_path=cfg.risk_fast_path,
         )
 
         self.held = session.held
         self.line = session.typed_line
+        self.unverified_target: Command | None = None
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
@@ -192,8 +190,18 @@ class WireGate(SafetyGate):
         await s.label("Working")
         return approved is True
 
+    def ordered_verdict(self, cmd, v):
+        v = super().ordered_verdict(cmd, v)
+        if self.direct and v.action == "confirm":
+            v.action = "allow"
+        return v
+
     async def finalize(self, cmd, v):
         v = self.ordered_verdict(cmd, v)
+        if self.direct:
+            return await super().finalize(cmd, v)
+        if cmd is self.unverified_target and self.confirmations and v.action == "allow":
+            v.action, v.reason = "confirm", "target is unverified because the app's safety information is out of date"
         s = self.s
         await s.emit(
             "computer.safety.finished",
@@ -223,6 +231,8 @@ VENDOR_NAMES = {
     "openai": "OpenAI",
     "anthropic": "Anthropic",
     "gemini": "Gemini",
+    "ark": "Doubao",
+    "raixis": "Raixis",
     "deepseek": "DeepSeek",
     "vercel": "Vercel AI Gateway",
     "typesafe": "Typesafe",
@@ -230,7 +240,7 @@ VENDOR_NAMES = {
 
 
 class MissingKey(ValueError):
-    """The chosen model needs an API key that is not set (code `missing_key`).
+    """The chosen model needs an API key (or Raixis sign-in) that is not set (code `missing_key`).
 
     The message leads with "No key for <provider>." so it survives the Mac
     overlay's 40 characters."""
@@ -238,6 +248,12 @@ class MissingKey(ValueError):
     def __init__(self, vendor: str, env: str, platform: str | None = None):
         """`platform`: the client's, from session.create (the Mac app sends none)."""
         self.vendor, self.env = vendor, env
+        if vendor == "raixis":
+            if os.environ.get("FREEFALL_APP_KEYS") is not None:
+                super().__init__("Not signed in to Raixis. Sign in in Settings > Models or run `stardive login`.")
+            else:
+                super().__init__("Not signed in to Raixis. Run `stardive login` to sign in.")
+            return
         name = VENDOR_NAMES.get(vendor, vendor)
         if os.environ.get("FREEFALL_APP_KEYS") is not None:
             # StarDive.app started this brain (cli.APP_KEYS_ENV) and strips
@@ -309,6 +325,7 @@ class WireSink(Executor):
         # last await before a line is posted.
         self.stopping = lambda: False
         self.releasing = lambda: False
+        self.live_action = None
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -331,8 +348,12 @@ class WireSink(Executor):
         if cmd.verb == "task":
             await s.publish_tasks()
         if s.local:
+            if self.live_action and cmd.verb != "release" and not await self.live_action.check_target(cmd):
+                return ExecResult(cmd, error="stale_target")
             s.sent_cmd_id = s.cmd_id  # runs here, in the brain: not withdrawn
             res = await super().execute(cmd, frame)
+            if self.live_action and res.error is None:
+                self.live_action.acknowledged(cmd)
             if cmd.verb == "scroll" and res.error is None:
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
@@ -384,6 +405,16 @@ class WireSink(Executor):
                 typed_table = _type_source(cmd, s.elements.for_frame(frame.width, frame.height))
         decided = s.clock.now()
         await s.label("Working")
+        action = self.live_action if cmd.verb != "release" and not self.releasing() else None
+        if action and not await action.check_target(cmd):
+            return ExecResult(cmd, error="stale_target")
+        if action and cmd.verb == "type" and action.after_click:
+            item["after_click"] = action.after_click
+        if action and "target" in item and action.verified_through is not None:
+            # After confirmation, the Mac checks its own 1.5 s dispatch
+            # deadline from the last verified mapping. Coordinates and the
+            # model's source VIEW never move to an unchecked newer frame.
+            item["seq"] = item["frame_seq"] = action.verified_through.seq
         if self.stopping():
             # A stop or interrupt landed while the label went out: post nothing.
             return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
@@ -392,7 +423,16 @@ class WireSink(Executor):
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
         s.sent_cmd_id = s.cmd_id
+        if action:
+            sent_at = s.clock.now()
+            serial = s.serial
+            action.trace_command("dispatch", cmd, serial)
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        if action:
+            if reply:
+                action.agent.timing.sample("action_ack", s.clock.now() - sent_at)
+            phase = "no_ack" if not reply else "ack" if reply.get("ok") is True else "failed"
+            action.trace_command(phase, cmd, serial)
         if not reply or reply.get("ok") is not True:
             error = (reply or {}).get("error") or "no acknowledgement"
             if typed_table and item.get("ax_only") and isinstance(error, str) and error.startswith(AX_FOCUS_FAILED):
@@ -439,6 +479,16 @@ class WireSink(Executor):
             display = observed.get("opened_app")
             if isinstance(display, str) and display.isprintable() and len(display) <= 256:
                 result.opened_app = display
+        if action:
+            bound = s.mode == "background" and isinstance(observed, dict) and observed.get("text_target") == "bound"
+            bundle = observed.get("opened_bundle") if isinstance(observed, dict) else None
+            action.acknowledged(
+                cmd,
+                opened_app=result.opened_app,
+                opened_bundle=bundle if isinstance(bundle, str) and 0 < len(bundle) <= 256 else None,
+                text_target=item["cmd_id"] if bound else None,
+                posted_client_t=result.posted_client_t,
+            )
         return result
 
 
@@ -623,7 +673,9 @@ class SessionBrain(Brain):
         # and a denied or stopped line never reaches the client).
         preview = target(cmd, frame) if cmd.verb in MUTATING and cmd.verb != "copy" and s.mode != "guide" else None
         cmd_id = s.cmd_id
-        if preview:
+        if self.gate.direct:
+            preview = None
+        elif preview:
             await s.emit("computer.safety.started", cmd_id=cmd_id, target=preview, frame_seq=frame.seq)
         else:
             await s.emit("computer.safety.started", cmd_id=cmd_id)
@@ -657,6 +709,8 @@ class SessionBrain(Brain):
             self._refused_turn = True
             self.interrupt("command rejected")
             if error == "stale_target":
+                if self.executor.live_action:
+                    return
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif error == "type_target_mismatch":
@@ -783,9 +837,12 @@ class SessionBrain(Brain):
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
-        # The table read for this frame, as a planner turn waits for it
-        # (BrainLoop._turn): the client sends it just after the frame.
-        table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        # Seed has already mapped view pixels into source pixels. No element
+        # IDs to parse. Only a real click or drop needs a table for the gate.
+        direct = self.executor.live_action is not None
+        table = None
+        if self.elements and not direct:
+            table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
@@ -795,7 +852,17 @@ class SessionBrain(Brain):
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
-                    if self.elements:
+                    if (
+                        self.elements
+                        and not self.gate.direct
+                        and (
+                            not direct
+                            or (
+                                self.executor.s.mode in ("drive", "background")
+                                and cmd.verb in ("click", "double", "drag")
+                            )
+                        )
+                    ):
                         # The gate names what a pixel click lands on from this
                         # table (`_plan`, then the name and dialog floors). A
                         # direct command has no task words for the offline
@@ -805,6 +872,16 @@ class SessionBrain(Brain):
                         # the batch may have opened a dialog.
                         newest = self.ring.newest() or frame
                         self.table = await self.elements.wait_for(newest.seq, frame.width, frame.height)
+                        # On timeout wait_for may return the previous table.
+                        # Never clear a potential Send click using an old label.
+                        # A canvas that never provided tables still uses pixels.
+                        if (
+                            direct
+                            and self.elements.received
+                            and (self.table is None or self.table.frame_seq < newest.seq)
+                        ):
+                            self.table = None
+                            self.gate.unverified_target = cmd
                     t = self.clock.now()
                     await self._dispatch(cmd, ActionTiming.unplanned(1, i, cmd.raw, frame.t, t), frame)
                     last = self.timings[-1].extra
