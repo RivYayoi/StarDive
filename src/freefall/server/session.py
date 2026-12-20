@@ -445,7 +445,8 @@ class Session:
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
-        self.request_pointer = None  # {x, y} global points sent with the current request
+        self.request_pointer = None  # the most recent talk-key release for on-device transcription
+        self._start_pointer = None  # handed to start() once, immediately before the call
         self.telemetry = None  # also set by the bench for planner runs
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
@@ -823,7 +824,7 @@ class Session:
         """A transcript the app made on device after this brain could not
         transcribe the recording: the same path as this brain's own (noise
         tags dropped, a stop word stops, anything else is the user's task)."""
-        await self.listen(b"", transcript=text)
+        await self.listen(b"", transcript=text, pointer=self.request_pointer)
 
     async def _spoken_display_hint(self, text: str, pcm: bytes) -> DisplayRequest | None:
         """Local SenseVoice can miss a leading direction. A second reading
@@ -853,7 +854,7 @@ class Session:
             return None
         return DisplayRequest(location.sources, read_only=True, unresolved=True)
 
-    async def listen(self, pcm, early=None, transcript: str | None = None, *, selection=None):
+    async def listen(self, pcm, early=None, transcript: str | None = None, *, selection=None, pointer=None):
         try:
             failure = None
             text = transcript
@@ -881,6 +882,7 @@ class Session:
                 return
             if not self.guard_tripped():
                 hint = await self._spoken_display_hint(text, pcm) if self.display_inbox and not selection else None
+                self._start_pointer = pointer
                 if hint is not None:
                     await self.start(text, user=True, display_hint=hint)
                 else:
@@ -1038,10 +1040,12 @@ class Session:
                     return
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
-                self.request_pointer = _point(d.get("pointer"))
+                pointer = self.request_pointer = _point(d.get("pointer"))
                 early, self.early = self.early, None
                 selection = self._guide_selection(d.get("guide_points"))
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early, selection=selection))
+                self.transcription = asyncio.create_task(
+                    self.listen(bytes(self.audio), early, selection=selection, pointer=pointer)
+                )
                 self.drop_audio()
             case "input.text.append":
                 replay = d.get("replay", False)
@@ -1061,7 +1065,8 @@ class Session:
                     # as speech, with the pointer from its input.audio.end.
                     await self.heard(d["text"])
                 else:
-                    self.request_pointer = _point(d.get("pointer"))
+                    self.request_pointer = None
+                    pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
                     selection = None if replay or required else self._guide_selection(d.get("guide_points"))
@@ -1070,6 +1075,7 @@ class Session:
                         if not selection:
                             raise ValueError("所选点不在共享窗口中，请清除标记后重新定位。")
                     await self.acknowledge_manual_input()
+                    self._start_pointer = pointer
                     await self.start(d["text"], user=not replay, **({"selection": selection} if selection else {}))
             case "client.state":
                 held = d.get("held", [])
@@ -1466,6 +1472,8 @@ class Session:
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
+        # Take the request's point before waiting or checking for a busy session.
+        pointer, self._start_pointer = self._start_pointer, None
         await self.wait_finishing_job()
         self.idle()
         if selection and (self.mode != "guide" or self._closed):
@@ -1505,7 +1513,7 @@ class Session:
                 and (mode or self.mode) == "background"
                 and resolve_platform(self.platform) == "linux"
             ):
-                return self.start_instant(text, intent, mode, decider, user=user)
+                return self.start_instant(text, intent, mode, decider, user=user, pointer=pointer)
         await self._require_key_async(provider or self.cfg.provider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
@@ -1899,7 +1907,7 @@ class Session:
         "unchecked": "scroll sent, but no new screen frame came to check that anything moved.",
     }
 
-    def start_instant(self, text, intent, mode=None, decider=None, user=False):
+    def start_instant(self, text, intent, mode=None, decider=None, user=False, *, pointer=None):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
         self.mode = mode or self.mode
         t = self.tasks.add(text, activate=True)
@@ -1910,17 +1918,16 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
-        self.job = asyncio.create_task(self.run_instant(t, intent, decider))
+        self.job = asyncio.create_task(self.run_instant(t, intent, decider, pointer=pointer))
         return self.describe(t)
 
-    def pointer_px(self, frame):
+    def pointer_px(self, frame, p):
         """The pointer sent with this request (push to talk), in `frame`
         pixels, or None: typed text carries none, so its scrolls land at the
         frame centre and a typed "click" asks the user to point and say it."""
-        p = self.request_pointer
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
 
-    async def run_instant(self, t, intent, decider=None):
+    async def run_instant(self, t, intent, decider=None, *, pointer=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
         b = None
@@ -1936,7 +1943,7 @@ class Session:
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: StarDive needs Screen Recording to act.")
-                point = self.pointer_px(frame)
+                point = self.pointer_px(frame, pointer)
                 lines = instant.plan(intent, frame.width, frame.height, point)
                 mapped = point is not None and intent.kind in ("click", "scroll", "repeat")
                 if mapped:

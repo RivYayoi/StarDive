@@ -311,6 +311,92 @@ def test_drive_consent_omitted_from_planner_hints():
     asyncio.run(run())
 
 
+def test_rejected_followup_cannot_move_an_instant_waiting_for_its_first_frame():
+    async def run():
+        sent = []
+
+        async def record(message):
+            event = json.loads(message)
+            if event["type"] == "computer.commands":
+                (cmd,) = event["data"]["cmds"]
+                sent.append(cmd)
+                reply = dict(results=[dict(cmd_id=cmd["cmd_id"], ok=True)])
+                await s.receive(json.dumps(dict(type="computer.command.results", data=reply)))
+
+        s = Session(Config(provider="fake", decider="fake"), ws=SimpleNamespace(send=record))
+        try:
+            display = dict(id=7, origin=[0, 0], width_pt=1280, height_pt=960)
+            await s.create(dict(mode="dry-run", capture="app", target_app="Fixture", displays=[display]))
+
+            async def click(x, y):
+                data = dict(text="click", pointer=dict(x=x, y=y))
+                await s.receive(json.dumps(dict(type="input.text.append", data=data)))
+
+            await click(405, 5)
+            with pytest.raises(ValueError, match="busy"):
+                await click(415, 8)
+            await s.receive(frame(17))
+            meta = dict(seq=17, display=7, scale=1, region=[400, 0, 128, 96])
+            await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
+            await s.job
+            assert [c["line"] for c in sent] == ["click 5 5"]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_transcript_keeps_the_release_pointer_across_a_typed_request(monkeypatch, early):
+    async def run():
+        started, finish = asyncio.Event(), asyncio.Event()
+        sent = []
+
+        async def transcribe(self, pcm, rate):
+            started.set()
+            await finish.wait()
+            return "click"
+
+        async def record(message):
+            event = json.loads(message)
+            if event["type"] == "computer.commands":
+                (cmd,) = event["data"]["cmds"]
+                sent.append(cmd["line"])
+                reply = dict(results=[dict(cmd_id=cmd["cmd_id"], ok=True)])
+                await s.receive(json.dumps(dict(type="computer.command.results", data=reply)))
+
+        monkeypatch.setattr("freefall.audio.stt.FakeSTT.transcribe", transcribe)
+        cfg = Config(stt="fake:fixture", stt_early="on" if early else "off", provider="fake", decider="fake")
+        s = Session(cfg, ws=SimpleNamespace(send=record))
+        try:
+            display = dict(id=7, origin=[0, 0], width_pt=1280, height_pt=960)
+            await s.create(dict(mode="dry-run", capture="app", target_app="Fixture", displays=[display]))
+            await s.receive(frame(17))
+            meta = dict(seq=17, display=7, scale=1, region=[400, 0, 128, 96])
+            await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
+            await s.receive(HEADER.pack(2, 0.3, 1) + b"\x00\x10\x00\xf0" * 7200 + bytes(19200))
+            if early:
+                await asyncio.wait_for(started.wait(), 1)
+            await s.receive(json.dumps(dict(type="input.audio.end", data=dict(pointer=dict(x=405, y=5)))))
+            await asyncio.wait_for(started.wait(), 1)
+            typed = dict(text="scroll down", pointer=dict(x=415, y=8))
+            await s.receive(json.dumps(dict(type="input.text.append", data=typed)))
+            await s.job
+            finish.set()
+            await s.transcription
+            await s.job
+            await s.call("run_task", text="scroll down")
+            await s.job
+            with pytest.raises((TypeError, ValueError)):
+                await s.call("run_task", text="scroll down", pointer=dict(x=405, y=5))
+            assert sent == ["scroll 15 8 0 360", "click 5 5", "scroll 64 48 0 360"]
+        finally:
+            finish.set()
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_stale_replans(monkeypatch):
     planner = FakeProvider(script=["click 2 3\npress space\n", 'done "new"'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
