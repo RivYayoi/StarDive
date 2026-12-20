@@ -1,7 +1,9 @@
-"""Exercise doctor through the real Gemini adapter without sending requests."""
+"""Exercise provider pings without sending requests."""
 
+import asyncio
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from freefall import cli
@@ -69,6 +71,45 @@ def test_explicit_pings_replace_defaults_and_failures_reach_summary(doctor):
 
 def test_plain_doctor_does_not_ping(doctor):
     assert doctor()[0] == []
+
+
+@pytest.mark.parametrize(
+    ("status", "close_error"),
+    [(200, None), (200, OSError), (503, None), (503, httpx.CloseError), (None, httpx.CloseError)],
+)
+def test_ping_closes_the_provider_client_on_its_own_loop(monkeypatch, status, close_error):
+    # Both doctor and bench run each ping in a fresh asyncio.run().
+    opened, closed = [], []
+
+    def reply(request):
+        opened.append(asyncio.get_running_loop())
+        if status is None:
+            raise asyncio.CancelledError
+        return httpx.Response(status, text='data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')
+
+    class Client(httpx.AsyncClient):
+        def __init__(self, **kwargs):
+            super().__init__(transport=httpx.MockTransport(reply), **kwargs)
+
+        async def aclose(self):
+            await super().aclose()
+            closed.append(asyncio.get_running_loop())
+            if close_error:
+                raise close_error("connection closed during cleanup")
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    monkeypatch.delenv("FREEFALL_OPENAI_COMPATIBLE_BASE_URL", raising=False)
+    cfg = Config(base_urls={"openai-compatible": "http://127.0.0.1:8080/v1"}, key_envs={})
+    ping = cli._ping("openai-compatible:fixture", cfg)
+    if status is None:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(ping)
+    else:
+        ok, message = asyncio.run(ping)
+        assert ok == (status == 200)
+        assert ("first token" if ok else "HTTP 503") in message
+    assert len(opened) == 1
+    assert closed == opened
 
 
 def test_shared_key_does_not_turn_a_text_ping_into_a_live_session(monkeypatch):
