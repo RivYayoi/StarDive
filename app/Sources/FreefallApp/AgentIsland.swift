@@ -431,7 +431,8 @@ struct AgentIsland: View {
                     else if state.mode != item { state.mode = item }
                 } label: {
                     let note = item == .guide ? tr("指着问，只解释和标注", "Point and ask · No actions") : item.note
-                    Label(item.title + "  " + note, systemImage: locked ? "lock" : item == state.effectiveMode ? "checkmark" : item.icon)
+                    Label(item.title + "  " + (locked ? InputMode.lockedDriveAction : note),
+                          systemImage: locked ? "lock" : item == state.effectiveMode ? "checkmark" : item.icon)
                 }
             }
             Divider()
