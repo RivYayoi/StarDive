@@ -88,6 +88,10 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.mode == Mode::Drive {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
+    // session.create limits target_app to 256 Unicode characters.
+    if a.private.as_ref().is_some_and(|name| name.chars().count() > 256) {
+        return Err("--private needs an app name or path of at most 256 characters".into());
+    }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
     if a.mode == Mode::Background && a.private.is_none() {
@@ -695,6 +699,42 @@ mod tests {
     }
 
     #[test]
+    fn linux_background_reports_an_empty_first_table_after_filtering() {
+        // Freefall #2418: a GTK 4 button at (0, 0) mapped into a frame starting at
+        // (47, 19). The tree contains a button, but its centre is off frame.
+        let outside = [-47, -19, 65, 44];
+        let linux = "seeddive-linux/0.0.2";
+        for (client, mode, rect, warn) in [
+            (linux, "background", outside, true),
+            (linux, "background", [16, 401, 65, 44], false),
+            (linux, "dry-run", outside, false),
+            (linux, "guide", outside, false),
+            ("seeddive-windows/0.0.2", "background", outside, false),
+        ] {
+            let (url, brain) = stub_brain(anthropic_brain());
+            let mut args = parse_args(&s(&["--mode", mode, "--private", "Fixture"])).unwrap();
+            args.brain = url;
+            args.text = Some("test".into());
+            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+            h.tree.borrow_mut().push(crate::privacy::AxNode {
+                owner: Some(FAKE_TARGET),
+                role: "button".into(),
+                enabled: true,
+                rect,
+                ..Default::default()
+            });
+            let lines = run(client, &args, backends).unwrap();
+            let got = brain.join().unwrap();
+            assert!(got.frames > 0);
+            assert!(got.kinds.iter().any(|k| k == "ax.elements"));
+            assert!(got.kinds.iter().any(|k| k == "input.text.append"));
+            let warning = "capture: first frame has no usable accessibility elements";
+            assert_eq!(lines.iter().any(|l| l.starts_with(warning)), warn, "{lines:?}");
+            assert!(!lines.iter().any(|l| l.contains("sent no frame")));
+        }
+    }
+
+    #[test]
     fn a_bare_launch_connects_and_sends_no_frame() {
         // The Linux menu entry runs `freefall` with no arguments: it used to
         // send one full-screen frame before looking at --text.
@@ -756,6 +796,21 @@ mod tests {
         assert_eq!(brain.join().unwrap().frames, 0);
         assert!(asked.borrow()[0].contains("OpenAI is new"), "{:?}", asked.borrow());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn private_target_must_fit_the_session_create_limit() {
+        let path = |n| format!(r"C:\{}\App.exe", "界".repeat(n));
+        let (limit, over) = (path(245), path(246));
+        assert_eq!(limit.chars().count(), 256);
+        for mode in ["background", "dry-run", "guide"] {
+            let parse = |name| parse_args(&s(&["--mode", mode, "--private", name]));
+            assert_eq!(parse(&limit).unwrap().private, Some(limit.clone()));
+            assert_eq!(
+                parse(&over).unwrap_err(),
+                "--private needs an app name or path of at most 256 characters"
+            );
+        }
     }
 
     #[test]
