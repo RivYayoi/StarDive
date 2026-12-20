@@ -214,10 +214,18 @@ mod tests {
             assert_eq!(run(role, &["doDefault"]), ["doDefault"]);
             assert!(run(role, &["check"]).is_empty());
         }
+        for role in ["list item", "tree item"] {
+            for verb in ["check", "uncheck"] {
+                assert_eq!(run(role, &["showContextMenu", verb]), [verb], "{role}");
+                assert_eq!(run(role, &[verb, "toggle"]), ["toggle"]);
+            }
+            assert!(run(role, &["doDefault", "showContextMenu"]).is_empty());
+            assert!(run(role, &["check", "uncheck"]).is_empty());
+        }
         for role in [
             "paragraph",
             "image",
-            "list item",
+            "table row",
             "table cell",
             "document web",
             "entry",

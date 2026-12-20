@@ -214,6 +214,10 @@ fn press_actions(role_name: &str) -> &'static [&'static str] {
             &CHECKABLE_PRESS_ACTIONS
         }
         "push button" | "button" | "link" | "page tab" | "menu item" => &PRESS_ACTIONS,
+        // Chromium exposes checkable options as list items. Keep doDefault off rows.
+        "list item" | "tree item" => &[
+            "click", "press", "activate", "toggle", "jump", "open", "check", "uncheck",
+        ],
         _ => &["click", "press", "activate", "toggle", "jump", "open"],
     }
 }
@@ -439,6 +443,19 @@ pub mod tests {
     use super::*;
     use freefall_client_core::privacy::element_table;
     use std::collections::HashMap;
+
+    #[test]
+    fn press_fallbacks_keep_the_ordinary_actions_in_order() {
+        let ordinary = press_actions("table row");
+        for (native, extra) in [
+            ("push button", &["dodefault"][..]),
+            ("check box", &["dodefault", "check", "uncheck"]),
+            ("list item", &["check", "uncheck"]),
+            ("tree item", &["check", "uncheck"]),
+        ] {
+            assert_eq!(press_actions(native), [ordinary, extra].concat(), "{native}");
+        }
+    }
 
     #[test]
     fn a_press_is_found_whatever_the_desktop_language() {
