@@ -388,6 +388,48 @@ def test_handshake_cancel_closes_websocket(socket):
     asyncio.run(run(), debug=True)
 
 
+@pytest.mark.parametrize("status", ["cancelled", "canceled", "failed", "incomplete"])
+@pytest.mark.parametrize("previous", [False, True])
+def test_late_output_after_an_unsuccessful_reply_without_created(socket, status, previous):
+    from contextlib import aclosing
+
+    async def run():
+        backend = make_backend(SPEC, config())
+        backend._ws = socket
+        if previous:
+            # An earlier completed response leaves its ID on the connection.
+            socket.push("response.created", response={"id": "P"})
+            socket.push("response.done", response={"id": "P", "status": "completed"})
+        ended = {"id": "A", "status": status, "usage": {"input_tokens": 3}}
+        socket.push("response.done", response=ended)
+        socket.push("response.created", response={"id": "B"})
+        socket.push("response.text.delta", response_id="B", delta="new ")
+        socket.push("response.audio.delta", response_id="A", delta="CQA=")
+        socket.push("response.text.done", response_id="A", text="late")
+        socket.push("response.function_call_arguments.done", response_id="A", call_id="old", name="say", arguments="{}")
+        socket.push("response.done", response=ended)
+        socket.push("response.audio_transcript.delta", response_id="B", delta="reply")
+        socket.push("response.audio.delta", response_id="B", delta="AgA=")
+        socket.push("response.done", response={"id": "B", "status": "completed", "usage": {"input_tokens": 5}})
+        socket.push("input_audio_buffer.speech_stopped")
+        events = []
+        async with aclosing(backend.events()) as stream, asyncio.timeout(2):
+            async for event in stream:
+                if event.kind == "activity":
+                    break
+                events.append(event)
+        return events
+
+    events = asyncio.run(run())
+    assert [e.text for e in events if e.kind == "transcript_out"] == ["new ", "reply"]
+    assert [e.audio for e in events if e.kind == "audio_out"] == [b"\x02\x00"]
+    assert [e.usage.in_text for e in events if e.usage] == [3, 5]
+    kinds = [e.kind for e in events]
+    assert "tool_call" not in kinds
+    assert kinds.count("interrupted") == 1 and kinds.count("turn_complete") == (3 if previous else 2)
+    assert kinds.count("error") == (1 if status in ("failed", "incomplete") else 0)
+
+
 def test_fresh_speech_retires_prior_call_and_keeps_session(socket):
     async def run():
         handshake(socket)

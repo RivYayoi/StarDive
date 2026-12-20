@@ -341,13 +341,14 @@ class QwenOmniBackend:
                     response = ev["response"]
                     self._responding = False
                     status = response.get("status")
-                    if status in ("cancelled", "canceled"):
+                    if status in ("cancelled", "canceled", "failed", "incomplete"):
+                        # A terminal event can carry an ID even when response.created was missing.
+                        if isinstance(rid, str) and rid:
+                            self._retired.add(rid)
                         self._discard_turn()
                         yield LiveEvent("interrupted")
-                    elif status in ("failed", "incomplete"):
-                        self._discard_turn()
-                        yield LiveEvent("interrupted")
-                        yield LiveEvent("error", text="Qwen response was not completed")
+                        if status in ("failed", "incomplete"):
+                            yield LiveEvent("error", text="Qwen response was not completed")
                     else:
                         await self._finish_calls()
                     usage = response.get("usage")
