@@ -11,7 +11,7 @@
 //!   under it is walked or listed.
 //! - Hidden subtrees (no SHOWING state) are skipped, and the walk is capped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use freefall_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
 
@@ -28,13 +28,20 @@ pub fn role(name: &str) -> (&'static str, bool) {
         "menu item" | "check menu item" | "radio menu item" => ("menuitem", false),
         "table cell" => ("cell", false),
         "list item" | "table row" | "tree item" => ("row", false),
-        "check box" => ("checkbox", false),
+        "check box" | "switch" => ("checkbox", false),
         "radio button" => ("radio", false),
         "combo box" => ("combobox", false),
         "slider" | "spin button" => ("slider", false),
         "label" | "static" | "paragraph" | "heading" | "caption" => ("text", false),
         "image" | "icon" => ("image", false),
         "frame" | "window" | "dialog" => ("window", false),
+        "document"
+        | "document frame"
+        | "document web"
+        | "document text"
+        | "document spreadsheet"
+        | "document presentation"
+        | "document email" => ("document", false),
         _ => ("group", false),
     }
 }
@@ -277,11 +284,14 @@ impl Walk<'_> {
         ok
     }
 
-    fn node(&mut self, obj: &ObjRef, depth: usize) -> Option<Accessible> {
+    fn node(&mut self, obj: &ObjRef, depth: usize, seen: &mut HashSet<ObjRef>) -> Option<Accessible> {
         if depth > MAX_DEPTH || self.nodes >= MAX_NODES {
             return None;
         }
         self.nodes += 1;
+        if !seen.insert(obj.clone()) {
+            return None;
+        }
         let info = self.src.info(obj).ok()?;
         // The application root has no SHOWING state; below it, hidden
         // subtrees (other tabs, closed menus) are skipped.
@@ -328,11 +338,15 @@ impl Walk<'_> {
             rect,
             obj: obj.clone(),
         });
+        // The same object can be reachable twice. Keep different dialogs
+        // separate so deduplication cannot hide a control's context.
+        let mut inner = HashSet::new();
+        let seen = if a.dialog { &mut inner } else { seen };
         for child in self.src.children(obj).unwrap_or_default() {
             if child.bus != obj.bus && !self.owned_by_target(&child.bus) {
                 continue;
             }
-            if let Some(c) = self.node(&child, depth + 1) {
+            if let Some(c) = self.node(&child, depth + 1, seen) {
                 a.children.push(c);
             }
         }
@@ -362,8 +376,9 @@ pub fn read_tree(
         listed: Vec::new(),
     };
     let mut roots = Vec::new();
+    let mut seen = HashSet::new();
     for app in &apps {
-        if let Some(a) = w.node(app, 0) {
+        if let Some(a) = w.node(app, 0, &mut seen) {
             roots.push(to_ax(&a, target));
         }
     }
@@ -475,6 +490,41 @@ pub mod tests {
         assert_eq!(names, ["User", "Log in"]);
         assert_eq!(role("spin button"), ("slider", false));
         assert_eq!(role("unknown thing"), ("group", false));
+    }
+
+    #[test]
+    fn switches_and_documents_are_listed_controls() {
+        // GTK 4 reports a GtkSwitch as "switch" with a "toggle" action.
+        assert_eq!(role("switch"), ("checkbox", false));
+        // AT-SPI document roles are the same whole-page/document role that
+        // Windows UIA reports as "document" (not a single-line text field).
+        for name in [
+            "document",
+            "document frame",
+            "document web",
+            "document text",
+            "document spreadsheet",
+            "document presentation",
+            "document email",
+        ] {
+            assert_eq!(role(name), ("document", false), "{name}");
+        }
+        let app = TargetBinding { pid: 3, start_time: 4 };
+        let acc = |role: &str, name: &str, rect| Accessible {
+            role_name: role.into(),
+            name: name.into(),
+            enabled: true,
+            rect,
+            ..Default::default()
+        };
+        let mut win = acc("frame", "Role fixture", [0, 0, 300, 200]);
+        win.children = vec![
+            acc("document web", "Page", [0, 0, 300, 150]),
+            acc("switch", "Notifications", [10, 10, 80, 30]),
+        ];
+        let (table, _) = element_table(&[to_ax(&win, app)], app, [300, 200]);
+        let rows: Vec<_> = table.iter().map(|e| (e.role.as_str(), e.title.as_deref())).collect();
+        assert_eq!(rows, [("document", Some("Page")), ("checkbox", Some("Notifications"))]);
     }
 
     #[test]

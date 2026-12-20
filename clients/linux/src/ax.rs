@@ -2,7 +2,7 @@
 //! act on its elements without the pointer (Action, Component.GrabFocus,
 //! EditableText). Generic over the D-Bus seam so it is tested on any OS.
 
-use freefall_client_core::backend::{Accessibility, AxAction};
+use freefall_client_core::backend::{Accessibility, AxAction, ElementSource};
 use freefall_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 
@@ -28,6 +28,25 @@ impl<S: Source> AtspiAx<S> {
 }
 
 impl<S: Source> Accessibility for AtspiAx<S> {
+    fn element_source(&self, e: &AxElement) -> ElementSource {
+        // Match the session's one-pixel tolerance on the full walk. Even a
+        // second object just outside the 150-row table makes the row ambiguous.
+        let rect = [e.x, e.y, e.w, e.h];
+        let mut matches = self.listed.iter().filter(|l| {
+            l.role == e.role
+                && l.title == e.title
+                && l.label == e.label
+                && l.rect.iter().zip(rect).all(|(a, b)| a.abs_diff(b) <= 1)
+        });
+        let Some(first) = matches.next() else {
+            return ElementSource::Ambiguous;
+        };
+        if matches.any(|other| other.obj != first.obj) {
+            return ElementSource::Ambiguous;
+        }
+        ElementSource::Object(first.obj.bus.clone(), first.obj.path.clone())
+    }
+
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         let (roots, listed) = atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame)?;
         self.listed = listed;
@@ -124,6 +143,41 @@ mod tests {
             ax.act(target, &pw, &AxAction::Insert("x".into())),
             Err("stale_target".into())
         );
+    }
+
+    #[test]
+    fn the_same_object_has_one_row_but_a_twin_beyond_the_table_still_counts() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let mut bus = FakeBus::fixture();
+        let go = obj(":1.5", "/go");
+        bus.nodes.get_mut(&go).unwrap().0.role_name = "switch".into();
+        let win = obj(":1.5", "/w");
+        bus.nodes.get_mut(&win).unwrap().1 = vec![go.clone(), go.clone()];
+        let mut ax = AtspiAx::new(bus, Box::new(Alive(HashMap::from([(10, 7)]))));
+        let rows = |ax: &mut AtspiAx<FakeBus>| {
+            let tree = ax.tree(target, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+            element_table(&tree, target, [400, 300])
+        };
+        let (table, _) = rows(&mut ax);
+        assert_eq!(table.len(), 1);
+        assert!(matches!(ax.element_source(&table[0]), ElementSource::Object(..)));
+
+        // Fill the first 149 rows, then add a nearby control with the same name.
+        for i in 1..freefall_client_core::privacy::MAX_ELEMENTS {
+            let item = obj(":1.5", &format!("/item{i}"));
+            ax.src
+                .add(item.clone(), "check box", 0, "Other", [120, 120, 25, 18], vec![], None);
+            ax.src.nodes.get_mut(&win).unwrap().1.push(item);
+        }
+        let twin = obj(":1.5", "/other");
+        ax.src
+            .add(twin.clone(), "check box", 0, "Go", [111, 170, 80, 30], vec![], None);
+        ax.src.nodes.get_mut(&win).unwrap().1.push(twin);
+        let (table, truncated) = rows(&mut ax);
+        assert!(truncated);
+        let last = table.last().unwrap();
+        assert_eq!(last.title.as_deref(), Some("Go"));
+        assert!(matches!(ax.element_source(last), ElementSource::Ambiguous));
     }
 
     #[test]
