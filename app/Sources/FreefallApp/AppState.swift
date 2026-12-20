@@ -928,6 +928,34 @@ final class AppState: ObservableObject {
     /// The voice is set to stay on this Mac: the Whisper server or a speech
     /// model downloaded in Settings > Voice. Live sends audio to its model, so it stays off.
     var voiceKeptLocal: Bool { voiceLocal || !speechModel.isEmpty }
+
+    /// Cloud speech can be off by choice or because its service has no key.
+    @Published private(set) var brainReportsSpeechOff: Bool? {
+        didSet {
+            if useChatGPTPlan, (oldValue == true) != (brainReportsSpeechOff == true) { recordStatus() }
+        }
+    }
+
+    var cloudTranscriptionHint: String? {
+        guard useChatGPTPlan, !voiceKeptLocal, !voiceStaysLocal, !firstLook else { return nil }
+        if status == .connected, let off = brainReportsSpeechOff {
+            guard off else { return nil }
+            if !brainIsRunning() {
+                return tr("连接的服务已关闭云端转写。请检查该服务的语音设置，或改用键盘输入。",
+                      "Cloud speech is off in the connected brain. Check its speech settings or type your request.")
+            }
+            if keyIsSaved("OPENAI_API_KEY") {
+                return tr("本次连接已关闭云端转写。你可以选择本机转写模型。",
+                      "Cloud speech is off for this connection. You can choose a speech model on this Mac.")
+            }
+            return tr("云端转写已关闭。默认转写需要单独的 OpenAI API 密钥，ChatGPT 订阅不包含这项服务。也可选择本机转写模型。",
+                      "Cloud speech is off. Default transcription needs an OpenAI API key separate from your ChatGPT plan. You can also choose a model on this Mac.")
+        }
+        guard autoStartBrain, BrainLaunch.localEndpoint(brainURL) != nil, !keyIsSaved("OPENAI_API_KEY") else { return nil }
+        return tr("默认云端转写需要单独的 OpenAI API 密钥，ChatGPT 订阅不包含这项服务。也可选择本机转写模型。",
+                      "Default cloud transcription needs an OpenAI API key separate from your ChatGPT plan. You can also choose a model on this Mac.")
+    }
+
     var brainArguments: [String] { BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments }
 
     /// What the connected brain says about its speech-to-text
@@ -1191,9 +1219,11 @@ final class AppState: ObservableObject {
         guard !startingLocalService else { return }
         let account = BrainLaunch.provider(named: provider, edition: edition).keyAccount
         let key = account.map { keyIsSaved($0) ? "saved" : "missing" } ?? "not-needed"
-        recordReadiness(InputReadiness.Status(checkedAt: Date(), appPath: Bundle.main.bundlePath,
-                                              permissions: permissions ?? currentPermissions(), provider: provider,
-                                              modelKey: key, talkShortcutProblem: shortcutNote))
+        var snapshot = InputReadiness.Status(checkedAt: Date(), appPath: Bundle.main.bundlePath,
+                                             permissions: permissions ?? currentPermissions(), provider: provider,
+                                             modelKey: key, talkShortcutProblem: shortcutNote)
+        if useChatGPTPlan, !voiceKeptLocal, brainReportsSpeechOff == true { snapshot.problems.append("cloud-speech-off") }
+        recordReadiness(snapshot)
     }
 
     /// Plain-words check before a real run: does the picked provider have a key?
@@ -1226,6 +1256,7 @@ final class AppState: ObservableObject {
         session = nil
         reportedPlanner = nil
         brainReportsVoiceLocal = nil  // the next brain says for itself
+        brainReportsSpeechOff = nil
         brainReportsSpecs = []
         brainReportsDecider = nil
         if !firstLook, let issue = seedPlannerIssue {
@@ -1484,6 +1515,7 @@ final class AppState: ObservableObject {
                 self.showDisclosure()
                 return
             }
+            self.brainReportsSpeechOff = self.firstLook ? nil : created.stt.map { $0 == "off" }
             self.rememberedTaskIDs.removeAll()
             if !self.firstLook { self.sendMemory() }  // before any queued request, so its plan gets it
             if !self.usesSeedModel || self.quietSessions || self.firstLook {

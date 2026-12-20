@@ -207,6 +207,7 @@ struct SpeechRecognitionSection: View {
 
     var note: String {
         if let refusal = state.doubaoLiveRefusal { return refusal.full }
+        if let hint = state.cloudTranscriptionHint { return hint }
         if !state.speechModel.isEmpty || state.voiceLocal || state.voiceStaysLocal {
             return tr("当前录音留在本机，连续语音已关闭。", "Recordings stay on this Mac. Live is off. ") + state.liveAudioNote
         }
