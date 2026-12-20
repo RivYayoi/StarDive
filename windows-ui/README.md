@@ -1,4 +1,4 @@
-# SeedDive Windows 图形助手
+# StarDive Windows 图形助手
 
 本目录包含 WPF 小岛、中文设置、语音、标注和简体中文 NSIS 安装向导。它复用仓库的 Rust 客户端、Python 服务和 [Windows 打包脚本](../clients/windows/packaging/build-msi.ps1)。原有 MSI 和命令行入口仍可独立构建。此目录的构建不会发布版本或上传文件。
 
@@ -10,7 +10,7 @@
 pwsh -File windows-ui/build.ps1 -HostPython python
 ```
 
-脚本先执行原有 MSI 构建和依赖检查，再把 WPF 入口加入暂存目录，生成并核对 `dist/SeedDive-Assistant-0.0.2.0-zh-CN-x64.exe`。请使用干净的构建目录，原有 MSI 脚本会重新创建暂存目录。安装包未签名，仅供非商业使用。
+脚本先执行原有 MSI 构建和依赖检查，再把 WPF 入口加入暂存目录，生成并核对 `dist/StarDive-Assistant-0.0.2.0-zh-CN-x64.exe`。请使用干净的构建目录，原有 MSI 脚本会重新创建暂存目录。安装包未签名，仅供非商业使用。
 
 ## 验证
 

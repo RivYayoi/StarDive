@@ -6,20 +6,20 @@ SetCompressor /SOLID lzma
 !include "LogicLib.nsh"
 !include "x64.nsh"
 !include "nsDialogs.nsh"
-!define APP "SeedDive 智能助手"
-!define REG "Software\Microsoft\Windows\CurrentVersion\Uninstall\SeedDiveIslandLocal"
-!define ICON "..\clients\windows\packaging\SeedDive.ico"
+!define APP "StarDive 智能助手"
+!define REG "Software\Microsoft\Windows\CurrentVersion\Uninstall\StarDiveIslandLocal"
+!define ICON "..\clients\windows\packaging\StarDive.ico"
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
 Name "${APP}"
-Caption "安装 SeedDive 智能助手"
-UninstallCaption "卸载 SeedDive 智能助手"
-BrandingText "SeedDive   ·   中文桌面版   0.0.2.0"
-OutFile "..\dist\SeedDive-Assistant-0.0.2.0-zh-CN-x64.exe"
-InstallDir "$LOCALAPPDATA\Programs\SeedDiveIsland"
+Caption "安装 StarDive 智能助手"
+UninstallCaption "卸载 StarDive 智能助手"
+BrandingText "StarDive   ·   中文桌面版   0.0.2.0"
+OutFile "..\dist\StarDive-Assistant-0.0.2.0-zh-CN-x64.exe"
+InstallDir "$LOCALAPPDATA\Programs\StarDiveIsland"
 VIProductVersion "0.0.2.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP}"
-VIAddVersionKey /LANG=2052 "FileDescription" "SeedDive 中文桌面版安装程序"
+VIAddVersionKey /LANG=2052 "FileDescription" "StarDive 中文桌面版安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "0.0.2.0"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "本地适配版 · 原项目版权归原作者所有"
 !define MUI_ABORTWARNING
@@ -74,7 +74,7 @@ Function CheckFolder
  done:
 FunctionEnd
 Function Finish
- !insertmacro MUI_HEADER_TEXT "安装完成" "请使用“SeedDive 智能助手”快捷方式打开中文窗口。"
+ !insertmacro MUI_HEADER_TEXT "安装完成" "请使用“StarDive 智能助手”快捷方式打开中文窗口。"
  nsDialogs::Create 1018
  Pop $FinishPage
  ${NSD_CreateLabel} 0 5u 100% 14u "已安装到以下目录"
@@ -82,7 +82,7 @@ Function Finish
  ${NSD_CreateText} 0 22u 100% 15u "$INSTDIR"
  Pop $0
  SendMessage $0 ${EM_SETREADONLY} 1 0
- ${NSD_CreateCheckbox} 0 54u 100% 14u "打开 SeedDive 智能助手"
+ ${NSD_CreateCheckbox} 0 54u 100% 14u "打开 StarDive 智能助手"
  Pop $LaunchApp
  ${NSD_Check} $LaunchApp
  ${NSD_CreateCheckbox} 0 74u 100% 14u "打开安装目录"
@@ -100,7 +100,7 @@ Function FinishLeave
  ${EndIf}
  ${NSD_GetState} $LaunchApp $0
  ${If} $0 == ${BST_CHECKED}
-  Exec '"$INSTDIR\SeedDiveDesktop.exe"'
+  Exec '"$INSTDIR\StarDiveDesktop.exe"'
  ${EndIf}
 FunctionEnd
 Section
@@ -112,10 +112,10 @@ Section
  WriteUninstaller "$INSTDIR\Uninstall.exe"
  IfErrors failed
  SetOutPath "$INSTDIR"
- CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\SeedDiveDesktop.exe"
- CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\SeedDiveDesktop.exe"
+ CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\StarDiveDesktop.exe"
+ CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\StarDiveDesktop.exe"
  WriteRegStr HKCU "${REG}" "DisplayName" "${APP}"
- WriteRegStr HKCU "${REG}" "DisplayIcon" "$INSTDIR\SeedDiveDesktop.exe"
+ WriteRegStr HKCU "${REG}" "DisplayIcon" "$INSTDIR\StarDiveDesktop.exe"
  WriteRegStr HKCU "${REG}" "DisplayVersion" "0.0.2.0"
  WriteRegStr HKCU "${REG}" "InstallLocation" "$INSTDIR"
  WriteRegStr HKCU "${REG}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -136,9 +136,9 @@ Section "Uninstall"
  Abort
  safe:
  ClearErrors
- Delete "$INSTDIR\SeedDiveDesktop.exe"
+ Delete "$INSTDIR\StarDiveDesktop.exe"
  IfErrors 0 proceed
- MessageBox MB_ICONEXCLAMATION "请先退出 SeedDive 智能助手，再卸载。" /SD IDOK
+ MessageBox MB_ICONEXCLAMATION "请先退出 StarDive 智能助手，再卸载。" /SD IDOK
  Abort
  proceed:
  !include "..\clients\windows\packaging\out\ui-temp\files.nsh"
