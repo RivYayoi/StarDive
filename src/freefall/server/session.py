@@ -528,6 +528,26 @@ class Session:
         to that app's pid and nowhere else."""
         return mode in ("dry-run", "guide") or (mode == "background" and bool(self.target_app) and not self.local)
 
+    def _local_planner_hint(self):
+        """An owned local Windows client may classify first-turn shortcuts before sharing."""
+        if not self.owner or self.platform != "windows" or self.desktop or "planner.key" not in self.capabilities:
+            return {}
+        from ..cli import _key_vendor
+        from ..config import _is_loopback
+
+        peer = getattr(self.ws, "remote_address", None)
+        if not isinstance(peer, tuple) or not peer or not isinstance(peer[0], str) or not _is_loopback(peer[0]):
+            return {}
+        # Only configured static key names. Never probe an account or a model here.
+        vendor = _key_vendor(self.cfg.provider)
+        if vendor is None or not self.cfg.key_envs.get(vendor):
+            return {}
+        try:
+            self.require_key(self.cfg.provider)
+        except MissingKey as exc:
+            return {"planner_key_error": str(exc)}
+        return {}
+
     async def create(self, data):
         modes = data.get("modes", [])
         displays = data.get("displays", [])
@@ -589,6 +609,7 @@ class Session:
             "session.created",
             session=self.id,
             brain="freefall/0.2",
+            **self._local_planner_hint(),
             provider=self.cfg.provider,
             decider=self.cfg.decider,
             # The app names every company these send data to in its disclosure,

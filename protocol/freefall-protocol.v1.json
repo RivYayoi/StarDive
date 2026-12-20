@@ -24,7 +24,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "routines", "seed.direct", "seed.jev"],
+  "x-capabilities": ["ax.query", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "routines", "seed.direct", "seed.jev", "planner.key"],
   "x-display-segments": "Owner-only extension of live.shared-displays in screen mode. Requires both capabilities and session.created.display_segments=true. session.create lists ONLY explicitly selected logical sources (2..64), foreground first. That selection is immutable for the connection. Use kind 4 instead of kind 1 and separate media.frame.meta. Audio remains one ordinary kind 2 stream and can interrupt at every segment. Globally unique increasing sequence numbers on enqueue, delivery ordered within each display only. source_seq starts at one per display and advances before coalescing. Never skip a discontinuity in the foreground evidence. Max body 4 MiB, incomplete messages expire at 1.5 s. Only complete, validated foreground images enter the command history. Reference images are read-only and separately scheduled, never targets. Clear on hold/stop. Close and renegotiate when the sharing scope or layout changes.",
   "x-shared-displays": "Without screen.segments.v1, the legacy grouping below is optional for Seed-Realtime. Only an owner client in screen mode whose user has selected multiple displays for sharing may advertise live.shared-displays. Send one privacy-filtered JPEG with media.frame.meta per shared display, distinct increasing seq and the same client ts for the group. The first session display is the active one. Always send it last in a group. Previous group members are read-only context, never input targets. Send changed displays and the active one for later groups. A list of display geometries alone does not enable this behavior.",
   "x-client-errors": ["stale_target", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
@@ -411,6 +411,7 @@
         "decider": {"type": ["string", "null"]},
         "stt": {"type": ["string", "null"], "description": "speech-to-text spec; the app names its company in the disclosure unless voice_local"},
         "routines": {"type": "boolean", "description": "The brain accepts routines.set from this client."},
+        "planner_key_error": {"type": "string", "description": "Optional missing static planner key hint for a local Windows MSI request with planner.key. No hint is not proof of readiness."},
         "discard_audio": {"type": "boolean", "description": "Supports discard on input.audio.end."},
         "display_segments": {"type": "boolean", "description": "Accepts kind 4 for the selected display set after mutual owner verification."},
         "guide_points": {"type": "boolean", "description": "Accepts guide_points on Guide audio end and ordinary typed questions."},
@@ -418,7 +419,8 @@
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"freefall owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."}
       },
       "examples": [{"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false},
-                   {"session": "s_2", "brain": "freefall/0.2", "display_segments": true}]
+                   {"session": "s_2", "brain": "freefall/0.2", "display_segments": true},
+                   {"session": "s_hint", "brain": "freefall/0.2", "provider": "openrouter:fixture", "planner_key_error": "No key for OpenRouter."}]
     },
     "LabelUpdated": {
       "x-events": ["computer.label.updated"], "x-direction": "brain-to-client", "x-swift": "LabelUpdated",

@@ -143,7 +143,7 @@ fn desktop_launch(a: &Args) -> bool {
 fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
     if desktop_launch(a) {
         // A vanished service must never fall back to a different provider.
-        return real(a, freefall_client_core::owner::from_env(&a.brain), print);
+        return real(a, freefall_client_core::owner::from_env(&a.brain), None, print);
     }
     let exe = std::env::current_exe().unwrap_or_default();
     let ensured = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
@@ -171,7 +171,7 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         };
         runner::run_with_output(CLIENT_NAME, a, backends, hooks, print)
     } else {
-        real(a, owner_token, print)
+        real(a, owner_token, ensured.local_grammar.map(brain::instant_check), print)
     };
     match &mut started {
         // The brain this run started: if it died, its own output says why.
@@ -194,7 +194,12 @@ pub fn explain(error: String) -> String {
 }
 
 #[cfg(windows)]
-fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
+fn real(
+    a: &Args,
+    owner_token: Option<String>,
+    check: Option<runner::InstantCheck>,
+    output: impl FnMut(String),
+) -> Result<(), String> {
     let _com_apartment = win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
@@ -223,11 +228,16 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
     };
-    runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
+    runner::run_with_preflight(CLIENT_NAME, a, backends, hooks, check, output)
 }
 
 #[cfg(not(windows))]
-fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<(), String> {
+fn real(
+    a: &Args,
+    owner_token: Option<String>,
+    _: Option<runner::InstantCheck>,
+    _: impl FnMut(String),
+) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
@@ -306,7 +316,7 @@ mod tests {
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]
         assert!(
-            real(&runner::parse_args(&[]).unwrap(), None, |_| {})
+            real(&runner::parse_args(&[]).unwrap(), None, None, |_| {})
                 .unwrap_err()
                 .contains("Windows only")
         );

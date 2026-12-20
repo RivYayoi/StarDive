@@ -19,6 +19,13 @@ session binds none. When a usable name is available, the Background planner
 gets the bound app's file name as an untrusted hint, even when another window
 is in front. The run log omits this hint.
 
+The MSI checks for a missing planner API key before sharing a task with the
+local brain it launched. When the key is missing, the installed Python checks
+the first request locally for an instant command such as `scroll down` or
+`向下滚动`. A shortcut still goes through normal consent and safety checks.
+Older brains, other running services, account sign-ins, and `--stay` keep
+their usual behavior. A configured key is not a guarantee of service access.
+
 The client prints what it shares before the first
 frame, and Windows draws its yellow capture border around it while the run
 lasts. `--private WindowsTerminal` is refused: its tabs can hold other

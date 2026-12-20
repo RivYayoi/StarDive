@@ -10,7 +10,7 @@
 //!
 //! OS-neutral: the tests stand a shell script in for the brain's Python.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -32,6 +32,67 @@ const KEEP_LINES: usize = 200;
 pub fn bundled_python(exe: &Path) -> Option<PathBuf> {
     let python = exe.parent()?.parent()?.join("brain").join("python").join("python.exe");
     python.is_file().then_some(python)
+}
+
+/// A local, first-turn grammar check only. Neither the request nor the target
+/// goes on the helper command line or into the session handshake.
+pub fn instant_check(python: PathBuf) -> freefall_client_core::runner::InstantCheck {
+    Box::new(move |text, target, stopped| {
+        let mut cmd = Command::new(python);
+        cmd.args(["-I", "-B", "-m", "freefall.instant"])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", root);
+        }
+        let start = Instant::now();
+        let Ok(mut child) = cmd.spawn() else { return Ok(false) };
+        // A full stdin or an incomplete reply must not block the stop check.
+        let payload = format!("{}\0{text}", target.unwrap_or_default());
+        let input = child.stdin.take();
+        let output = child.stdout.take();
+        let io = std::thread::Builder::new().spawn(move || {
+            let (Some(mut input), Some(output)) = (input, output) else {
+                return false;
+            };
+            let sent = input.write_all(payload.as_bytes()).is_ok();
+            drop(input);
+            // Read one byte beyond the only permitted response to reject trailing data.
+            let mut reply = Vec::new();
+            sent && output.take(8).read_to_end(&mut reply).is_ok() && reply == b"instant"
+        });
+        let mut result = Ok(false);
+        if let Ok(io) = io {
+            while start.elapsed() < Duration::from_secs(5) {
+                match stopped() {
+                    Ok(true) => break,
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                    Ok(false) => {}
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) if io.is_finished() => {
+                        let matched = io.join().unwrap_or(false);
+                        return Ok(status.success() && matched);
+                    }
+                    Ok(_) => std::thread::sleep(Duration::from_millis(20)),
+                    Err(_) => break,
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            // The isolated grammar has no children. Reaping it closes both pipe ends.
+            let _ = io.join();
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
+    })
 }
 
 /// The brain command `stardive-brain.cmd` runs, on `addr`.
@@ -194,6 +255,8 @@ fn describe(status: ExitStatus) -> String {
 pub struct Ensured {
     /// The brain this run started; dropping it stops the brain.
     pub started: Option<StartedBrain>,
+    /// The install's existing Python path, only when this launcher or client owns the brain.
+    pub local_grammar: Option<PathBuf>,
     /// Where to connect: the asked URL, or the next free port when another
     /// program holds the asked one.
     pub url: String,
@@ -218,11 +281,13 @@ pub fn ensure(url: &str, exe: &Path, wait: Duration) -> Result<Ensured, String> 
 /// [`ensure`] with the launcher's token for `url` (None: no launcher).
 pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<String>) -> Result<Ensured, String> {
     let unverified = || Ensured {
+        local_grammar: None,
         started: None,
         url: url.to_string(),
         owner_token: None,
     };
     let addr = freefall_client_core::transport::loopback_addr(url)?;
+    let python = bundled_python(exe);
     // The launcher's brain, while it still listens. If it has gone (its
     // window was closed), start our own below with a fresh token, as when no
     // launcher was involved.
@@ -231,10 +296,11 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
     {
         return Ok(Ensured {
             owner_token: Some(token),
+            local_grammar: python,
             ..unverified()
         });
     }
-    let Some(python) = bundled_python(exe) else {
+    let Some(python) = python else {
         return Ok(unverified());
     };
     match owner::place(addr, &|a| owner::listener(a, PROBE_WAIT))? {
@@ -248,6 +314,7 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
             let started = StartedBrain::start(command(&python, addr, &token), addr, wait)?;
             Ok(Ensured {
                 started: Some(started),
+                local_grammar: Some(python),
                 url: owner::url(addr),
                 owner_token: Some(token),
             })

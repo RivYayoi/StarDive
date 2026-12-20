@@ -97,7 +97,7 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
 ];
 
 /// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+pub const CAPABILITIES: [&str; 3] = ["ax.query", "ax.elements", "planner.key"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -347,6 +347,8 @@ pub struct SessionCreated {
     /// Speech-to-text runs on this computer. Absent from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_local: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_key_error: Option<String>,
     /// The brain's answer to the owner proof: HMAC-SHA256(token,
     /// "freefall owner brain\n" + nonce). Absent when no proof was asked or
     /// the brain holds no token.

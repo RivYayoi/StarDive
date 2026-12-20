@@ -460,3 +460,12 @@ def pointer_in_frame(gx: float, gy: float, frame, displays: dict) -> tuple[int, 
     if not (0 <= lx < w_pt and 0 <= ly < h_pt):
         return None
     return int(lx * frame.width / w_pt), int(ly * frame.height / h_pt)
+
+
+if __name__ == "__main__":
+    # Only classify the first Windows request. No frame, frontmost report or prior action.
+    import sys
+
+    target, request = sys.stdin.buffer.read().decode("utf-8").split("\0", 1)
+    if match(request, platform="windows", app=target or None) is not None:
+        sys.stdout.buffer.write(b"instant")

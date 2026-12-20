@@ -66,6 +66,15 @@ the current task unchanged.
 - A client without UI denies every `confirm.request`.
 - The brain listens on loopback only unless the user opts into a remote brain.
 
+## Optional planner configuration hint
+
+An owned Windows MSI session on loopback may advertise `planner.key` for a
+text request when it can recognize shortcuts locally. Only a known missing
+static planner key adds `planner_key_error` to `session.created`. The request
+stays out of the handshake. No hint is required from older peers. The brain
+still checks the planner for a task and the client still checks consent
+before sharing anything. A recognized shortcut is never an input approval.
+
 ## Saved routines
 
 A client that owns local routines advertises `routines` in `session.create`.

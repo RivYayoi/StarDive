@@ -249,7 +249,53 @@ pub fn run_with_output(
     client_name: &str,
     a: &Args,
     backends: Backends,
+    hooks: RunHooks,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_with_preflight(client_name, a, backends, hooks, None, output)
+}
+
+pub type InstantCheck =
+    Box<dyn FnOnce(&str, Option<&str>, &mut dyn FnMut() -> Result<bool, String>) -> Result<bool, String>>;
+
+fn planner_check(a: &Args, platform: Option<&str>, owned: bool, check: Option<InstantCheck>) -> Option<InstantCheck> {
+    if !a.fake && a.text.is_some() && a.stay == 0 && platform == Some("windows") && owned {
+        check
+    } else {
+        None
+    }
+}
+
+/// Return false on user stop. A shortcut still needs the regular sharing gate.
+fn check_request(
+    a: &Args,
+    message: Option<&str>,
+    check: Option<InstantCheck>,
+    mut stopped: impl FnMut() -> Result<bool, String>,
+) -> Result<bool, String> {
+    let (Some(text), Some(reason), Some(is_instant)) = (a.text.as_deref(), message, check) else {
+        return Ok(true);
+    };
+    if stopped()? {
+        return Ok(false);
+    }
+    let matched = is_instant(text, a.private.as_deref(), &mut stopped)?;
+    if stopped()? {
+        return Ok(false);
+    }
+    if !matched {
+        return Err(reason.to_owned());
+    }
+    Ok(true)
+}
+
+/// Only a real Windows MSI task has a local shortcut classifier.
+pub fn run_with_preflight(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
     mut hooks: RunHooks,
+    check: Option<InstantCheck>,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
@@ -261,6 +307,8 @@ pub fn run_with_output(
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
+    let check = planner_check(a, cfg.platform.as_deref(), verified, check);
+    cfg.check_planner_key = check.is_some();
     cfg.mode = a.mode;
     if a.mode == Mode::Drive {
         if !verified || a.private.is_none() || a.fake || cfg.platform.as_deref() != Some("windows") {
@@ -307,12 +355,28 @@ pub fn run_with_output(
         output(NO_SCREEN_SENT.into());
         return Ok(());
     }
+    // Even a remembered grant must not start a capture for a known missing planner.
+    let checking = check.is_some() && created.planner_key_error.is_some();
+    if !check_request(a, created.planner_key_error.as_deref(), check, || {
+        c.poll_user()?;
+        Ok(c.stopped())
+    })? {
+        output("stopped: Esc pressed twice".into());
+        return Ok(());
+    }
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
         // A brain on another machine receives the screen itself.
         let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
         recipients.extend(disclosure::brain_recipient(&a.brain));
         gate.check(&recipients, &mut output)?;
+    }
+    if checking {
+        c.poll_user()?;
+        if c.stopped() {
+            output("stopped: Esc pressed twice".into());
+            return Ok(());
+        }
     }
     let sent = c.capture_once().map_err(|e| {
         if a.text.is_some() {
@@ -617,6 +681,64 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn planner_preflight_only_classifies_owned_windows_text_with_a_missing_key() {
+        let a = parse_args(&s(&["--text", "describe the window"])).unwrap();
+        let fail = || -> Option<InstantCheck> { Some(Box::new(|_, _, _| panic!("unexpected classifier"))) };
+        let windows = ClientConfig::new("stardive-windows/0.0").platform;
+        let windows = windows.as_deref();
+        assert_eq!(windows, Some("windows"));
+        for skip in [
+            s(&[]),
+            s(&["--stay", "3"]),
+            s(&["--fake", "--text", "describe the window"]),
+        ] {
+            assert!(planner_check(&parse_args(&skip).unwrap(), windows, true, fail()).is_none());
+        }
+        assert!(planner_check(&a, windows, false, fail()).is_none());
+        assert!(planner_check(&a, Some("linux"), true, fail()).is_none());
+        assert!(planner_check(&a, windows, true, None).is_none());
+        assert!(check_request(&a, None, planner_check(&a, windows, true, fail()), || Ok(false)).unwrap());
+        for yes in [false, true] {
+            let a = Args { yes, ..a.clone() };
+            let check = planner_check(&a, windows, true, Some(Box::new(|_, _, _| Ok(false))));
+            assert_eq!(
+                check_request(&a, Some("missing"), check, || Ok(false)).unwrap_err(),
+                "missing"
+            );
+        }
+        let browser = parse_args(&s(&["--private", "msedge", "--text", "刷新页面。"])).unwrap();
+        let shortcut = planner_check(
+            &browser,
+            windows,
+            true,
+            Some(Box::new(|text, target, _| {
+                assert_eq!((text, target), ("刷新页面。", Some("msedge")));
+                Ok(true)
+            })),
+        );
+        assert!(check_request(&browser, Some("missing"), shortcut, || Ok(false)).unwrap());
+    }
+
+    #[test]
+    fn planner_preflight_stop_wins_even_when_the_classifier_matched() {
+        let a = parse_args(&s(&["--text", "scroll down"])).unwrap();
+        let message = Some("missing key");
+        let never: InstantCheck = Box::new(|_, _, _| panic!("already stopped"));
+        assert!(!check_request(&a, message, Some(never), || Ok(true)).unwrap());
+        let mut polls = 0;
+        let matched: InstantCheck = Box::new(|_, _, stopped| {
+            assert!(stopped()?);
+            Ok(true)
+        });
+        let allowed = check_request(&a, message, Some(matched), || {
+            polls += 1;
+            Ok(polls > 1)
+        })
+        .unwrap();
+        assert!(!allowed);
     }
 
     /// What a stub brain received: frames, and the kinds of text messages.
