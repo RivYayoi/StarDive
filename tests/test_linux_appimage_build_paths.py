@@ -71,13 +71,13 @@ curl() { echo 'unexpected download' >&2; return 1; }
         ("/root", "file:///root", 1),
         ("/root", "/rooted", 0),
         ("/root", "/org/a11y/atspi/accessible/root\x00/root/.cache/build", 1),
-        ("/home/builder", "/org/a11y/atspi/accessible/root", 0),
+        ("/fixture/builder", "/org/a11y/atspi/accessible/root", 0),
         ("/root", "/root/.cargo/registry/src/fixture.rs", 1),
         ("/root", "{checkout}", 1),
         ("/root", "{checkout}/clients/linux/src/main.rs", 1),
-        ("/home/build.user", "/home/build.user", 1),
-        ("/home/build.user", "/home/build.user/src/fixture.rs", 1),
-        ("/home/build.user", "/home/buildXuser/src/fixture.rs", 0),
+        ("/fixture/build.user", "/fixture/build.user", 1),
+        ("/fixture/build.user", "/fixture/build.user/src/fixture.rs", 1),
+        ("/fixture/build.user", "/fixture/buildXuser/src/fixture.rs", 0),
     ],
 )
 def test_appimage_path_scan(tmp_path, home, payload, status):
