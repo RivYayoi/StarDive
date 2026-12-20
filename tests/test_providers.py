@@ -137,6 +137,45 @@ def test_ollama_uses_ollama_api_key_when_set(mock, monkeypatch):
     assert seen[2].headers["authorization"] == f"Bearer {override}"
 
 
+def test_compatible_stream_joins_only_visible_text_parts(mock):
+    parts = [
+        {"type": "text", "text": "say "},
+        {"type": "thinking", "text": "hidden"},
+        {"type": "image_url", "text": "caption"},
+        {"type": "text", "text": None},
+        {"type": "text", "text": '"你好'},
+    ]
+    mock(
+        lambda _: sse(
+            [
+                {"choices": [{"delta": {"content": parts}}]},
+                {"choices": [{"delta": {"content": '!"\n'}}]},
+                {"choices": [{"delta": {}, "finish_reason": "length"}]},
+                {"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 3}},
+            ]
+        )
+    )
+    provider = get_provider("openai-compatible:fixture", Config(key_envs={}))
+    assert collect(provider, images=()) == ['say "你好', '!"\n']
+    assert provider.timing.first_token_at is not None and provider.timing.truncated
+    assert (provider.timing.input_tokens, provider.timing.output_tokens) == (7, 3)
+
+
+def test_compatible_stream_without_visible_text_does_not_mark_a_token(mock):
+    hidden = [
+        {"type": "thinking", "thinking": [{"type": "text", "text": "hidden"}]},
+        {"type": "text", "text": "hidden", "thought": True},
+        {"type": "text", "text": ""},
+        {"type": "text", "text": 5},
+        {"text": "untyped"},
+        None,
+    ]
+    mock(lambda _: sse([{"choices": [{"delta": {"content": c}}]} for c in (hidden, [], None, 5)]))
+    provider = get_provider("openai-compatible:fixture", Config(key_envs={}))
+    assert collect(provider, images=()) == []
+    assert provider.timing.first_token_at is None and provider.timing.done_at is not None
+
+
 def test_deepseek_stream(mock, monkeypatch):
     seen = mock(
         lambda r: sse(

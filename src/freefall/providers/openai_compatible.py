@@ -40,6 +40,22 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
     }
 
 
+def delta_text(delta: dict) -> str:
+    """Keep only visible text from a chat-completions delta, in wire order."""
+    content = delta.get("content")
+    if isinstance(content, list):
+        return "".join(
+            part["text"]
+            for part in content
+            if isinstance(part, dict)
+            and part.get("type") == "text"
+            and not part.get("thought")
+            and not part.get("thinking")
+            and isinstance(part.get("text"), str)
+        )
+    return content if isinstance(content, str) else ""
+
+
 class OpenAICompatibleProvider:
     supports_images = True
     supports_audio_in = False
@@ -107,7 +123,7 @@ class OpenAICompatibleProvider:
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
                 raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
             for choice in ev.get("choices") or []:
-                text = (choice.get("delta") or {}).get("content")
+                text = delta_text(choice.get("delta") or {})
                 if text:
                     self.timing.mark_token()
                     yield text
