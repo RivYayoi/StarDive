@@ -1205,9 +1205,10 @@ class Session:
 
         return get_pointer(self.cfg.pointer, self.cfg)
 
-    def brain(self, provider=None, decider=None, planning=False, model=None):
+    def brain(self, provider=None, decider=None, planning=False, model=None, *, direct=False):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
-        model: a provider object to use instead of building one (instant commands)."""
+        model: a provider object to use instead of building one (instant commands).
+        direct: these lines are already provided and will only go through raw()."""
         cfg = self.cfg
         if model is None:
             decision = get_decider(decider or cfg.decider, cfg)
@@ -1216,6 +1217,15 @@ class Session:
                 decision = get_decider(decider or cfg.decider, cfg)
             except Exception:
                 decision = None  # no key yet: the gate's offline checker answers
+        # Direct commands supply their own lines. Keep the normal decider
+        # above, but avoid a synchronous Codex lookup per line. Both use pixels.
+        if (
+            direct
+            and not planning
+            and model is None
+            and split_spec(provider or cfg.provider)[0] in ("chatgpt", "codex")
+        ):
+            model = NoModel()
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
@@ -2043,7 +2053,7 @@ class Session:
                 action = current_action.get()
                 if action and not action.valid():
                     return ["denied: stale_view"]
-                brain = self.brain()
+                brain = self.brain(direct=True)
                 if action:
                     # The user's confirmation covers this line alone. Never
                     # extend the lifetime of the model's VIEW or the batch.
@@ -2079,7 +2089,7 @@ class Session:
             result = []
             try:
                 await self.fresh()
-                result = await self.brain().raw(["type " + quote(text)])
+                result = await self.brain(direct=True).raw(["type " + quote(text)])
                 return result
             except AgentActing as exc:
                 # Say why first; the insert error below still closes the app's note.
@@ -2305,7 +2315,7 @@ class Session:
 
                 async def act():
                     await self.fresh()
-                    return await self.brain().raw(args["lines"])
+                    return await self.brain(direct=True).raw(args["lines"])
 
                 self.job = asyncio.create_task(act())
                 try:
