@@ -43,14 +43,16 @@ ABORT_MS = 200.0
 # one of two texts can be charged for another job's work and look like growth:
 # a linear pattern then reports 0.4 -> 3.0 ms with nothing quadratic in it. CPU
 # time is the work the search itself did, which is what linear growth is about.
-def _ms(check, text: str, runs: int = 5, clock=time.process_time) -> float:
+def _ms(check, text: str, runs: int = 5, clock=time.process_time, *, limit_ms=None, wall=time.perf_counter) -> float:
     """Milliseconds per call, best of `runs` single timings.
 
     A single call can be shorter than one tick of the clock (process_time moves
     in 15.6 ms steps on Windows), and a timing of 0 says nothing about growth.
     A sample that reads 0 is re-taken as one batch of `runs` calls divided by
     `runs`, and the batch grows until the clock moves, so a short sample is
-    measured rather than reported as free."""
+    measured rather than reported as free. For an absolute limit only,
+    an upper bound strictly below the limit is enough."""
+    began = wall() if limit_ms is not None else 0.0
     best = float("inf")
     for _ in range(runs):
         start = clock()
@@ -58,6 +60,13 @@ def _ms(check, text: str, runs: int = 5, clock=time.process_time) -> float:
         best = min(best, clock() - start)
     if best > 0:
         return best * 1000
+    if limit_ms is not None:
+        # This worker is single-threaded. Even with scheduling delays, the
+        # elapsed mean bounds the best CPU time from above. Never use this
+        # shortcut for growth ratios or to declare a slow call.
+        upper_ms = (wall() - began) * 1000 / runs
+        if 0 < upper_ms < limit_ms:
+            return upper_ms
     calls = runs
     for _ in range(6):
         start = clock()
@@ -68,6 +77,10 @@ def _ms(check, text: str, runs: int = 5, clock=time.process_time) -> float:
             return took * 1000 / calls
         calls *= 4
     return 0.0
+
+
+def _over_limit(check, text: str, runs: int, limit_ms: float) -> bool:
+    return _ms(check, text, runs, limit_ms=limit_ms) > limit_ms
 
 
 # Best-of runs for each try: a pair or a cap time fails only when every try
@@ -117,7 +130,7 @@ def _sweep(say) -> None:
                 start = time.perf_counter()
                 # Best of three: one reading taken while the CPU was busy with
                 # another job is not an exponential search.
-                aborted = next((n for n in DATA["sizes"] if _ms(check, prefix + unit * n, 3) > ABORT_MS), None)
+                aborted = next((n for n in DATA["sizes"] if _over_limit(check, prefix + unit * n, 3, ABORT_MS)), None)
                 if aborted is not None:
                     say(f"slow {label} x {aborted}: over {ABORT_MS} ms")
                     continue
@@ -132,7 +145,7 @@ def _sweep(say) -> None:
                     grown = _grows(check, small, big)
                     if grown:
                         say(f"slow {label}: {what} {grown[0]:.2f} -> {grown[1]:.2f} ms")
-                if all(_ms(check, cap_text, runs) > CAP_MS for runs in TRIES):
+                if all(_over_limit(check, cap_text, runs, CAP_MS) for runs in TRIES):
                     say(f"slow {label}: over {CAP_MS} ms at the cap")
                 took = time.perf_counter() - start
                 if took > CASE_S:
@@ -247,6 +260,40 @@ def test_the_batch_stops_growing_once_the_clock_moves():
     got = _ms(work, "x", 5, coarse)
     assert got > 0
     assert calls <= 45, f"the batch ran {calls} calls after the clock had already moved"
+
+
+def test_fast_limit_checks_do_not_wait_for_a_cpu_tick():
+    calls = 0
+
+    def fast(text: str) -> None:
+        nonlocal calls
+        calls += 1
+
+    def wall() -> float:
+        return calls * 0.0001  # 0.1 ms per call
+
+    for runs, limit in ((3, ABORT_MS), (5, CAP_MS)):
+        calls = 0
+        elapsed = _ms(fast, "x", runs, lambda: 0.0, limit_ms=limit, wall=wall)
+        assert 0 < elapsed < limit
+        assert calls == runs
+
+
+def test_a_pause_above_the_limit_still_measures_cpu_work():
+    calls = 0
+
+    def work(text: str) -> None:
+        nonlocal calls
+        calls += 1
+
+    def cpu() -> float:
+        return (calls // 5) * 0.005  # 1 ms per call on a 5 ms clock
+
+    def wall() -> float:
+        return calls * 0.050  # includes a 49 ms scheduling delay per call
+
+    assert abs(_ms(work, "x", 5, cpu, limit_ms=CAP_MS, wall=wall) - 1.0) < 1e-6
+    assert calls == 10
 
 
 def test_every_deny_pattern_stays_linear_on_adversarial_repeats():
