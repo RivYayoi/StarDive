@@ -28,7 +28,7 @@ import Testing
     @Test func escapeTwiceShowsHowToStartANewRequest() throws {
         let s = session()
         let model = try #require(s.overlay?.model)
-        let hint = "Stopped. Talk or type a new request."
+        let hint = SeedLanguage.chinese ? "已停止。请说出或输入新请求。" : "Stopped. Talk or type a new request."
         var labels: [String] = []
         s.events.label = { labels.append($0.label) }
         label(s, "Working")
@@ -43,6 +43,48 @@ import Testing
         #expect(labels == ["Working", "Paused"])
     }
 
+    @Test(arguments: ["Working", "Paused"])
+    func aLocalStopAnnouncesTheHintOnceEvenIfAlreadyPaused(_ initial: String) throws {
+        let s = session()
+        defer { s.close() }
+        let model = try #require(s.overlay?.model)
+        let hint = SeedLanguage.chinese ? "已停止。请说出或输入新请求。" : "Stopped. Talk or type a new request."
+        var messages: [String] = []
+        var priorities: [Bool] = []
+        model.announceStatus = { text, high in
+            messages.append(text)
+            priorities.append(high)
+        }
+
+        label(s, initial)
+        #expect(priorities == [false])
+        messages.removeAll()
+        priorities.removeAll()
+
+        s.userInput(.killAll)
+        #expect(model.labelText == hint)
+        #expect(messages == [hint])
+        #expect(priorities == [true]) // A recent status must not throttle the stop.
+        label(s, "Paused")
+        s.userInput(.killAll)
+        #expect(messages == [hint])
+
+        // A late status can replace the pill before the acknowledgement arrives.
+        label(s, "Working")
+        #expect(priorities == [true, false])
+        label(s, "Paused")
+        #expect(model.labelText == hint)
+        #expect(priorities == [true, false])
+
+        // A new request may be stopped before the next label arrives.
+        messages.removeAll()
+        priorities.removeAll()
+        s.sendText("What changed?")
+        s.userInput(.killAll)
+        #expect(messages == [hint])
+        #expect(priorities == [true])
+    }
+
     @Test func aPauseWithoutALocalStopKeepsItsLabel() throws {
         let s = session()
         let model = try #require(s.overlay?.model)
@@ -50,7 +92,7 @@ import Testing
         #expect(!s.stopped && model.labelText == "Paused")
 
         s.userInput(.killAll)
-        #expect(model.labelText == "Stopped. Talk or type a new request.")
+        #expect(model.labelText == (SeedLanguage.chinese ? "已停止。请说出或输入新请求。" : "Stopped. Talk or type a new request."))
         s.sendText("What changed?")
         label(s, "Paused")
         #expect(!s.stopped && model.labelText == "Paused")
