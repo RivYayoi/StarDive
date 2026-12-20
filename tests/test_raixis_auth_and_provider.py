@@ -1252,16 +1252,19 @@ def test_loopback_idle_hanging_client_does_not_block_callback_or_teardown(monkey
     store = FileCredentialStore(tmp_path / "raixis_session.json")
     idle_sockets: list[socket.socket] = []
     resp_headers: dict[str, str] = {}
+    client: threading.Thread | None = None
 
     def opener(url: str) -> bool:
+        nonlocal client
         qs = parse_qs(urlsplit(url).query)
         port = int(qs["port"][0])
         state = qs["state"][0]
 
+        # Open an idle TCP client that never sends bytes.
+        idle = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        idle_sockets.append(idle)
+
         def drive() -> None:
-            # Open an idle TCP client that never sends bytes.
-            idle = socket.create_connection(("127.0.0.1", port), timeout=2.0)
-            idle_sockets.append(idle)
             opener_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener_http.open(
                 f"http://127.0.0.1:{port}/callback?code=unblocked-code&state={state}", timeout=5
@@ -1271,7 +1274,9 @@ def test_loopback_idle_hanging_client_does_not_block_callback_or_teardown(monkey
                 resp_headers["csp"] = r.headers.get("Content-Security-Policy", "")
                 resp_headers["cache_control"] = r.headers.get("Cache-Control", "")
 
-        threading.Thread(target=drive, daemon=True).start()
+        reader = threading.Thread(target=drive, daemon=True)
+        reader.start()
+        client = reader
         return True
 
     monkeypatch.setattr(raixis_auth, "exchange_code", lambda code, verifier, **kw: _sample_session())
@@ -1281,11 +1286,18 @@ def test_loopback_idle_hanging_client_does_not_block_callback_or_teardown(monkey
     try:
         account = login_via_browser(store=store, browser_opener=opener, timeout_s=5.0)
     finally:
-        for sock in idle_sockets:
-            sock.close()
-    elapsed = time.monotonic() - t0
+        try:
+            for sock in idle_sockets:
+                sock.close()
+        finally:
+            # The server can finish before the client records the response headers.
+            # Time the original teardown, then wait for the reader separately.
+            elapsed = time.monotonic() - t0
+            if client is not None:
+                client.join(timeout=5.0)
     assert account["email"] == "user@example.com"
     assert elapsed < 2.5
+    assert client is not None and not client.is_alive()
     assert resp_headers == {
         "status": "200",
         "referrer_policy": "no-referrer",
