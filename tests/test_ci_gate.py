@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import subprocess
 import sys
 from pathlib import Path
 
@@ -310,4 +311,7 @@ def test_detect_changes_aux_workflow_runs_only_workflows():
 
 def test_detect_changes_falls_back_to_full_matrix_without_merge_parents(tmp_path):
     detect = load_script("detect_changes")
+    # make ci puts tmp_path inside the checkout, whose HEAD can be a merge.
+    # Give this case its own empty repository with no parents to compare.
+    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
     assert detect.changed_paths_from_git(tmp_path) is None
