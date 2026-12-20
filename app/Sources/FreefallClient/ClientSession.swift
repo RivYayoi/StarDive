@@ -519,6 +519,7 @@ public final class ClientSession {
     public static let unverifiedBrain = "Another program is answering on the brain's port and could not prove it is the brain StarDive started. Nothing was sent to it."
 
     func startLinkedCapture(_ selection: LinkedDisplays) {
+        permissionFrames.reset(at: clock.now())
         let group = LinkedDisplayCapture(selection, options: configCapture(), clock: clock)
         linkedCapture = group
         group.inventory = inventory
@@ -531,7 +532,7 @@ public final class ClientSession {
         }
         group.foreground = { [weak self, weak group] frame in
             guard let self, let group, self.linkedCapture === group, !self.stopped else { return }
-            self.noteScreenFrame()
+            self.noteScreenFrame(frame)
             self.recordFrame(frame)
         }
         group.onHold = { [weak self, weak group] why, since in
@@ -661,7 +662,7 @@ public final class ClientSession {
                     else { self.endDisplaySharing("display_changed") }
                     return
                 }
-                self.noteScreenFrame()
+                self.noteScreenFrame(f)
                 self.sendFrame(f)
             }
         }
@@ -676,6 +677,7 @@ public final class ClientSession {
     }
 
     func startCapture() {
+        permissionFrames.reset(at: clock.now())
         let c = newCapturer()
         c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
         c.onHold = { [weak self] why, since in
@@ -793,6 +795,7 @@ public final class ClientSession {
     }
 
     public func resumeInput() {
+        if stopped { permissionFrames.reset(at: clock.now()) }
         let resuming = stopped
         stopped = false
         if resuming, let group = linkedCapture {
@@ -1204,12 +1207,31 @@ public final class ClientSession {
     /// `CGPreflightScreenCaptureAccess()` says it does not.
     public private(set) var lastScreenFrameAt: Date?
 
+    private var permissionFrames = PermissionFrameEvidence()
+
+    private func noteScreenFrame(_ frame: CapturedFrame) {
+        let received = Date()
+        noteScreenFrame(at: received)
+        permissionFrames.record(seq: frame.seq, captured: frame.captured ?? frame.ts, received: received)
+    }
+
+    /// Only for the permission UI. Task readiness keeps its existing checks.
+    public var screenFrameForPermissionUI: Date? {
+        permissionFrames.recent(now: clock.now(), date: Date(), connected: connection.isOpen && brainVerified,
+                                capturing: config.captureEnabled && capturing && capturer?.stopped == false,
+                                stopped: stopped, held: framesHeld != nil, bound: !config.isPrivate || capturer?.bound != nil,
+                                frame: history.latest, seq: lastFrameSeq, display: latest?.display.id,
+                                foreground: config.linkedDisplays?.foreground,
+                                linkedReady: linkedCapture.map { !$0.paused && !$0.stream.stopped } ?? false)
+    }
+
     /// Called on the main queue for every captured screen frame.
     public func noteScreenFrame(at date: Date = Date()) {
         lastScreenFrameAt = date
     }
 
     func heldFrames(_ why: SecureFieldMask.Hold?, since: Double) {
+        if why != nil { permissionFrames.reset(at: clock.now()) }
         framesHeld = why.map { ($0, since) }
         if let why {
             events.log("frames held for \(Int(clock.now() - since)) s: \(why.rawValue)")
@@ -2173,5 +2195,33 @@ struct ClientStateReports {
             }
         }
         return state != last
+    }
+}
+
+/// Keeps a recent capture separate from the system's permission result.
+/// A retry, a hold or a resumed session must supply its own frame.
+struct PermissionFrameEvidence {
+    private var started = Double.infinity
+    private var sample: (seq: UInt32, captured: Double, received: Date)?
+
+    mutating func reset(at time: Double) {
+        started = time
+        sample = nil
+    }
+
+    mutating func record(seq: UInt32, captured: Double, received: Date) {
+        sample = (seq, captured, received)
+    }
+
+    func recent(now: Double, date: Date, connected: Bool, capturing: Bool, stopped: Bool, held: Bool,
+                bound: Bool, frame: FrameHistory.Entry?, seq: UInt32, display: UInt32?,
+                foreground: UInt32?, linkedReady: Bool) -> Date? {
+        guard connected, capturing, !stopped, !held, bound, display != nil,
+              let sample, let frame, frame.seq == seq, sample.seq == seq,
+              sample.captured > started, sample.captured <= frame.ts, frame.ts <= now,
+              now - sample.captured <= InputReadiness.framesSeenWindow,
+              InputReadiness.framesSeen(lastFrame: sample.received, now: date) else { return nil }
+        if let foreground, !linkedReady || display != foreground { return nil }
+        return sample.received
     }
 }

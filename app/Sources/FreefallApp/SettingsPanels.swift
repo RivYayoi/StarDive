@@ -112,8 +112,8 @@ extension SettingsView {
         return names
     }
 
-    func permissionRow(_ name: String, _ ok: Bool, request: Bool = false, action: @escaping () -> Void) -> some View {
-        PermissionSettingRow(name: name, allowed: ok, request: request, action: action)
+    func permissionRow(_ name: String, _ ok: Bool, request: Bool = false, sawFrame: Bool = false, action: @escaping () -> Void) -> some View {
+        PermissionSettingRow(name: name, allowed: ok, request: request, sawFrame: sawFrame, action: action)
     }
 
     var permissionsSection: some View {
@@ -154,8 +154,9 @@ extension SettingsView {
                 }
             }
 
-            permissionRow(tr("屏幕录制", "Screen Recording"), granted.screenRecordingWorks) {
-                PermissionsModel.open("Privacy_ScreenCapture")
+            permissionRow(tr("屏幕录制", "Screen Recording"), granted.screenRecording,
+                          sawFrame: !granted.screenRecording && InputReadiness.framesSeen(lastFrame: state.permissionFrame)) {
+                PermissionsModel.open("Privacy_ScreenCapture", lastScreenFrame: state.permissionFrame)
             }
             permissionRow(controlName, granted.accessibility) {
                 PermissionsModel.open("Privacy_Accessibility")
@@ -365,17 +366,18 @@ struct PermissionSettingRow: View {
     let name: String
     let allowed: Bool
     let request: Bool
+    var sawFrame = false
     let action: () -> Void
 
     var body: some View {
-        let status = allowed ? tr("已授权", "Allowed") : tr("未授权", "Not granted")
+        let status = sawFrame ? tr("已收到画面", "Frame received") : (allowed ? tr("已授权", "Allowed") : tr("未授权", "Not granted"))
         let title = request ? tr("允许", "Allow") : tr("系统设置", "System Settings")
         return PreferenceRow(name) {
             StatusTag(text: status, color: allowed ? P.success : P.hold)
                 .accessibilityHidden(true)
             Button(title, action: action)
                 .accessibilityLabel(name + " " + title)
-                .accessibilityValue(status)
+                .accessibilityValue(sawFrame ? tr("已收到画面，权限待核实", "Frame received. Access unconfirmed.") : status)
         }
     }
 }
