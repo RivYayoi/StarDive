@@ -401,6 +401,32 @@ def test_local_speech_needs_no_key():
     assert serve_notes(cfg) == [] and cfg.stt == "parakeet:v3"
 
 
+def test_canary_revision_and_weight_files_are_pinned():
+    model = local_speech.MODELS["canary:180m-flash"]
+    assert model.revision == "a5a8427ca53ed2a2f3e7ef61b7bb5fe9c77b50cb"
+    assert model.files["decoder-model.mix.onnx"] == (
+        "decoder-model.int8.onnx",
+        85230868,
+        "ee46ef52e0c998483814808e6fac5e7bb004e1356aadd478b237fb15798fc5bd",
+    )
+    assert model.files["encoder-model.mix.onnx"] == (
+        "encoder-model.onnx",
+        497185209,
+        "26bb3b5d51019dc52ab2896204e39544b1df38612c36a9f653db44380fa37bff",
+    )
+
+
+@pytest.mark.parametrize("status", [404, 410, 503])
+def test_only_missing_model_files_suggest_an_update(files, status):
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(status))) as client:
+        with pytest.raises(local_speech.LocalSpeechError) as error:
+            local_speech.install(SPEC, copies=[], http=client)
+    message = str(error.value)
+    assert f"a.onnx (HTTP {status} from Hugging Face)" in message
+    assert ("Check for an app update" in message) == (status in (404, 410))
+    assert not local_speech.installed(SPEC)
+
+
 def test_the_catalog_is_pinned_and_each_spec_makes_a_recognizer():
     for spec, m in local_speech.MODELS.items():
         assert len(m.revision) == 40 and all(len(sha) == 64 and size > 0 for _, size, sha in m.files.values())
