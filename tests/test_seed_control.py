@@ -91,8 +91,8 @@ async def desktop(monkeypatch, mode="dry-run", target_app=None, *, capabilities=
     d.s.capabilities.add("draw")
     d.s.capabilities.update(capabilities)
     d.peer.push("session.created")
-    await d.s.receive(control("live.start", provider=SEED_REALTIME))
     try:
+        await d.s.receive(control("live.start", provider=SEED_REALTIME))
         d.s.media(HEADER.pack(2, 0, 1) + bytes(1920))
         await d.picture(1)
         if "seed.direct" in capabilities and spoken:
@@ -101,7 +101,7 @@ async def desktop(monkeypatch, mode="dry-run", target_app=None, *, capabilities=
         yield d
     finally:
         d.peer.push("session.closed")
-        await d.s.live_stop()
+        await d.s.close()
 
 
 @pytest.mark.parametrize("trigger", ["user-input", "spoken"])
