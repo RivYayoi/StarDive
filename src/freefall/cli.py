@@ -1981,8 +1981,10 @@ def cmd_serve(args):
         return 2
 
     def announce(port: int) -> None:
+        # An IPv6 literal needs brackets in the client's URL, but not in the bind address.
+        url_host = f"[{args.host}]" if ":" in args.host and not args.host.startswith("[") else args.host
         print(
-            f"brain listening on ws://{args.host}:{port}/v1/session (provider={cfg.provider} decider={cfg.decider})",
+            f"brain listening on ws://{url_host}:{port}/v1/session (provider={cfg.provider} decider={cfg.decider})",
             flush=True,
         )
 

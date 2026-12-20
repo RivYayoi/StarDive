@@ -238,6 +238,24 @@ def test_serve_parser_accepts_provider_flags():
     assert args.port == 9999 and args.provider == "fake:demo"
 
 
+@pytest.mark.parametrize("host", ["::1", "0:0:0:0:0:0:0:1", "127.0.0.1", "localhost"])
+@pytest.mark.parametrize("requested", [8799, 0])
+def test_serve_prints_a_client_url_but_binds_the_bare_host(host, requested, monkeypatch, capsys):
+    from urllib.parse import urlsplit
+
+    assigned = requested or 48137
+
+    async def fake_serve(bind_host, port, cfg, *, on_ready):
+        assert (bind_host, port) == (host, requested)
+        assert "brain listening on " not in capsys.readouterr().out
+        on_ready(assigned)
+
+    monkeypatch.setattr("freefall.server.serve", fake_serve)
+    assert main(["serve", "--host", host, "--port", str(requested), "--provider", "fake:demo"]) == 0
+    url = urlsplit(capsys.readouterr().out.split("brain listening on ")[1].split()[0])
+    assert (url.scheme, url.hostname, url.port, url.path) == ("ws", host, assigned, "/v1/session")
+
+
 def test_serve_treats_off_and_none_pointer_as_disabled(monkeypatch, capsys):
     async def fake_serve(host, port, cfg, *, on_ready):
         on_ready(port)
