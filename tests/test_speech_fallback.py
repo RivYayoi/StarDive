@@ -21,7 +21,7 @@ from freefall.server import session as session_mod
 from freefall.server.session import Session
 
 
-def _route(monkeypatch, configured, local=None, downloaded="parakeet:v3"):
+def _route(monkeypatch, configured, local=None, downloaded="sensevoice:small"):
     """make_stt answers `configured` for the configured spec and `local` for
     the downloaded model; returns the specs it was asked for."""
     asked = []
@@ -70,7 +70,7 @@ def test_a_downloaded_model_on_this_computer_answers_when_the_configured_one_can
     asked = _route(monkeypatch, _Raises(exc), _Says("open safari"))
     said, events = _started(monkeypatch, Config(stt="openai:gpt-4o-mini-transcribe"))
     assert said == ["open safari"] and events == []
-    assert asked == ["openai:gpt-4o-mini-transcribe", "parakeet:v3"]
+    assert asked == ["openai:gpt-4o-mini-transcribe", "sensevoice:small"]
 
 
 def test_the_configured_speech_comes_first(monkeypatch):
@@ -136,18 +136,18 @@ def test_silence_never_asks_for_a_fallback(monkeypatch):
 
 
 def test_downloaded_picks_a_ready_model_other_than_the_configured_one(monkeypatch):
-    ready = {"canary:180m-flash", "whisper:small"}
+    ready = {"sensevoice:small", "qwen3-asr:1.7b"}
     monkeypatch.setattr(local_speech, "installed", lambda spec: spec in ready)
-    monkeypatch.setattr(local_speech, "runtime_available", lambda: True)
-    assert local_speech.downloaded() == "canary:180m-flash"
-    assert local_speech.downloaded(exclude="canary:180m-flash") == "whisper:small"
-    monkeypatch.setattr(local_speech, "runtime_available", lambda: False)
+    monkeypatch.setattr(local_speech, "runtime_available", lambda spec=None: True)
+    assert local_speech.downloaded() == "sensevoice:small"
+    assert local_speech.downloaded(exclude="sensevoice:small") == "qwen3-asr:1.7b"
+    monkeypatch.setattr(local_speech, "runtime_available", lambda spec=None: False)
     assert local_speech.downloaded() is None
 
 
 def test_fallback_does_not_load_libraries_without_a_download(monkeypatch):
     monkeypatch.setattr(local_speech, "installed", lambda spec: False)
-    monkeypatch.setattr(local_speech, "runtime_available", lambda: pytest.fail("no candidate to check"))
+    monkeypatch.setattr(local_speech, "runtime_available", lambda spec=None: pytest.fail("no candidate to check"))
     assert local_speech.downloaded() is None
 
 
