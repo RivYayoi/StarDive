@@ -1834,7 +1834,16 @@ def interpreter_line(executable: str | None = None, prefix: str | None = None, b
     prefix = prefix or sys.prefix
     base_prefix = base_prefix or sys.base_prefix
     p = Path(prefix)
-    if p.name == "python" and p.parent.name == "brain" and (p.parent / "manifest.json").exists():
+    # The Windows desktop installer extends the MSI stage. Both ship
+    # the same launcher next to brain/, even if a manifest is present.
+    if (
+        prefix == base_prefix
+        and p.name == "python"
+        and p.parent.name == "brain"
+        and (p.parent.parent / "stardive-brain.cmd").is_file()
+    ):
+        origin = "bundled in StarDive for Windows"
+    elif p.name == "python" and p.parent.name == "brain" and (p.parent / "manifest.json").exists():
         origin = "bundled in StarDive.app"
     elif prefix != base_prefix:
         origin = f"venv {prefix}"
