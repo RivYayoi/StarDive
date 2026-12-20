@@ -1,6 +1,6 @@
 # Compare speech backends on the same commands
 
-Run in Freefall's Python environment. The default checks the scorer on 12
+Run in StarDive's Python environment. The default checks the scorer on 12
 English, Russian and Mandarin prompt triplets using the answer key. It does
 not synthesize audio or load a model. The phrases are starter fixtures for
 contributors to review, not a validated language benchmark.
@@ -33,14 +33,14 @@ by 560 ms represent a single Chinese request with a pause before a negation
 Each replay adds three seconds of silence and lets the detector close on its
 own. This measures segmentation only. The tones contain no actual words.
 
-Both detectors receive the same whole-sample packets as Freefall's voice
+Both detectors receive the same whole-sample packets as StarDive's voice
 sources. At 22,050 Hz, for example, a 30 ms packet has 661 samples. The
 older `--endpoint` option keeps rounding to 662 for reproducibility. At
 such rates the two commands can give different times and even split a
 near-threshold pause differently.
 
 Each `speech-endpoints-v1` report compares the default `EnergyVAD` (`energy`)
-with the detector returned by Freefall's `make_voice_vad` (`voice`). When the
+with the detector returned by StarDive's `make_voice_vad` (`voice`). When the
 installed package lacks that factory, `voice_policy` is `"unsupported"` and
 the voice results and differences are null. To check an unmerged voice
 change, run this script with that checkout's `src` first on the Python path.
@@ -96,6 +96,18 @@ A reference row before adding the audio digest looks like this:
 ```
 
 Add the field `sha256` with 64 lowercase hex characters. Use PCM16 WAVs.
+Each audio read hashes and decodes the same bytes. Multichannel samples
+are averaged into mono. Scoring saved text compares the supplied digests
+without opening a WAV.
+
+Scoring, local recognition and voice endpoint replay use StarDive's
+language hint. A two- or three-letter base code is case insensitive.
+Region and script suffixes after `-` or `_` do not change the base.
+For example, `zh-CN` and `ZH_Hans_CN` use `zh` and character edits.
+Other base codes use word edits. An empty string, `auto` and `detect`
+use no language hint and score words. Reports keep the original tags
+as separate groups.
+
 Each inner slot list contains acceptable phrases. A slot matches a sequence
 of normalized units. The slot check catches errors in ordinals, names and
 negation but cannot prove semantic equivalence. Use empty text, an empty
@@ -120,7 +132,7 @@ failed call supply `"error": true` instead of text.
   Compare recognition latency only at similar coverage. Local runs warm the
   model once. The real-time factor is elapsed time divided by audio length.
 - `--endpoint` feeds each recording and three seconds of silence into
-  Freefall's EnergyVAD using the selected chunk size. It reports every end
+  StarDive's EnergyVAD using the selected chunk size. It reports every end
   time. If the independently labeled `last_voiced_ms` is supplied, a negative
   first-end difference shows an early cut. This does not imply a downstream
   action was taken.
