@@ -169,8 +169,25 @@ pub fn exit_code(result: Result<(), String>) -> i32 {
 /// second brain that cannot get the port.
 pub const ANOTHER_FREEFALL_EXIT: i32 = 3;
 
+/// Read the CLI arguments without panicking on text the protocol cannot represent.
+pub fn args_from_env() -> Result<Vec<String>, &'static str> {
+    std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| "error: command-line arguments must be valid Unicode")
+        })
+        .collect()
+}
+
 pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = match args_from_env() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
     let a = match parse_args(&args) {
         Ok(a) => a,
         Err(e) => {
