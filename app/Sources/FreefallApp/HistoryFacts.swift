@@ -89,6 +89,14 @@ struct HistoryDecision {
 }
 
 extension Step {
+    /// Old records can contain a raw command or a value in their saved caption.
+    /// Describe failures using only the action vocabulary, without storing new fields.
+    var displayText: String {
+        guard status == .failed else { return text }
+        let action = HistoryAction(rawValue: line) ?? HistoryAction(line: line)
+        return tr("失败 · \(action.title)", "Failed · \(action.title)")
+    }
+
     static func executed(_ command: WireCommand, _ outcome: ExecOutcome) -> Step {
         let action = HistoryAction(line: command.line)
         var step = Step(id: command.cmd_id, line: action.rawValue, text: action.title,
