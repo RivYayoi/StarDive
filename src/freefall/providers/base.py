@@ -108,6 +108,15 @@ class ProviderError(RuntimeError):
         self.status = status
         self.retry_after = retry_after
         self.vendor = vendor
+        # None for ordinary HTTP or legacy adapter errors. In-band error
+        # messages may quote an unrelated HTTP status.
+        self.stream_output: bool | None = None
+
+    @classmethod
+    def from_stream(cls, message: str, code: object, *, received: bool) -> ProviderError:
+        error = cls(message, status=None if received else stream_status(code))
+        error.stream_output = received
+        return error
 
 
 # A model blip: the server was busy or failed, or the connection did. Planning
@@ -118,6 +127,11 @@ BLIP_STATUS = frozenset({429, 500, 502, 503, 504})
 BLIP_WAIT_S = 1.0
 BLIP_MAX_WAIT_S = 5.0
 _HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
+
+
+def stream_status(code: object) -> int | None:
+    """Only explicitly numbered busy server errors, never a rate limit inside HTTP 200."""
+    return code if type(code) is int and code >= 500 and (code in BLIP_STATUS or code == 529) else None
 
 
 def parse_retry_after(value: str | None) -> float | None:
@@ -148,10 +162,15 @@ def _chain(exc: BaseException):
 
 def _status(e: BaseException) -> int | None:
     status = getattr(e, "status", None) if isinstance(e, ProviderError) else None
-    if status is None and isinstance(e, ProviderError):
+    if status is None and isinstance(e, ProviderError) and e.stream_output is None:
         m = _HTTP_STATUS.search(str(e))  # adapters that raise "HTTP 503 from host: ..."
         status = int(m.group(1)) if m else None
     return status
+
+
+def _busy(e: BaseException) -> bool:
+    # 529 is also used for overload. Require a real status for this new case.
+    return _status(e) in BLIP_STATUS or (isinstance(e, ProviderError) and e.status == 529)
 
 
 def _network(e: BaseException) -> bool:
@@ -168,7 +187,7 @@ def blip_delay(exc: BaseException) -> float | None:
     """Seconds to wait before planning the turn once more, or None when the
     failure is not a blip. Retry-After is honoured up to BLIP_MAX_WAIT_S."""
     for e in _chain(exc):
-        if _status(e) in BLIP_STATUS:
+        if _busy(e):
             wait = getattr(e, "retry_after", None)
             return min(BLIP_MAX_WAIT_S, wait) if wait is not None else BLIP_WAIT_S
         if _network(e):
@@ -193,7 +212,7 @@ def next_step(exc: BaseException) -> str | None:
             return None
         if status == 429:
             return "Wait a minute or pick another model."
-        if status in BLIP_STATUS:
+        if _busy(e):
             return "Try again in a minute or pick another model."
         if _network(e):
             return "Check your connection or proxy, then try again."
@@ -208,7 +227,7 @@ def unreadable_reply(exc: BaseException) -> bool:
     error on line 3: unexpected EOF" ("qwen tool call parsing failed" in its
     log). The request itself was fine, so planning the turn once more can
     work. Any other provider error is not this."""
-    if not isinstance(exc, ProviderError):
+    if not isinstance(exc, ProviderError) or exc.stream_output:
         return False
     text = str(exc).lower()
     return "xml syntax error" in text or "tool call parsing failed" in text

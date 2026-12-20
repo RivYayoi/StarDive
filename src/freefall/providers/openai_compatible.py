@@ -95,6 +95,7 @@ class OpenAICompatibleProvider:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
         self.timing = StreamTiming()
+        received = False
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
@@ -103,10 +104,16 @@ class OpenAICompatibleProvider:
             base_url=self.base_url,
             model_spec=self.name,
         ):
+            # Even a tool fragment or an unfinished line is already output.
+            received = received or bool(ev.get("choices") or ev.get("usage"))
             if "error" in ev:
                 err = ev["error"]
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
+                raise ProviderError.from_stream(
+                    f"{self.vendor} error: {redact_provider_text(msg)[:200]}",
+                    err.get("code") if isinstance(err, dict) else None,
+                    received=received,
+                )
             for choice in ev.get("choices") or []:
                 text = (choice.get("delta") or {}).get("content")
                 if text:
