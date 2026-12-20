@@ -112,15 +112,17 @@ def stale(cmd, frame, latest, now):
     if cmd.verb in READS_ITS_FRAME:
         return False  # posts no input; its zoom comes from the turn's own frame (public #938)
     point = target(cmd, frame)
-    if not point or latest is frame or now - frame.t <= 1.5:
+    if not point or latest is frame:
         return False
-    if (frame.width, frame.height, frame.meta.get("display")) != (
-        latest.width,
-        latest.height,
-        latest.meta.get("display"),
-    ):
+    if latest is None:
         return True
-    if frame.jpeg == latest.jpeg:
+    # Clients map coordinates using the original frame. Even an identical
+    # JPEG can now cover a different part of the desktop after a window moves.
+    if (frame.width, frame.height) != (latest.width, latest.height):
+        return True
+    if any(frame.meta.get(k) != latest.meta.get(k) for k in ("display", "scale", "region")):
+        return True
+    if now - frame.t <= 1.5 or frame.jpeg == latest.jpeg:
         return False
     x, y = point["x"], point["y"]
     u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
@@ -391,14 +393,16 @@ class WireSink(Executor):
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
         s.validate_mode(s.mode)
-        if stale(cmd, frame, s.ring.newest(), s.clock.now()):
-            return ExecResult(cmd, error="stale_target")
-        if getattr(s, "desktop", None) and not self.stopping():
-            if cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in {"point_at", "el_point"}:
-                shown = await s.desktop.show(s, cmd, frame)
-                return ExecResult(cmd, posted_t=s.clock.now(), error=None if shown else "drawing unavailable")
-            # Never send typed content, field values or raw command strings to the history.
-            s.desktop.send("step", verb=cmd.verb, point=target(cmd, frame), surface=s.desktop.surface(s, frame))
+        desktop = getattr(s, "desktop", None)
+        if (
+            desktop
+            and not self.stopping()
+            and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in {"point_at", "el_point"})
+        ):
+            if stale(cmd, frame, s.ring.newest(), s.clock.now()):
+                return ExecResult(cmd, error="stale_target")
+            shown = await desktop.show(s, cmd, frame)
+            return ExecResult(cmd, posted_t=s.clock.now(), error=None if shown else "drawing unavailable")
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
@@ -436,11 +440,18 @@ class WireSink(Executor):
                 typed_table = _type_source(cmd, retry[2])
             if typed_table is None:
                 typed_table = _type_source(cmd, s.elements.for_frame(frame.width, frame.height))
+        mapping_pending = cmd.verb in COORD_VERBS and not frame.meta.get("meta_received")
         decided = s.clock.now()
         await s.label("Working")
         action = self.live_action if cmd.verb != "release" and not self.releasing() else None
-        if action and not await action.check_target(cmd):
-            return ExecResult(cmd, error="stale_target")
+        if action:
+            # A confirmed Seed action waits for its own metadata and checks every
+            # intervening frame. Do not give it a second, shorter deadline.
+            if not await action.check_target(cmd):
+                return ExecResult(cmd, error="stale_target")
+            outdated = stale(cmd, frame, s.ring.newest(), s.clock.now())
+        else:
+            outdated = await self._stale_target(cmd, frame)
         if action and cmd.verb == "type" and action.after_click:
             item["after_click"] = action.after_click
         if action and "target" in item and action.verified_through is not None:
@@ -472,6 +483,12 @@ class WireSink(Executor):
                 return ExecResult(cmd, error="display_answer_changed")
             frame = fresh
             item["seq"] = item["frame_seq"] = fresh.seq
+        if outdated:
+            return ExecResult(cmd, error="stale_target")
+        if mapping_pending and frame.meta.get("meta_received") and s.ring.newest() is not frame:
+            # The label can yield long enough for both mappings to arrive.
+            # A new frame validates the old one, but never supplies its target.
+            item["target"] = target(cmd, frame)
         if (
             self.display_versions
             and cmd.verb in MUTATING
@@ -479,6 +496,9 @@ class WireSink(Executor):
         ):
             return ExecResult(cmd, error="stale_target: reread the changed or missing reference screen")
         s.sent_cmd_id = s.cmd_id
+        if desktop:
+            # Record only dispatched steps, with the checked target and no typed content.
+            desktop.send("step", verb=cmd.verb, point=item.get("target"), surface=desktop.surface(s, frame))
         if action:
             sent_at = s.clock.now()
             serial = s.serial
@@ -553,6 +573,21 @@ class WireSink(Executor):
                 posted_client_t=result.posted_client_t,
             )
         return result
+
+    async def _stale_target(self, cmd, frame):
+        if cmd.verb not in COORD_VERBS or cmd.verb in READS_ITS_FRAME:
+            return False
+        s = self.s
+        latest = s.ring.newest()
+        if latest is None:
+            return True
+        # Older clients may send only JPEGs. If just one mapping is
+        # missing, give its metadata a chance to catch up.
+        if frame.meta.get("meta_received") != latest.meta.get("meta_received"):
+            pending = latest if frame.meta.get("meta_received") else frame
+            if not await s.wait_for_frame_meta(pending) or s.ring.newest() is not latest:
+                return True
+        return stale(cmd, frame, latest, s.clock.now())
 
 
 # Client refusals the planner can work around. Nothing was posted for any of

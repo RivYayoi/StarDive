@@ -5,6 +5,7 @@ import json
 from contextlib import asynccontextmanager
 from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image
@@ -19,7 +20,7 @@ from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.server import Hub
 from freefall.server.session import HEADER, Session
-from freefall.server.dispatch import WireGate, stale
+from freefall.server.dispatch import WireGate, WireSink, stale
 from freefall.commands import parse_line
 
 # Use a shortcut that triggers the real platform's confirmation rule.
@@ -28,9 +29,9 @@ from freefall.commands import parse_line
 DELETE = "press cmd+delete"
 
 
-def frame(seq=17, color="white"):
+def frame(seq=17, color="white", size=(128, 96)):
     buf = BytesIO()
-    Image.new("RGB", (128, 96), color).save(buf, "JPEG")
+    Image.new("RGB", size, color).save(buf, "JPEG")
     return HEADER.pack(1, 0.5, seq) + buf.getvalue()
 
 
@@ -309,6 +310,173 @@ def test_wire_gate_still_asks_in_live_modes_with_risk_check_off(mode):
         assert verdict.action == "deny" and "not confirmed" in verdict.reason
     finally:
         s.tasks.close()
+
+
+@pytest.mark.parametrize(
+    "size, meta",
+    [
+        ((160, 96), {}),
+        ((128, 80), {}),
+        ((128, 96), {"display": 2}),
+        ((128, 96), {"scale": 2}),
+        ((128, 96), {"region": [300, 40, 128, 96]}),
+        ((128, 96), {"region": [0, 0, 256, 192]}),
+        ((128, 96), {"region": None}),
+    ],
+)
+def test_pointer_geometry_has_no_grace_period(size, meta):
+    s = Session(Config())
+    try:
+        s.media(frame())
+        old = s.ring.newest()
+        old.meta.update(scale=1, region=[0, 0, 128, 96])
+        s.media(frame(18, size=size))
+        latest = s.ring.newest()
+        latest.meta.update({**old.meta, **meta})
+        for age in (0.1, 2):
+            assert stale(parse_line("drag 5 5 10 10"), old, latest, old.t + age)
+            assert not stale(parse_line("press enter"), old, latest, old.t + age)
+    finally:
+        s.tasks.close()
+
+
+@pytest.mark.parametrize("pending", [17, 18])
+@pytest.mark.parametrize("outcome", ["same", "moved", "missing", "superseded"])
+def test_pointer_waits_for_matching_frame_metadata(pending, outcome):
+    async def run():
+        s = Session(Config(decider="fake"), ws=AsyncMock())
+        s.cmd_id = "test"
+        s.request = AsyncMock(return_value={"ok": True})
+
+        async def meta(seq, left=20):
+            data = dict(seq=seq, display=7, scale=1, region=[left, 0, 128, 96])
+            await s.receive(json.dumps(dict(type="media.frame.meta", data=data)))
+
+        try:
+            s.media(frame(17))
+            old = s.ring.newest()
+            s.media(frame(18))
+            await meta(18 if pending == 17 else 17)
+            job = asyncio.create_task(WireSink(s).execute(parse_line("click 5 5"), old))
+            await asyncio.sleep(0)  # dispatch between the JPEG and its metadata
+            s.request.assert_not_awaited()
+            if outcome == "superseded":
+                s.media(frame(19))
+                await meta(19, 400)
+            if outcome != "missing":
+                await meta(pending, 400 if outcome == "moved" else 20)
+            result = await job
+            if outcome == "same":
+                assert result.error is None
+                s.request.assert_awaited_once()
+                cmd = s.request.await_args.kwargs["cmds"][0]
+                assert cmd["frame_seq"] == 17 and cmd["target"]["display"] == 7
+            else:
+                assert result.error == "stale_target"
+                s.request.assert_not_awaited()
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("line", ["click 5 5", "inspect 1 2 30 40"])
+def test_mapping_changes_while_sending_the_working_label(line):
+    async def run():
+        s = Session(Config(decider="fake"), ws=AsyncMock())
+        s.cmd_id = "test"
+        s.request = AsyncMock(return_value={"ok": True})
+
+        async def label(_):
+            s.media(frame(18))
+            if line.startswith("click"):
+                s.ring.newest().meta.update(meta_received=True, region=[400, 0, 128, 96])
+
+        try:
+            s.media(frame(17))
+            old = s.ring.newest()
+            old.meta.update(meta_received=True, region=[20, 0, 128, 96])
+            s.label = label
+            result = await WireSink(s).execute(parse_line(line), old)
+            if line.startswith("click"):
+                assert result.error == "stale_target"
+                s.request.assert_not_awaited()
+            else:
+                # Inspect reads the old frame even if the new JPEG has no mapping yet.
+                assert result.error is None
+                s.request.assert_awaited_once()
+                assert s.request.await_args.kwargs["cmds"][0]["frame_seq"] == 17
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("arrival", ["waiting", "working", "moved"])
+def test_desktop_step_matches_the_dispatched_pointer(arrival):
+    from freefall.server import windows_ui
+
+    async def run():
+        s = Session(Config(decider="fake"), ws=AsyncMock())
+        s.cmd_id = "test"
+        s.request = AsyncMock(return_value={"ok": True})
+        steps = []
+
+        def send(event, **data):
+            if event == "step":
+                steps.append(data)
+
+        s.desktop = SimpleNamespace(send=send, surface=windows_ui.surface)
+
+        async def meta(seq, display):
+            data = dict(seq=seq, display=display, scale=1, region=[300, 0, 128, 96])
+            await s.receive(json.dumps(dict(type="media.frame.meta", data=data)))
+
+        try:
+            s.media(frame(17))
+            old = s.ring.newest()
+            if arrival != "working":
+                s.media(frame(18))
+            if arrival == "moved":
+                old.t -= 2
+                await meta(17, 7)
+                await meta(18, 8)
+            elif arrival == "working":
+                # Keep the native client's order. Both mappings arrive before the label returns.
+                async def during_label(value):
+                    assert value == "Working"
+                    await meta(17, 7)
+                    s.media(frame(18))
+                    await meta(18, 7)
+
+                s.label = during_label
+            else:
+                await meta(18, 7)
+                # The original frame's display arrives while dispatch is waiting.
+                wait = s.ring.wait_for
+
+                async def deliver(predicate, timeout, poll=None):
+                    await meta(17, 7)
+                    return await wait(predicate, timeout, poll)
+
+                s.ring.wait_for = deliver
+            result = await WireSink(s).execute(parse_line("click 5 5"), old)
+            if arrival == "moved":
+                assert result.error == "stale_target"
+                s.request.assert_not_awaited()
+                assert steps == []
+            else:
+                assert result.error is None
+                s.request.assert_awaited_once()
+                (step,) = steps
+                (cmd,) = s.request.await_args.kwargs["cmds"]
+                assert step["point"] == cmd["target"] == {"x": 5, "y": 5, "display": 7}
+                assert step["surface"]["region"] == [300, 0, 128, 96]
+                assert step["surface"]["seq"] == cmd["frame_seq"] == 17
+        finally:
+            await s.close()
+
+    asyncio.run(run())
 
 
 def test_region_freshness():
