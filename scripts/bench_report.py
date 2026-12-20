@@ -307,6 +307,12 @@ def model_picks(runs_dir: Path) -> dict:
     scores = []
     for provider in sorted({r["provider"] for r in rows}):
         group = [r for r in rows if r["provider"] == provider]
+        # True and 1.0 compare equal to run 1. Summing ok=2 would count one success twice.
+        for row in group:
+            if type(row.get("run")) is not int:
+                raise ValueError(f"Fixture run must be an integer for {provider}")
+            if type(row.get("ok")) is not bool:
+                raise ValueError(f"Fixture ok must be a boolean for {provider}")
         expected = {(f"t{i:02}", j) for i in range(1, 12) if i != 6 for j in range(1, 4)}
         if len(group) != len(expected) or {(r["task"], r["run"]) for r in group} != expected:
             raise ValueError(f"Incomplete or duplicate fixture runs for {provider}")
