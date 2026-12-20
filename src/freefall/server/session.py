@@ -1633,9 +1633,11 @@ class Session:
         self.tasks.done(t.id)
         self.current = None
         self.tasks.requeue_active()
+        # Publish the stopped task before idle, even if the planner marked it done earlier.
         with suppress(Exception):  # a disconnected client must not mask cancellation
-            await self.label("Listening")
             await self.publish_tasks()
+        with suppress(Exception):
+            await self.label("Listening")
 
     async def plan(self, b, t, routine=None):
         candidate = None
@@ -2167,8 +2169,11 @@ class Session:
                 # cancelled while waiting.
                 self.stopping = False
             if notify:
-                await self.label("Paused")
-                await self.publish_tasks()
+                # A failed task update must not prevent clients from releasing held input.
+                try:
+                    await self.publish_tasks()
+                finally:
+                    await self.label("Paused")
 
     def _capture_active(self) -> bool:
         return (
