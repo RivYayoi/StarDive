@@ -501,3 +501,29 @@ def test_pending_limit_across_batches(peer):
         assert len(peer.sent) == 1
 
     asyncio.run(run())
+
+
+def test_post_takeover_transcript_can_begin_with_a_delta(peer):
+    async def run():
+        b = backend()
+        peer.push("session.created")
+        await b.connect("", [])
+        peer.push("response.created", response_id="old")
+        peer.push(ASR + "delta", delta="下一句")
+        peer.push("response.created", response_id="premature")
+        peer.push(FC, response_id="premature", items=items("too-early"))
+        peer.push(ASR + "completed", transcript="下一句", item_id="next")
+        peer.push("response.created", response_id="old")
+        peer.push(FC, response_id="old", items=items("stale"))
+        peer.push("response.created", response_id="new")
+        peer.push(FC, response_id="new", items=items("fresh"))
+        peer.push("session.closed")
+        calls = []
+        async for event in b.events():
+            if event.kind == "response_started" and b.response_id == "old":
+                assert b.invalidate()
+            if event.kind == "tool_call":
+                calls.append(event.call_id)
+        assert calls == ["fresh"]
+
+    asyncio.run(run())

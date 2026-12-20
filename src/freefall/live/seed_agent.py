@@ -210,8 +210,19 @@ class SeedAction:
             self.agent._keys.clear()
             self.agent._key_view = None
 
+    async def _valid_for_dispatch(self) -> bool:
+        # A JPEG and its geometry arrive in separate messages. A confirmation
+        # can span many frames, so let the pending pair finish before testing
+        # continuity. Never skip the incomplete frame or trust its predecessor.
+        s = self.agent.s
+        if self.needs_confirmation and s.displays:
+            pending = s.ring.newest()
+            if pending is not None and not pending.meta.get("meta_received"):
+                await s.ring.wait_for(lambda f: f is pending and f.meta.get("meta_received"), timeout=0.1)
+        return self.valid()
+
     async def check_target(self, cmd: Command) -> bool:
-        if not self.valid():
+        if not await self._valid_for_dispatch():
             return False
         if cmd.verb == "open":
             # A named application has no pixel target in the current window.
@@ -232,7 +243,7 @@ class SeedAction:
             ):
                 self.agent.timing.count("stale")
                 return False
-            if not self.valid():
+            if not await self._valid_for_dispatch():
                 return False
             if snapshot[-1] is s.ring.newest():
                 break

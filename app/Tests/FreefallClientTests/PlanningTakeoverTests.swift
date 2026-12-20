@@ -155,6 +155,38 @@ extension PlanningTakeoverTests {
         #expect(s.acceptsTakeover)
     }
 
+    @MainActor @Test(arguments: [false, true])
+    func seedManualTaskNeedsAnOrderedBoundaryAfterInterruption(insert: Bool) {
+        let s = seed()
+        s.handle(Envelope(type: EventType.liveActivity, ts: 2, data: [
+            "who": "agent", "active": false, "interrupted": true
+        ]))
+        let manual = Envelope(type: EventType.liveActivity, ts: 4, data: [
+            "who": "user", "active": false, "manual_input": true
+        ])
+        func command(_ id: String) {
+            s.handle(Envelope(type: EventType.commands, ts: 3, data: ["cmds": [
+                ["cmd_id": .string(id), "mode": "dry-run", "line": "wait 500"]
+            ]]))
+        }
+        s.handle(manual)
+        command("unsolicited")
+        #expect(!s.inputUnfinished)
+        let accepted = insert ? s.insertAnswer("fixture") : s.sendText("scroll down")
+        #expect(accepted)
+        command("old")
+        #expect(!s.inputUnfinished)
+        s.handle(manual)
+        var heard = [String]()
+        s.events.liveTranscript = { heard.append($0.text) }
+        s.handle(Envelope(type: EventType.liveTranscript, ts: 5, data: ["role": "agent", "text": "late", "final": true]))
+        #expect(heard.isEmpty)
+        command("new")
+        #expect(s.inputUnfinished)
+        #expect(s.live?.provider == LiveProviders.seedRealtime)
+        s.stopLive()
+    }
+
     @MainActor @Test func seedRestartIgnoresOldActivityAndAllowsNewPlanningTakeover() {
         let s = seed()
         s.userInput(.interrupt)

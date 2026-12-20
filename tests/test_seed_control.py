@@ -825,3 +825,45 @@ def test_only_explicit_simultaneous_screen_groups_can_send_read_only_views(monke
             assert (await d.result("current"))["ok"]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["same", "display", "pixels", "missing"])
+def test_confirmation_waits_for_split_frame_metadata(monkeypatch, change):
+    async def run():
+        async with desktop(monkeypatch, "drive") as d:
+            d.s.displays = {0: {}, 1: {}}
+            d.call("send", view=1, line="press enter")
+            await until(lambda: any(k == "confirm.request" for k, _ in d.messages))
+            req = next(data for k, data in d.messages if k == "confirm.request")
+            # The watcher wakes for frame 2 when frame 3 has only delivered its JPEG.
+            d.s.media(frame(2, "red"))
+            await d.s.receive(control("media.frame.meta", seq=2, display=0, scale=1.0))
+            d.s.media(frame(3, "blue" if change == "pixels" else "red"))
+            await asyncio.sleep(0.02)
+            assert not d.commands
+            if change != "missing":
+                await d.s.receive(control("media.frame.meta", seq=3, display=int(change == "display"), scale=1.0))
+            await d.s.receive(control("confirm.reply", confirm_id=req["confirm_id"], approved=True))
+            result = await d.result("send")
+            assert result["ok"] == (change == "same")
+            assert [cmd["line"] for cmd in d.commands] == (["press enter"] if change == "same" else [])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["input.text.append", "answer.insert"])
+def test_manual_request_after_takeover_is_acknowledged_before_dispatch(monkeypatch, kind):
+    async def run():
+        async with desktop(monkeypatch) as d:
+            await d.s.live.takeover()
+            seen = []
+
+            async def dispatch(text, **kwargs):
+                seen.append((text, d.messages[-1]))
+
+            monkeypatch.setattr(d.s, "start" if kind == "input.text.append" else "insert_answer", dispatch)
+            await d.s.receive(control(kind, text="fixture"))
+            assert seen == [("fixture", ("live.activity", {"who": "user", "active": False, "manual_input": True}))]
+            assert not d.commands and d.s.live is not None
+
+    asyncio.run(run())

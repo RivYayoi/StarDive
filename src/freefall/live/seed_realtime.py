@@ -72,6 +72,7 @@ class _Replies:
         self.phase = _Phase.READY
         self.serial = 0
         self.asr_open = False
+        self.asr_predates_stop = False
         self.before_speech = ""
         self.cancel_pending = False
         self.rid = self.qid = self.identity = ""
@@ -93,6 +94,7 @@ class _Replies:
         active = self.phase is _Phase.ACTIVE
         if self.phase is not phase:
             self.cancel_pending = active and phase is _Phase.WAITING_FOR_INPUT
+        self.asr_predates_stop = self.asr_open and phase is _Phase.WAITING_FOR_INPUT
         self.phase = phase
         self.batches.clear()
         self.identity = self.rid = self.qid = ""
@@ -101,7 +103,10 @@ class _Replies:
     def input_boundary(self, event: dict) -> bool:
         if not self.remember("asr", _id(event, "event_id")):
             return False
-        was_open = self.asr_open
+        # A delta can be the first event of a new utterance. Only the
+        # completion of speech already in progress at takeover is stale.
+        finishing_old = self.asr_predates_stop
+        self.asr_predates_stop = False
         self.asr_open = event["type"] == _ASR + "started"
         if self.asr_open:
             self.before_speech = self.identity
@@ -111,7 +116,7 @@ class _Replies:
                 return False
             if not self.remember("item", _id(event, "item_id")):
                 return False
-        if self.phase is _Phase.WAITING_FOR_INPUT and (self.asr_open or not was_open):
+        if self.phase is _Phase.WAITING_FOR_INPUT and (self.asr_open or not finishing_old):
             self.phase = _Phase.READY
             self.cancel_pending = False
         return True
@@ -429,6 +434,7 @@ class SeedRealtimeBackend:
                 return [LiveEvent("transcript_in", text=text, final=True)]
         elif kind == _ASR + "failed":
             self._replies.asr_open = False
+            self._replies.asr_predates_stop = False
             return [LiveEvent("error", text="Seed-Realtime transcription failed")]
         elif kind.startswith("response."):
             accepted = self._replies.response(event)

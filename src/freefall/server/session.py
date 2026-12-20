@@ -900,6 +900,12 @@ class Session:
             return None
         return self.tasks.get(key)
 
+    async def acknowledge_manual_input(self):
+        # The Mac drops queued input after takeover. Only the ordered receipt
+        # of a new request may reopen desktop commands without a voice reply.
+        if isinstance(self.live, SeedRealtimeAgent):
+            await self.emit("live.activity", who="user", active=False, manual_input=True)
+
     async def receive(self, msg):
         if isinstance(msg, bytes):
             self.media(msg)
@@ -996,6 +1002,7 @@ class Session:
                         selection = self.desktop.selection(self)
                         if not selection:
                             raise ValueError("所选点不在共享窗口中，请清除标记后重新定位。")
+                    await self.acknowledge_manual_input()
                     await self.start(d["text"], user=not replay, **({"selection": selection} if selection else {}))
             case "client.state":
                 held = d.get("held", [])
@@ -1048,6 +1055,7 @@ class Session:
                 if not self.memory:  # Memory turned off or cleared: forget the earlier tasks too
                     self._history.clear()
             case "answer.insert":
+                await self.acknowledge_manual_input()
                 await self.insert_answer(d.get("text"))
             case "draw.event":
                 self.draw_event(d)

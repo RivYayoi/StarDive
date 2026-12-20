@@ -256,6 +256,7 @@ public struct LiveActivity: Codable, Equatable, Sendable {
     public var active: Bool
     public var interrupted: Bool?
     public var cancel_actions: Bool?
+    public var manual_input: Bool?
 }
 
 public struct AXQuery: Codable, Equatable, Sendable {

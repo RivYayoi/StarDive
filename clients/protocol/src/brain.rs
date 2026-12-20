@@ -632,6 +632,8 @@ pub struct LiveActivity {
     pub interrupted: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_actions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_input: Option<bool>,
 }
 
 /// One brain envelope as JSON text: brain frames always carry id, session and ts.

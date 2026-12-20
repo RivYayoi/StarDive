@@ -146,8 +146,9 @@ public final class ClientSession {
     public private(set) var busy = false
     public private(set) var stopped = false
     private var planning = false
-    private enum SeedReply { case idle, active, takingOver, interrupted }
+    private enum SeedReply { case idle, active, takingOver, interrupted, manual }
     private var seedReply = SeedReply.idle
+    private var awaitingManualInput = false
     private static let seedPCMBytesPerSecond = 24_000.0 * 2
     private var seedAudioUntil = 0.0
     private var seedLive: Bool { live?.provider == LiveProviders.seedRealtime }
@@ -359,7 +360,7 @@ public final class ClientSession {
     }
 
     func receiveMedia(_ frame: MediaFrame) {
-        guard mayTalk, frame.kind == .voice, !seedBlocked, live != nil, speakLive, !stopped,
+        guard mayTalk, frame.kind == .voice, !seedBlocked, seedReply != .manual, live != nil, speakLive, !stopped,
               overlay?.model.confirm?.voice != true else { return }
         if seedLive {
             seedAudioUntil = max(clock.now(), seedAudioUntil) + Double(frame.payload.count) / Self.seedPCMBytesPerSecond
@@ -391,6 +392,7 @@ public final class ClientSession {
         if live != nil { flushVoice() }
         if seedLive {
             live = nil
+            awaitingManualInput = false
             seedReply = .idle
         }
         connection.onMedia = nil
@@ -674,6 +676,11 @@ public final class ClientSession {
         pendingElements = nil
     }
 
+    private func resumeManualInput() {
+        resumeInput()
+        awaitingManualInput = seedLive && (seedReply == .takingOver || seedReply == .interrupted)
+    }
+
     public func resumeInput() {
         let resuming = stopped
         stopped = false
@@ -690,7 +697,7 @@ public final class ClientSession {
         if let references, replay || !guidePointsEnabled || references.seq != lastFrameSeq || framesHeld != nil { return false }
         var request = InputTextAppend(text: text, replay: replay ? true : nil)
         request.guide_points = references
-        resumeInput()
+        resumeManualInput()
         send(EventType.inputTextAppend, request)
         return true
     }
@@ -823,7 +830,7 @@ public final class ClientSession {
     @discardableResult
     public func insertAnswer(_ text: String) -> Bool {
         guard let t = AnswerText.forInsert(text) else { return false }
-        resumeInput()
+        resumeManualInput()
         insertPending = true
         send(EventType.answerInsert, ["text": t])
         return true
@@ -863,6 +870,7 @@ public final class ClientSession {
     private func endSeedReply() {
         guard seedLive else { return }
         halt(nack: nil)
+        awaitingManualInput = false
         seedReply = .idle
     }
 
@@ -1255,7 +1263,7 @@ public final class ClientSession {
             }
         case EventType.liveTranscript:
             if let t = try? env.payload(LiveTranscript.self) {
-                guard !seedBlocked || t.role == "user" else { return }
+                guard (!seedBlocked && seedReply != .manual) || t.role == "user" else { return }
                 if t.confirm_id != nil || t.audio_seq != nil {
                     receiveSpokenDecision(t)
                     return
@@ -1265,6 +1273,16 @@ public final class ClientSession {
             }
         case EventType.liveActivity:
             if let a = try? env.payload(LiveActivity.self) {
+                if a.manual_input == true {
+                    // Stay muted until the next real voice reply. A manual
+                    // command still goes through the normal confirmation gate.
+                    if seedLive, a.who == "user", !a.active, awaitingManualInput,
+                       seedReply == .interrupted, !stopped {
+                        seedReply = .manual
+                    }
+                    awaitingManualInput = false
+                    return
+                }
                 if seedLive, a.who == "agent" {
                     if a.interrupted == true {
                         seedReply = .interrupted
@@ -1278,9 +1296,10 @@ public final class ClientSession {
                     } else if seedReply == .takingOver {
                         return
                     } else if a.active && !stopped {
+                        awaitingManualInput = false
                         seedReply = .active
                         ordinaryTakeover = false
-                    } else if seedReply != .interrupted {
+                    } else if seedReply != .interrupted && seedReply != .manual {
                         seedReply = .idle
                     }
                 }
@@ -1832,6 +1851,7 @@ public final class ClientSession {
         if interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
             if scope == .userInput {
                 if seedLive {
+                    awaitingManualInput = false
                     seedReply = .takingOver
                     flushVoice()
                 } else {
