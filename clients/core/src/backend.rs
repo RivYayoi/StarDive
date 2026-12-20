@@ -45,7 +45,8 @@ pub enum AxAction {
 pub enum ElementSource {
     Untracked,
     Ambiguous,
-    Object(String, String),
+    // A change to the allowed actions also invalidates an old table row.
+    Object(String, String, &'static [&'static str]),
 }
 
 pub trait Accessibility {

@@ -194,6 +194,30 @@ pub const MAX_TEXT: i32 = 500;
 /// expose no other press-like action.
 pub const PRESS_ACTIONS: [&str; 7] = ["click", "press", "activate", "toggle", "jump", "open", "dodefault"];
 
+const CHECKABLE_PRESS_ACTIONS: [&str; 9] = [
+    "click",
+    "press",
+    "activate",
+    "toggle",
+    "jump",
+    "open",
+    "dodefault",
+    "check",
+    "uncheck",
+];
+
+// Keep the current priorities. Use the native role before normalization
+// so a push button and a toggle button get different fallbacks.
+fn press_actions(role_name: &str) -> &'static [&'static str] {
+    match role_name {
+        "check box" | "switch" | "radio button" | "toggle button" | "check menu item" | "radio menu item" => {
+            &CHECKABLE_PRESS_ACTIONS
+        }
+        "push button" | "button" | "link" | "page tab" | "menu item" => &PRESS_ACTIONS,
+        _ => &["click", "press", "activate", "toggle", "jump", "open"],
+    }
+}
+
 /// Index of the first `preferred` action of an element with `count`
 /// actions, matched on each action's untranslated name (Action.GetName).
 /// GetActions and GetLocalizedName give the desktop language's name
@@ -214,10 +238,15 @@ pub fn press_action_index(
                 .to_lowercase()
         })
         .collect();
-    preferred
-        .iter()
-        .find_map(|p| names.iter().position(|n| n == p))
-        .map(|i| i as i32)
+    let index = preferred.iter().find_map(|p| names.iter().position(|n| n == p))?;
+    // If both are offered, a generic press does not say which to request.
+    if matches!(names[index].as_str(), "check" | "uncheck")
+        && names.iter().any(|n| n == "check")
+        && names.iter().any(|n| n == "uncheck")
+    {
+        return None;
+    }
+    Some(index as i32)
 }
 
 /// One listed element and the object it came from (for acting on it).
@@ -228,6 +257,7 @@ pub struct Listed {
     pub label: Option<String>,
     pub rect: [i64; 4],
     pub obj: ObjRef,
+    pub(crate) press_actions: &'static [&'static str],
 }
 
 /// Screen extents to pixels of a frame that shows `region` at `frame` size.
@@ -337,6 +367,7 @@ impl Walk<'_> {
             label: some(&a.description),
             rect,
             obj: obj.clone(),
+            press_actions: press_actions(&a.role_name),
         });
         // The same object can be reachable twice. Keep different dialogs
         // separate so deduplication cannot hide a control's context.
@@ -579,6 +610,8 @@ pub mod tests {
         pub text_reads: Vec<ObjRef>,
         pub info_reads: Vec<ObjRef>,
         pub acted: Vec<(String, ObjRef)>,
+        pub actions: Vec<String>,
+        pub chosen: Vec<String>,
     }
 
     pub fn obj(bus: &str, path: &str) -> ObjRef {
@@ -777,7 +810,12 @@ pub mod tests {
             self.text_reads.push(o.clone());
             self.nodes.get(o).and_then(|n| n.2.clone())
         }
-        fn do_action(&mut self, o: &ObjRef, _preferred: &[&str]) -> Result<(), String> {
+        fn do_action(&mut self, o: &ObjRef, preferred: &[&str]) -> Result<(), String> {
+            if !self.actions.is_empty() {
+                let canonical = |i: i32| self.actions.get(i as usize).cloned();
+                let i = press_action_index(self.actions.len(), &[], canonical, preferred).ok_or("no press action")?;
+                self.chosen.push(self.actions[i as usize].clone());
+            }
             self.acted.push(("press".into(), o.clone()));
             Ok(())
         }

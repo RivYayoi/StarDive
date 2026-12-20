@@ -6,7 +6,7 @@ use freefall_client_core::backend::{Accessibility, AxAction, ElementSource};
 use freefall_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 
-use crate::atspi::{self, Listed, PRESS_ACTIONS, Source};
+use crate::atspi::{self, Listed, Source};
 
 pub struct AtspiAx<S: Source> {
     pub src: S,
@@ -44,7 +44,7 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         if matches.any(|other| other.obj != first.obj) {
             return ElementSource::Ambiguous;
         }
-        ElementSource::Object(first.obj.bus.clone(), first.obj.path.clone())
+        ElementSource::Object(first.obj.bus.clone(), first.obj.path.clone(), first.press_actions)
     }
 
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
@@ -66,11 +66,11 @@ impl<S: Source> Accessibility for AtspiAx<S> {
             element.label.as_ref(),
             rect,
         )
-        .ok_or("stale_target")?
-        .obj
-        .clone();
+        .ok_or("stale_target")?;
+        let preferred = found.press_actions;
+        let found = found.obj.clone();
         match action {
-            AxAction::Press => self.src.do_action(&found, &PRESS_ACTIONS).map(|_| "ax-press"),
+            AxAction::Press => self.src.do_action(&found, preferred).map(|_| "ax-press"),
             AxAction::Focus => self.src.grab_focus(&found).map(|_| "ax-focus"),
             // Qt's AT-SPI bridge answers EditableText.InsertText with true on
             // objects that have no EditableText at all (KWrite's File menu
@@ -178,6 +178,54 @@ mod tests {
         let last = table.last().unwrap();
         assert_eq!(last.title.as_deref(), Some("Go"));
         assert!(matches!(ax.element_source(last), ElementSource::Ambiguous));
+    }
+
+    #[test]
+    fn press_selects_one_action_for_the_native_role() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let run = |role: &str, actions: &[&str]| {
+            let mut bus = FakeBus::fixture();
+            bus.nodes.get_mut(&obj(":1.5", "/go")).unwrap().0.role_name = role.into();
+            bus.actions = actions.iter().map(|s| s.to_string()).collect();
+            let mut ax = AtspiAx::new(bus, Box::new(Alive(HashMap::from([(10, 7)]))));
+            let roots = ax.tree(target, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+            let (table, _) = element_table(&roots, target, [400, 300]);
+            let row = table.iter().find(|e| e.title.as_deref() == Some("Go")).unwrap();
+            let ok = ax.act(target, row, &AxAction::Press).is_ok();
+            assert_eq!(ax.src.acted.len(), usize::from(ok));
+            ax.src.chosen
+        };
+        for role in [
+            "check box",
+            "radio button",
+            "switch",
+            "toggle button",
+            "check menu item",
+            "radio menu item",
+        ] {
+            for verb in ["check", "uncheck"] {
+                assert_eq!(run(role, &["showContextMenu", verb]), [verb], "{role}");
+            }
+            assert_eq!(run(role, &["check", "doDefault", "toggle"]), ["toggle"]);
+            assert_eq!(run(role, &["uncheck", "doDefault"]), ["doDefault"]);
+            assert!(run(role, &["check", "uncheck"]).is_empty());
+        }
+        for role in ["push button", "menu item", "link", "page tab"] {
+            assert_eq!(run(role, &["doDefault"]), ["doDefault"]);
+            assert!(run(role, &["check"]).is_empty());
+        }
+        for role in [
+            "paragraph",
+            "image",
+            "list item",
+            "table cell",
+            "document web",
+            "entry",
+            "combo box",
+        ] {
+            assert!(run(role, &["check", "doDefault", "showContextMenu"]).is_empty());
+            assert_eq!(run(role, &["doDefault", "click"]), ["click"]);
+        }
     }
 
     #[test]
