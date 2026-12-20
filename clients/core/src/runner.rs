@@ -432,6 +432,11 @@ impl<'a> RunEnd<'a> {
             }
             BrainEvent::Label(_) => self.busy = true,
             BrainEvent::TaskUpdated(t) => {
+                // An MCP task can arrive first with the exact same title.
+                // Older peers omit origin, so keep their title fallback.
+                if self.ours.is_none() && t.origin.as_deref() == Some("model") {
+                    return None;
+                }
                 if self.ours.is_none() && t.state == "active" && t.title == self.text {
                     self.ours = Some(t.task_id.clone());
                 }
@@ -1004,6 +1009,21 @@ mod tests {
         }
         // A peer with no busy label or origin may start with the terminal update.
         assert_eq!(RunEnd::new("same").see(&task(1, "done")), Some(Ok(())));
+    }
+
+    #[test]
+    fn an_mcp_task_cannot_claim_the_submitted_title() {
+        use crate::protocol::{encode, ev};
+        use serde_json::json;
+
+        let mut run = RunEnd::new("same");
+        let mut see = |kind, data| run.see(&BrainEvent::parse(&encode(kind, Some("s"), 1.0, 1, &data)).unwrap());
+        for state in ["active", "done"] {
+            let data = json!({"task_id": 1, "state": state, "title": "same", "origin": "model"});
+            assert_eq!(see(ev::TASK_UPDATED, data), None);
+        }
+        let user = json!({"task_id": "2", "state": "done", "title": "same", "origin": "user"});
+        assert_eq!(see(ev::TASK_UPDATED, user), Some(Ok(())));
     }
 
     #[test]
