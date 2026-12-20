@@ -1895,9 +1895,9 @@ class Brain:
                 cmd, timing, assessment, plan = item
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
-                # The stream can queue a line and fail before this worker runs.
-                # Let the parent report that error before posting queued input.
-                if reader.done() and not reader.cancelled() and reader.exception() is not None:
+                # The stream can end before this worker runs. Only normal
+                # completion should let a queued line through.
+                if reader.done() and (reader.cancelled() or reader.exception() is not None):
                     return
                 await self._dispatch(cmd, timing, frame, assessment, plan)
                 if (self._refused_turn or self.killswitch.stopped) and not stopped and not reader.done():
