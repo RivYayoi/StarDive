@@ -805,6 +805,32 @@ public final class ClientSession {
         tap?.resetKillSwitch()
     }
 
+    // The headless client's --text is one request. For a preview, a state
+    // report can start it before the fallback if the screen context is ready.
+    var reportedTableFrame: UInt32?
+    private var initialRequest: (live: Bool, submit: () -> Void)?
+
+    package func afterInitialContext(live: Bool, submit: @escaping () -> Void) {
+        guard !stopped, !takeoverPending else { return }
+        initialRequest = (live, submit)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.submitInitialRequest() }
+    }
+
+    func submitInitialRequest(after state: ClientState? = nil) {
+        guard let request = initialRequest else { return }
+        if let state {
+            guard !request.live, config.mode == .guide || config.mode == .dryRun,
+                  config.captureEnabled, let frame = history.latest, framesHeld == nil,
+                  connection.droppedFrames == 0, lastCaptureFailure == nil, state.ax_focus != nil else { return }
+            if config.targetApp != nil {
+                guard reportedTableFrame == frame.seq else { return }
+            } else if state.frontmost_app == nil { return }
+        }
+        initialRequest = nil
+        guard !stopped, !takeoverPending else { return }
+        request.submit()
+    }
+
     /// `replay: true` (History's replay) asks the brain to start it as a
     /// model task: the title may be model text, so it is never remembered.
     @discardableResult
@@ -1144,6 +1170,7 @@ public final class ClientSession {
 
     func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool) {
         guard connection.isOpen else { return }
+        reportedTableFrame = seq
         let size = [mapping.shotW, mapping.shotH]
         // Adding or removing a row beyond the limit can change only the truncation flag.
         if let last = lastTable, last.size == size, last.truncated == truncated,
@@ -1286,6 +1313,7 @@ public final class ClientSession {
             data = .object(o)
         }
         connection.send(Envelope(type: EventType.clientState, session: sessionID, ts: clock.now(), data: data))
+        if !force { submitInitialRequest(after: s) }
     }
 
     // MARK: - Incoming
@@ -2020,6 +2048,7 @@ public final class ClientSession {
     /// Never blocks the main thread indefinitely if `work` is stuck in a slow AX IPC call:
     /// waits briefly for in-flight execution to drain, then falls back to thread-safe direct release.
     func halt(nack scope: NackScope?) {
+        if scope != nil { initialRequest = nil }
         decisionAudio.removeAll()
         let interruptPlan = scope == .userInput && config.interruptsOnInput && (planning || seedResponding) && !takeoverPending
         planning = false
