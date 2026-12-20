@@ -66,6 +66,31 @@ def test_retry_keeps_the_same_single_zoom_without_repeating_ax():
     assert len(seen) == 2
 
 
+def test_repeated_zoom_keeps_linked_references_and_numbers_the_crops_after_them():
+    a, b = "inspect 4 5 10 8", "inspect 40 20 30 22"
+    brain, _ = guide_brain([f"{a}\n{b}\n{a}\n", 'say "OK"\n'])
+    screen = brain.ring.newest()
+    screen.meta.update(display=7, origin=[0, 0])
+
+    async def references():
+        # Identical pixels on two reference screens still represent different displays.
+        return [
+            Frame(screen.jpeg, 128, 96, screen.t, meta=dict(ordinal=n, display=n, origin=[128 * n, 0])) for n in (3, 2)
+        ]
+
+    brain.display_context = references
+    asyncio.run(brain.run("Compare the fields"))
+
+    call = brain.provider.calls[1]
+    context = call["messages"][1].content
+    assert call["images"] == 5
+    assert "Use only image 1 (screen 1, display 7" in context
+    assert "image 2 = screen 2" in context and "image 3 = screen 3" in context
+    assert "Image 4 shows inspect (40, 20, 70, 42)" in context
+    assert "Image 5 shows inspect (4, 5, 14, 13)" in context
+    assert "Image 6 shows" not in context
+
+
 @pytest.mark.parametrize("screens", [1, 2, 3])
 def test_inspect_numbers_crops_after_the_actual_screen_frames(screens):
     brain, _ = guide_brain(["inspect 96 64 80 70\ninspect 4 5 10 8\n", 'say "OK"\n'])
