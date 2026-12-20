@@ -5,6 +5,7 @@ import json
 from contextlib import asynccontextmanager
 from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image
@@ -32,6 +33,61 @@ def frame(seq=17, color="white"):
     buf = BytesIO()
     Image.new("RGB", (128, 96), color).save(buf, "JPEG")
     return HEADER.pack(1, 0.5, seq) + buf.getvalue()
+
+
+@pytest.mark.parametrize("phase", ["active", "working"])
+@pytest.mark.parametrize("change", ["same", "display", "crop", "new-display", "new-same"])
+def test_instant_pointer_keeps_its_frame_mapping(phase, change):
+    async def run():
+        s = Session(Config(provider="fake", decider="fake", grounder=""), ws=AsyncMock())
+        s.request = AsyncMock(return_value={"ok": True})
+        errors = []
+        delivered = False
+
+        async def meta(seq, display, **extra):
+            data = dict(seq=seq, display=display, scale=2, **extra)
+            await s.receive(json.dumps(dict(type="media.frame.meta", data=data)))
+
+        async def emit(kind, **data):
+            nonlocal delivered
+            if kind == "error":
+                errors.append(data["message"])
+            active = kind == "task.updated" and data["state"] == "active"
+            working = kind == "computer.label.updated" and data["label"] == "Working"
+            if delivered or not (active if phase == "active" else working):
+                return
+            delivered = True
+            if change.startswith("new-"):
+                s.media(frame(18))
+                await meta(18, 8 if change == "new-display" else 7)
+            elif change == "crop":
+                await meta(17, 7, region=[105, 55, 64, 48])
+            else:
+                await meta(17, 8 if change == "display" else 7)
+
+        s.emit = emit
+        try:
+            displays = [dict(id=d, origin=[x, 50], width_pt=64, height_pt=48) for d, x in [(7, 100), (8, 164)]]
+            await s.create(dict(mode="dry-run", capture="screen", displays=displays))
+            s.media(frame(17))
+            if change.startswith("new-"):
+                await meta(17, 7)
+            data = dict(text="click", pointer=dict(x=110, y=60))
+            await s.receive(json.dumps(dict(type="input.text.append", data=data)))
+            await s.job
+            assert delivered
+            if change in ("same", "new-same"):
+                s.request.assert_awaited_once()
+                cmd = s.request.await_args.kwargs["cmds"][0]
+                assert (cmd["line"], cmd["frame_seq"], cmd["target"]["display"]) == ("click 20 20", 17, 7)
+                assert not errors
+            else:
+                s.request.assert_not_awaited()
+                assert len(errors) == 1 and "screen changed" in errors[0]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
 
 
 async def send(ws, kind, **data):
@@ -269,6 +325,28 @@ def test_stale_replans(monkeypatch):
             assert c["seq"] == 18 and c["line"] == 'done "new"'
             await ack(ws, c)
             await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("newer_frame", [False, True])
+def test_stale_instant_click_reports_the_refusal_without_waiting_to_replan(newer_frame):
+    async def run():
+        display = dict(id=7, origin=[0, 0], width_pt=128, height_pt=96)
+        async with client(capture="screen", displays=[display]) as (ws, s):
+            s.ring.wait_for = AsyncMock(return_value=None)
+            await send(ws, "input.text.append", text="click", pointer=dict(x=20, y=20))
+            cmd = (await until(ws, "computer.commands"))["cmds"][0]
+            assert cmd["line"] == "click 20 20" and cmd["frame_seq"] == 17
+            if newer_frame:
+                await ws.send(frame(18, "red"))
+            await ack(ws, cmd, False)  # stale_target
+            error = await until(ws, "error", code="instant")
+            assert "screen changed" in error["message"]
+            await until(ws, "task.updated", state="stopped")
+            s.ring.wait_for.assert_not_awaited()
+            # The next request still needs a fresh screen if none has arrived.
+            assert (s.fresh_after is None) == newer_frame
 
     asyncio.run(run())
 

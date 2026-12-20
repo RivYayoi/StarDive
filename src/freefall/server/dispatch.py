@@ -354,6 +354,15 @@ class WireSink(Executor):
         self.answer_views: dict[int, AnswerView] = {}
         self.answer_cutoff = None
         self.only_replies = True
+        self.instant_mapping = None
+
+    @staticmethod
+    def pointer_mapping(frame):
+        # The JPEG can precede its display or crop. Snapshot the inputs to
+        # pointer_in_frame, since media.frame.meta updates the frame in place.
+        region = frame.meta.get("region")
+        crop = tuple(region) if isinstance(region, list) else None
+        return frame.width, frame.height, frame.meta.get("display"), crop
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -478,6 +487,11 @@ class WireSink(Executor):
             and (not s.display_inbox or not s.display_inbox.still_current(self.display_versions, s.clock.now()))
         ):
             return ExecResult(cmd, error="stale_target: reread the changed or missing reference screen")
+        if self.instant_mapping is not None and cmd.verb in COORD_VERBS:
+            # A task update, confirmation or label can yield to a new mapping.
+            latest = s.ring.newest()
+            if latest is None or any(self.pointer_mapping(f) != self.instant_mapping for f in (frame, latest)):
+                return ExecResult(cmd, error="stale_target")
         s.sent_cmd_id = s.cmd_id
         if action:
             sent_at = s.clock.now()
@@ -604,6 +618,7 @@ def client_to_session(at, frame):
 
 
 class SessionBrain(Brain):
+    user_instant = False
     recording: Recording | None = None
     _recoveries = 0
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
@@ -758,9 +773,15 @@ class SessionBrain(Brain):
             await s.emit("computer.safety.started", cmd_id=cmd_id, target=preview, frame_seq=frame.seq)
         else:
             await s.emit("computer.safety.started", cmd_id=cmd_id)
+        one_shot = self.user_instant and not self._releasing
         try:
             with self._line_receipts():
                 await super()._dispatch(cmd, timing, frame, assessment, plan)
+            # Report the refusal now. Keep the next request off this frame even if reporting stalls.
+            if one_shot and timing.extra.get("error") == "stale_target" and s.fresh_after is None:
+                latest = s.ring.newest()
+                if latest is None or latest.seq <= frame.seq:
+                    s.fresh_after = s.clock.now()
         finally:
             if preview and s.sent_cmd_id != cmd_id:
                 # It showed where it would act but never went out (blocked,
@@ -806,7 +827,7 @@ class SessionBrain(Brain):
             self._refused_turn = True
             self.interrupt("command rejected")
             if error == "stale_target":
-                if self.executor.live_action:
+                if self.executor.live_action or one_shot:
                     return
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
@@ -930,8 +951,9 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
-    async def raw(self, lines):
-        frame = self.ring.newest()
+    async def raw(self, lines, *, frame=None):
+        if frame is None:
+            frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
         # Seed has already mapped view pixels into source pixels. No element

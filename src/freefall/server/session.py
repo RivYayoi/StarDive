@@ -1929,15 +1929,20 @@ class Session:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 b = self.brain(decider=decider, model=NoModel())
+                b.user_instant = t.id in self.user_tasks
                 # Frames held by the app: the newest is from before the hold.
                 if (why := await b._wait_frames()) is not None:
                     raise instant.InstantError(f"Nothing was done: the app stopped sending the screen ({why}).")
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: StarDive needs Screen Recording to act.")
-                lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
+                point = self.pointer_px(frame)
+                lines = instant.plan(intent, frame.width, frame.height, point)
+                mapped = point is not None and intent.kind in ("click", "scroll", "repeat")
+                if mapped:
+                    b.executor.instant_mapping = b.executor.pointer_mapping(frame)
                 await self.publish_tasks()
-                await b.raw(lines)
+                await b.raw(lines, frame=frame if mapped else None)
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
                 ran = not failed and len(b.timings) >= len(lines)
                 # A scroll the client accepted can still move nothing (the
