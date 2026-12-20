@@ -26,9 +26,10 @@ def _jpeg(w: int = 1280, h: int = 831) -> bytes:
 
 def _session() -> Session:
     cfg = Config(provider="fake:scripted", decider="local", grounder="", live_provider="fake:fixture")
+    image = _jpeg()
     s = Session(cfg)
     s.capabilities = {"ax.query"}
-    s.ring.push(Frame(_jpeg(), 1280, 831, s.clock.now()))
+    s.ring.push(Frame(image, 1280, 831, s.clock.now()))
 
     async def ax_query():
         return FIXTURE

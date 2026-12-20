@@ -361,9 +361,10 @@ def test_openai_crops_cannot_outlive_their_screen(monkeypatch):
 
 def local_session():
     cfg = Config(provider="fake:scripted", decider="local", grounder="", live_provider="fake:fixture")
+    image = jpeg()
     s = Session(cfg)
     s.capabilities = {"ax.query"}
-    s.ring.push(Frame(jpeg(), 1280, 831, s.clock.now()))
+    s.ring.push(Frame(image, 1280, 831, s.clock.now()))
     seen = []
 
     async def ax_query():
