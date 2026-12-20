@@ -72,4 +72,31 @@ import Testing
         #expect(!picked)
         #expect(m.state("qwen3-asr:1.7b") == .missing)
     }
+
+    @Test func appStateOwnedInstallAutoSelectsAfterViewLeavesAndIgnoresMidDownloadRefresh() async throws {
+        let tool = dir.appendingPathComponent("app-tool").path
+        try """
+        #!/bin/sh
+        case "$2" in
+          status) echo "qwen3-asr:1.7b missing"; echo "sensevoice:small bundled";;
+          install) echo "progress 0.5"; sleep 0.25; echo "progress 1"; echo ready;;
+        esac
+        """.write(toFile: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool)
+
+        let state = onboardingState()
+        state.speechModel = ""
+        state.speechModels.tool = { (tool, $0) }
+
+        do {
+            let section = SpeechRecognitionSection(state: state)
+            #expect(section.models === state.speechModels)
+            state.installSpeechModel("qwen3-asr:1.7b")
+        }
+        // View is gone (switched tab / closed window); refresh must not disrupt the download.
+        state.speechModels.refresh()
+        await wait(state.speechModels) { state.speechModel == "qwen3-asr:1.7b" }
+        #expect(state.speechModel == "qwen3-asr:1.7b")
+        #expect(state.speechModels.state("qwen3-asr:1.7b") == .ready)
+    }
 }

@@ -29,6 +29,7 @@ final class SpeechModels: ObservableObject {
     var working: String? { flow.working ?? removing }
 
     func refresh() {
+        guard process == nil else { return }
         needsRuntime = false
         run(["status"]) { [weak self] line in
             if line == "unavailable" { self?.available = false }
@@ -116,8 +117,14 @@ final class SpeechModels: ObservableObject {
 /// The service owns all downloads. Opening the panel only checks local status.
 struct SpeechRecognitionSection: View {
     @ObservedObject var state: AppState
-    @StateObject private var models = SpeechModels()
+    @ObservedObject var models: SpeechModels
     @Environment(\.onboardingStatic) var preview
+
+    init(state: AppState) {
+        self.state = state
+        self.models = state.speechModels
+    }
+
     var body: some View {
         PreferenceGroup(tr("转写模型", "Speech recognition"), icon: "character.bubble") {
             PreferenceRow(tr("识别方式", "Transcription")) {
@@ -162,7 +169,7 @@ struct SpeechRecognitionSection: View {
                     case .unsupported:
                         StatusTag(text: tr("需 Apple 芯片", "Apple Silicon only"), color: P.ink3)
                     case .missing, .failed:
-                        Button { models.install(m.id) { state.speechModel = m.id } } label: {
+                        Button { state.installSpeechModel(m.id) } label: {
                             Label(tr("下载", "Download"), systemImage: "arrow.down")
                         }.disabled(models.working != nil)
                         .accessibilityLabel(tr("下载", "Download ") + m.name)
@@ -183,6 +190,7 @@ struct SpeechRecognitionSection: View {
                             StatusTag(text: tr("使用中", "Selected"), color: P.success)
                         } else {
                             Button(tr("使用", "Use")) { state.speechModel = m.id }
+                                .disabled(models.working != nil)
                                 .accessibilityLabel(tr("使用", "Use ") + m.name)
                         }
                         Button(tr("移除", "Remove")) {
