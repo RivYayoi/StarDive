@@ -19,6 +19,7 @@ import stat
 import struct
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
@@ -378,10 +379,15 @@ def _remove_if_ours(path: Path, ours: os.stat_result) -> None:
         path.unlink(missing_ok=True)
 
 
-async def serve(host, port, cfg):
+async def serve(host, port, cfg, *, on_ready: Callable[[int], None] | None = None):
     hub = Hub(cfg, owner_token=take_owner_token())
-    path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
+    path = socket_path(port) if port else None
+    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()) as listener:
+        if path is None:
+            # With --port 0 the URL, control endpoint and active-control.json
+            # must all use the port assigned by the OS.
+            port = next(iter(listener.sockets)).getsockname()[1]
+            path = socket_path(port)
         ours = None
         try:
             if sys.platform == "win32":
@@ -398,6 +404,8 @@ async def serve(host, port, cfg):
             active_meta = _write_active_control(port, owner_only=hub.owner_only)
             async with control:
                 try:
+                    if on_ready is not None:
+                        on_ready(port)
                     await asyncio.Future()
                 finally:
                     # Before the control server closes: it would wait for them.

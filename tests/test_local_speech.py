@@ -324,8 +324,8 @@ def test_preload_checks_the_runtime_in_the_background(monkeypatch):
         if local_speech.NO_RUNTIME in line:
             warned.set()
 
-    async def serve(*args):
-        pass
+    async def serve(*args, on_ready):
+        on_ready(49152)
 
     monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
     monkeypatch.setattr(local_speech, "problem", problem)

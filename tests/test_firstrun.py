@@ -239,8 +239,8 @@ def test_serve_parser_accepts_provider_flags():
 
 
 def test_serve_treats_off_and_none_pointer_as_disabled(monkeypatch, capsys):
-    async def fake_serve(*args, **kwargs):
-        return None
+    async def fake_serve(host, port, cfg, *, on_ready):
+        on_ready(port)
 
     monkeypatch.setattr("freefall.server.serve", fake_serve)
     for value in ("off", "none"):
@@ -374,7 +374,42 @@ def test_serve_explains_a_busy_port_on_any_platform(monkeypatch, capsys):
 
     monkeypatch.setattr(server, "serve", busy)
     assert main(["serve", "--port", "8799", "--provider", "fake:demo"]) == 2
-    assert "port 8799 is already in use" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert "port 8799 is already in use" in captured.err
+    assert "brain listening" not in captured.out
+
+
+def test_serve_announces_the_same_assigned_port_as_the_control_channel(monkeypatch):
+    from freefall import mcp, server
+
+    listener = server.listen
+    ports = []
+
+    @asynccontextmanager
+    async def record_port(*args, **kwargs):
+        async with listener(*args, **kwargs) as bound:
+            ports.append(next(iter(bound.sockets)).getsockname()[1])
+            yield bound
+
+    def ready(port):
+        assert ports == [port] and port > 0
+        assert server.socket_path(port).exists()
+        assert mcp.discover_active_control() == (port, False)
+        asyncio.current_task().cancel()
+
+    async def run():
+        cfg = Config(provider="fake:demo", decider="local")
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(server.serve("127.0.0.1", 0, cfg, on_ready=ready), 5)
+        assert not server.socket_path(ports[0]).exists()
+        assert not server.active_control_path().exists()
+
+    with socket_dir() as home:
+        monkeypatch.setenv("HOME", home)
+        monkeypatch.setenv("USERPROFILE", home)
+        monkeypatch.setattr(server, "listen", record_port)
+        monkeypatch.setattr(server, "take_owner_token", lambda: None)
+        asyncio.run(run())
 
 
 def test_cli_refuses_live_with_scripted_model(capsys):

@@ -146,8 +146,9 @@ def test_a_brain_started_without_a_provider_never_picks_a_company(no_keys, empty
     monkeypatch.setattr(cli, "load_config", lambda path, overrides: load_config(empty_config, overrides))
     seen = []
 
-    async def fake_serve(host, port, cfg):
+    async def fake_serve(host, port, cfg, *, on_ready):
         seen.append(cfg.provider)
+        on_ready(49152)
 
     async def fake_run(args, cfg):
         seen.append(cfg.provider)
@@ -160,6 +161,7 @@ def test_a_brain_started_without_a_provider_never_picks_a_company(no_keys, empty
     assert seen == [first_model.default_spec()] * 2
     out = capsys.readouterr().out
     assert f"model {first_model.default_spec()} needs OPENROUTER_API_KEY, which is not set" in out
+    assert "brain listening on ws://127.0.0.1:49152/v1/session" in out
     assert f"(provider={first_model.default_spec()} " in out
     assert "no provider set, so this uses" not in out
 
