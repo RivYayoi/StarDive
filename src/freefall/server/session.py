@@ -718,6 +718,11 @@ class Session:
             seq=seq,
         )
 
+    async def wait_for_frame_meta(self, frame):
+        """Native clients send the JPEG first, then its mapping in a separate message."""
+        ready = await self.ring.wait_for(lambda f: f is frame and f.meta.get("meta_received"), timeout=0.05)
+        return ready is not None
+
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
 
@@ -1921,11 +1926,28 @@ class Session:
         self.job = asyncio.create_task(self.run_instant(t, intent, decider, pointer=pointer))
         return self.describe(t)
 
-    def pointer_px(self, frame, p):
+    async def pointer_px(self, frame, p):
         """The pointer sent with this request (push to talk), in `frame`
         pixels, or None: typed text carries none, so its scrolls land at the
         frame centre and a typed "click" asks the user to point and say it."""
-        return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
+        if not p:
+            return None
+        if self.private_capture:
+            # A JPEG can arrive before its window position. Map this request
+            # only after this exact frame's metadata, never a later frame's.
+            if not frame.meta.get("meta_received") and not await self.wait_for_frame_meta(frame):
+                raise instant.InstantError("No window position yet. Please try again.")
+            # A masked but uncropped display can legitimately omit the region.
+            region = frame.meta.get("region")
+            if region is not None and (
+                not isinstance(region, list)
+                or len(region) != 4
+                or not all(type(v) in (int, float) and math.isfinite(v) for v in region)
+                or region[2] <= 0
+                or region[3] <= 0
+            ):
+                raise instant.InstantError("Invalid window position. Please try again.")
+        return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays)
 
     async def run_instant(self, t, intent, decider=None, *, pointer=None):
         """The matched lines go through the same safety gate, mode checks and
@@ -1943,9 +1965,11 @@ class Session:
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: StarDive needs Screen Recording to act.")
-                point = self.pointer_px(frame, pointer)
+                pointed = pointer is not None and intent.kind in ("click", "scroll", "repeat")
+                point = await self.pointer_px(frame, pointer) if pointed else None
                 lines = instant.plan(intent, frame.width, frame.height, point)
-                mapped = point is not None and intent.kind in ("click", "scroll", "repeat")
+                # An out-of-window scroll uses the centre of that same crop.
+                mapped = point is not None or (pointed and self.private_capture)
                 if mapped:
                     b.executor.instant_mapping = b.executor.pointer_mapping(frame)
                 await self.publish_tasks()

@@ -311,6 +311,65 @@ def test_drive_consent_omitted_from_planner_hints():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "text, delivery, expected",
+    [
+        ("click", "crop", "click 5 5"),
+        ("scroll down", "crop", "scroll 5 5 0 360"),
+        ("scroll down", "outside", "scroll 64 48 0 360"),
+        ("scroll down", "moved", None),
+        ("click", "uncropped", "click 40 0"),
+        ("click", "short", None),
+        ("click", "absent", None),
+        ("click", "stop", None),
+    ],
+)
+def test_private_instant_uses_its_own_first_mapping(text, delivery, expected):
+    async def run():
+        sent = []
+
+        async def record(message):
+            event = json.loads(message)
+            if event["type"] == "task.updated" and event["data"]["state"] == "active" and delivery == "moved":
+                await s.receive(frame(18))
+                meta = dict(seq=18, display=7, scale=1, region=[420, 0, 128, 96])
+                await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
+            if event["type"] == "computer.commands":
+                (cmd,) = event["data"]["cmds"]
+                sent.append((cmd["line"], cmd["frame_seq"]))
+                reply = dict(results=[dict(cmd_id=cmd["cmd_id"], ok=True)])
+                await s.receive(json.dumps(dict(type="computer.command.results", data=reply)))
+
+        s = Session(Config(provider="fake", decider="fake"), ws=SimpleNamespace(send=record))
+        try:
+            display = dict(id=7, origin=[0, 0], width_pt=1280, height_pt=960)
+            await s.create(dict(mode="dry-run", capture="app", target_app="Fixture", displays=[display]))
+            await s.receive(frame(17))
+            x = 50 if delivery in ("outside", "moved") else 405
+            data = dict(text=text, pointer=dict(x=x, y=5))
+            await s.receive(json.dumps(dict(type="input.text.append", data=data)))
+            # Let the job enter its first wait without depending on a delay.
+            checkpoint = asyncio.Event()
+            asyncio.get_running_loop().call_soon(checkpoint.set)
+            await checkpoint.wait()
+            assert not sent
+            if delivery == "stop":
+                await s.stop()
+            if delivery != "absent":
+                meta = dict(seq=17, display=7, scale=1)
+                if delivery != "uncropped":
+                    meta["region"] = [400, 0, 128] if delivery == "short" else [400, 0, 128, 96]
+                await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
+            if delivery != "stop":
+                await asyncio.wait_for(s.job, 1)
+            assert sent == ([(expected, 17)] if expected else [])
+            assert (await s.call("tasks"))[0]["state"] == ("done" if expected else "stopped")
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_rejected_followup_cannot_move_an_instant_waiting_for_its_first_frame():
     async def run():
         sent = []
