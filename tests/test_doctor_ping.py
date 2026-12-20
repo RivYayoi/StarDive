@@ -112,6 +112,48 @@ def test_ping_closes_the_provider_client_on_its_own_loop(monkeypatch, status, cl
     assert closed == opened
 
 
+@pytest.mark.parametrize("close_error", [None, httpx.CloseError, OSError])
+def test_cancelling_a_ping_closes_the_waiting_stream_and_client_before_returning(monkeypatch, close_error):
+    reading = asyncio.Event()
+    closed = []
+
+    class WaitingBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            reading.set()
+            await asyncio.Event().wait()
+            yield b""  # No response bytes arrive before cancellation.
+
+        async def aclose(self):
+            closed.append(("stream", asyncio.get_running_loop()))
+
+    class Client(httpx.AsyncClient):
+        def __init__(self, **kwargs):
+            transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=WaitingBody()))
+            super().__init__(transport=transport, **kwargs)
+
+        async def aclose(self):
+            await super().aclose()
+            closed.append(("client", asyncio.get_running_loop()))
+            if close_error:
+                raise close_error("connection closed during cleanup")
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    monkeypatch.delenv("FREEFALL_OPENAI_COMPATIBLE_BASE_URL", raising=False)
+    cfg = Config(base_urls={"openai-compatible": "http://127.0.0.1:8080/v1"}, key_envs={})
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        ping = asyncio.create_task(cli._ping("openai-compatible:fixture", cfg))
+        async with asyncio.timeout(5):
+            await reading.wait()
+            ping.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await ping
+        assert closed == [("stream", loop), ("client", loop)]
+
+    asyncio.run(run())
+
+
 def test_shared_key_does_not_turn_a_text_ping_into_a_live_session(monkeypatch):
     cfg = Config(provider="gemini-live:voice", key_envs={"gemini": ["TEST_GEMINI_KEY"]})
     monkeypatch.setenv("TEST_GEMINI_KEY", "fixture")
