@@ -161,8 +161,7 @@ class EnergyVAD:
             self._steady_samples = samples
 
     def flush(self) -> list[VADEvent]:
-        if self._active and self._buf:
-            self._active = False
-            pcm, self._buf = bytes(self._buf), bytearray()
-            return [VADEvent("end", pcm, self._t)]
-        return []
+        """Finish active speech and discard any onset shorter than start_ms."""
+        pcm = self.utterance()
+        self.clear_utterance()
+        return [VADEvent("end", pcm, self._t)] if pcm else []
