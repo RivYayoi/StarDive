@@ -341,7 +341,7 @@ pub fn run_with_output(
         Some(text) => {
             c.send_text(text)?;
             let start = Instant::now();
-            wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+            wait_for_task(&mut c, text, Duration::from_secs(a.seconds), || start.elapsed())
         }
     };
     // Exit: let go of anything the agent still holds (the Drop does it too,
@@ -395,15 +395,90 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
         .collect()
 }
 
-/// Answer the brain until the task ends. `Ok` when it is done or the user
-/// pressed Esc twice (their own stop, reported as a line); an error when the
-/// brain stopped it or `budget` ran out. Polls take the remaining budget, so a
-/// huge `--seconds` never overflows an `Instant`.
+/// Track the submitted task by id after its first matching active update.
+/// The planner can mark that task or another one done before its reply arrives.
+/// Busy runs finish at idle. Peers without busy labels can finish on the update.
+struct RunEnd<'a> {
+    /// The submitted text: the request's task is the first active one with this title.
+    text: &'a str,
+    /// That task's id, once seen.
+    ours: Option<serde_json::Value>,
+    /// Its latest state; before it is known, the latest done or stopped of a
+    /// task with the request's title.
+    state: Option<String>,
+    /// A busy label came after the last idle one.
+    busy: bool,
+}
+
+impl<'a> RunEnd<'a> {
+    fn new(text: &'a str) -> Self {
+        RunEnd {
+            text,
+            ours: None,
+            state: None,
+            busy: false,
+        }
+    }
+
+    /// The run's result when `event` ends it.
+    fn see(&mut self, event: &BrainEvent) -> Option<Result<(), String>> {
+        match event {
+            BrainEvent::Label(l) if matches!(l.label.as_str(), "Listening" | "Paused") => {
+                // A stop or a cancelled job says idle first and stopped next:
+                // then the task's own update ends the run.
+                if std::mem::take(&mut self.busy) {
+                    return self.outcome();
+                }
+            }
+            BrainEvent::Label(_) => self.busy = true,
+            BrainEvent::TaskUpdated(t) => {
+                if self.ours.is_none() && t.state == "active" && t.title == self.text {
+                    self.ours = Some(t.task_id.clone());
+                }
+                // Another job on this session (an MCP run the brain started
+                // in its place) is never this request's result.
+                let mine = match &self.ours {
+                    Some(id) => *id == t.task_id,
+                    None => t.title == self.text,
+                };
+                if mine && (self.ours.is_some() || matches!(t.state.as_str(), "done" | "stopped")) {
+                    self.state = Some(t.state.clone());
+                }
+                if mine && !self.busy {
+                    return self.outcome();
+                }
+            }
+            // Thinking can belong to an overlapping MCP decide. Only our own
+            // task update tells us that the brain accepted this request.
+            BrainEvent::Error(e) if self.state.is_none() && REFUSED_REQUEST.contains(&e.code.as_str()) => {
+                return Some(Err(e.message.clone()));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn outcome(&self) -> Option<Result<(), String>> {
+        match self.state.as_deref() {
+            Some("done") => Some(Ok(())),
+            Some("stopped") => Some(Err("task stopped".into())),
+            _ => None,
+        }
+    }
+}
+
+/// Answer the brain until the request `text` ends ([`RunEnd`]). `Ok` when its
+/// task is done or the user pressed Esc twice (their own stop, reported as a
+/// line); an error when the brain stopped or refused it or `budget` ran out.
+/// Polls take the remaining budget, so a huge `--seconds` never overflows an
+/// `Instant`.
 fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
+    text: &str,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
+    let mut end = RunEnd::new(text);
     let mut last_frame = Duration::ZERO;
     loop {
         let remaining = budget.saturating_sub(elapsed());
@@ -418,17 +493,8 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
-        match event {
-            Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
-                "done" => return Ok(()),
-                "stopped" => return Err("task stopped".into()),
-                _ => {}
-            },
-            // The brain refused the request before any task existed: no task
-            // will ever end, so stop now with its words instead of waiting
-            // out --seconds and saying "timed out".
-            Some(BrainEvent::Error(e)) if REFUSED_REQUEST.contains(&e.code.as_str()) => return Err(e.message),
-            _ => {}
+        if let Some(outcome) = event.as_ref().and_then(|e| end.see(e)) {
+            return outcome;
         }
         // A read can cross both the refresh interval and the task timeout.
         let now = elapsed();
@@ -650,7 +716,8 @@ mod tests {
                         let reply = match kind.as_str() {
                             ev::SESSION_CREATE => Some(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)),
                             ev::INPUT_TEXT_APPEND => {
-                                let task = serde_json::json!({"task_id": 1, "state": "done", "title": "t"});
+                                let title = v["data"]["text"].as_str().unwrap();
+                                let task = serde_json::json!({"task_id": 1, "state": "done", "title": title});
                                 Some(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task))
                             }
                             _ => None,
@@ -864,7 +931,7 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, "test", budget, || clock.next().unwrap_or(budget));
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
     }
@@ -907,10 +974,36 @@ mod tests {
                 assert_eq!(error, "unknown display (--stay refresh)");
             } else {
                 c.send_text("fixture task").unwrap();
-                let error = wait_for_task(&mut c, budget, elapsed).unwrap_err();
+                let error = wait_for_task(&mut c, "fixture task", budget, elapsed).unwrap_err();
                 assert_eq!(error, "unknown display (capture refresh, task text already sent)");
             }
         }
+    }
+
+    #[test]
+    fn a_busy_run_ends_on_its_own_final_state_at_idle() {
+        use crate::protocol::{encode, ev};
+        use serde_json::json;
+
+        let task = |id, state| {
+            let data = json!({"task_id": id, "state": state, "title": "same"});
+            BrainEvent::parse(&encode(ev::TASK_UPDATED, Some("s"), 1.0, 1, &data)).unwrap()
+        };
+        let label = |s| BrainEvent::parse(&encode(ev::LABEL_UPDATED, Some("s"), 1.0, 1, &json!({"label": s}))).unwrap();
+        for (state, expected) in [("done", Ok(())), ("stopped", Err("task stopped".into()))] {
+            let mut run = RunEnd::new("same");
+            assert_eq!(run.see(&label("Listening")), None);
+            assert_eq!(run.see(&task(1, "active")), None);
+            assert_eq!(run.see(&label("Thinking")), None);
+            assert_eq!(run.see(&task(2, "active")), None);
+            assert_eq!(run.see(&task(2, "done")), None);
+            assert_eq!(run.see(&task(1, "done")), None); // An early planner update, before its final answer.
+            assert_eq!(run.see(&task(1, state)), None);
+            assert_eq!(run.see(&task(2, "queued")), None);
+            assert_eq!(run.see(&label("Listening")), Some(expected));
+        }
+        // A peer with no busy label or origin may start with the terminal update.
+        assert_eq!(RunEnd::new("same").see(&task(1, "done")), Some(Ok(())));
     }
 
     #[test]
@@ -944,7 +1037,7 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, "test", budget, || clock.next().unwrap_or(budget));
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
