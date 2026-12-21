@@ -301,6 +301,13 @@ def chord_keys(keys: list[str]) -> set[str]:
     return out - {"fn", "globe"}
 
 
+def opens_by_double_click(cmd: Command) -> bool:
+    """Both spellings produce the same two left clicks on the client."""
+    return cmd.verb == "double" or (
+        cmd.verb == "click" and cmd.args.get("button") == "left" and cmd.args.get("count") == 2
+    )
+
+
 def private_drive_shortcut(cmd: Command, platform: str | None = None) -> bool:
     """True for a `press` Private Drive refuses: a system-wide shortcut, or
     on macOS a screenshot chord."""
@@ -1545,7 +1552,7 @@ class Brain:
                 self._copied_this_turn |= cmd.verb == "copy" and not self.cfg.dry_run
             # A clipboard write cannot confirm an earlier click.
             navigation = self._navigation and (
-                cmd.verb == "double" or (cmd.verb == "press" and chord_keys(cmd.args["keys"]) == {"cmd", "o"})
+                opens_by_double_click(cmd) or (cmd.verb == "press" and chord_keys(cmd.args["keys"]) == {"cmd", "o"})
             )
             uncertain = navigation and res.error in ("press_unverified", "no acknowledgement")
             if (res.error is None or uncertain) and cmd.verb != "copy":
@@ -1796,6 +1803,10 @@ class Brain:
             or (self.frame_ready and frame is not None and not self.frame_ready(frame))
         )
 
+    async def _frame_hints(self, frame: Frame) -> list[str]:
+        """Optional local landmarks, valid only for this exact planner image."""
+        return []
+
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         frames = self.ring.latest(self.cfg.frames_per_turn)
@@ -1871,6 +1882,9 @@ class Brain:
                 "If the target is on another screen, ask the user to select it for input. "
                 "If more than one screen matches, ask which. Screens may have different capture times."
             )
+        landmarks = await self._frame_hints(frame)
+        if landmarks and (self.killswitch.stopped or (self.frame_ready and not self.frame_ready(frame))):
+            return 0, False
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         parts = dict(
@@ -1885,7 +1899,7 @@ class Brain:
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
             transcript=self.transcript,
             cursor_px=cursor_px,
-            hints=self.hints,
+            hints=[*self.hints, *landmarks],
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=table.lines(self.space) if table else None,
@@ -1958,7 +1972,9 @@ class Brain:
                 cmd, timing, assessment, plan = item
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
-                if self._verify_only:
+                # A single identified folder has already received its open
+                # gesture. Do not act again on the old list while it changes.
+                if self._verify_only or (self._observing and self._folder_goal and cmd.verb in MUTATING):
                     assessment.cancel()
                     continue
                 if cmd.verb == "wait" and self._observing and not self._stopping():

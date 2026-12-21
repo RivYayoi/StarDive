@@ -609,7 +609,10 @@ public final class Executor {
             guard let capture, planHeld.isEmpty, commandID == nil else { return fail("selection_unverified") }
             beforeKey = { directory.valid(capture) }
         }
-        let front = frontmostPID() == pid
+        // Direct pixel receipts stay scoped to the bound process. Only
+        // planned input needs the additional dispatch diagnostics.
+        var observed = ["pid": String(pid)]
+        if !directPixels { observed["front"] = frontmostPID() == pid ? "1" : "0" }
         let sentBefore = postedCount
         let t = clock.now()
         do {
@@ -621,8 +624,7 @@ public final class Executor {
         } catch {
             return fail("\(error)")
         }
-        var observed: [String: String] = ["pid": String(pid), "front": front ? "1" : "0",
-                                              "posted": String(postedCount - sentBefore)]
+        if !directPixels { observed["posted"] = String(postedCount - sentBefore) }
         if let textTarget, stateLock.withLock({ () -> Bool in
             guard !_cancelled else { return false }
             clickedField = textTarget

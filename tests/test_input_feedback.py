@@ -265,3 +265,97 @@ def test_native_diagnostics_only_include_allowed_fields():
     for value in ("secret", -1, "300000", True, [], None, {}):
         assert input_diagnostics({"front": value, "posted": value, "ax_result": value}) == {}
     assert input_diagnostics(None) == {}
+
+
+@pytest.mark.parametrize("case", ["missing", "ambiguous", "no_table", "dialog", "truncated", "no_kind"])
+def test_requested_folder_shortcut_requires_a_unique_source_row(monkeypatch, case):
+    from brain_host import as_brain_host
+    from freefall.types import Frame
+    from test_completion_feedback import listing
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await session()
+        try:
+            s.platform = "macos"
+            frame = s.ring.push(Frame(b"home", 1280, 831, s.clock.now()))
+            rows = {"missing": ["Other"], "ambiguous": ["Archive", "Archive"]}.get(case, ["Archive"])
+            source = listing(frame.seq, "Home", rows)
+            if case == "dialog":
+                source.elements[1]["layer"] = "dialog"
+            if case == "no_kind":
+                source.elements[5]["value"] = "Document"
+            source.truncated = case == "truncated"
+            if case == "no_table":
+                s.elements.clear()
+            else:
+                s.elements.put(source)
+            s.request = AsyncMock(return_value=dict(ok=True, observed={"via": "pid-events"}))
+            brain = s.brain(model=FakeProvider(script=["press cmd+o\n"]), planning=True)
+            brain.cfg.max_turns = 1
+            trace = []
+            brain.completion_trace = trace.append
+            result = await brain.run("选中Archive文件夹，然后按 Command+O")
+            s.request.assert_not_awaited()
+            assert result.status != "done"
+            reason = {
+                "missing": "target_missing",
+                "ambiguous": "target_ambiguous",
+                "no_table": "table_missing",
+                "dialog": "overlay",
+                "truncated": "table_truncated",
+                "no_kind": "folder_kind_missing",
+            }[case]
+            assert any(
+                "stage=preflight" in line and "verb=press" in line and f"reason={reason}" in line for line in trace
+            )
+            assert not any("Archive" in line for line in trace)
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("gesture", ["double 170 118", "click 170 118 x2"])
+@pytest.mark.parametrize("effect", ["selected", "opened", "uncertain"])
+def test_equivalent_directory_gestures_verify_once_without_replay(monkeypatch, gesture, effect):
+    from brain_host import as_brain_host
+    from freefall.decide.fake import FakeDecider
+    from freefall.types import Frame
+    from test_completion_feedback import listing
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await session()
+        try:
+            s.platform = "macos"
+            first = s.ring.push(Frame(b"home", 1280, 831, s.clock.now()))
+            s.elements.put(listing(first.seq, "Home", ["Archive"]))
+            sent = []
+            tail = 'done "ok"' if effect == "selected" else "double 170 118"
+            brain = s.brain(model=FakeProvider(script=[f"{gesture}\n{tail}\n"]), planning=True)
+            brain.cfg.max_turns = 1
+            brain.cfg.app_response_timeout_s = 0.01
+            brain.decider = FakeDecider({"step_done": 0.99})
+
+            async def request(*args, cmds):
+                line = cmds[0]["line"]
+                if not line.startswith("done "):
+                    sent.append(line)
+                    fresh = s.ring.push(Frame(b"after", 1280, 831, s.clock.now()))
+                    if effect == "selected":
+                        s.elements.put(listing(fresh.seq, "Home", ["Archive"]))
+                    else:
+                        s.elements.put(listing(fresh.seq, "Archive", []))
+                return None if effect == "uncertain" else dict(ok=True, observed={"via": "pid-events"})
+
+            s.request = request
+            result = await brain.run("打开Archive")
+            assert sent == [gesture]
+            assert result.status == ("unverified" if effect == "selected" else "done")
+        finally:
+            await s.close()
+
+    asyncio.run(run())

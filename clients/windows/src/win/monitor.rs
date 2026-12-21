@@ -33,6 +33,18 @@ fn now() -> f64 {
 /// typed characters to stop a long line at once (`keys::TypingWatch`); the
 /// events still go to the session, which decides Esc twice or a takeover.
 static USER_INPUT: AtomicU64 = AtomicU64::new(0);
+// A user move interrupts a glide even though it doesn't interrupt typing.
+static USER_MOTION: AtomicU64 = AtomicU64::new(0);
+static PIPE_CLOSED: AtomicBool = AtomicBool::new(false);
+
+pub fn pipe_closed() {
+    PIPE_CLOSED.store(true, Ordering::SeqCst);
+}
+
+pub(super) fn motion_epoch() -> Option<(u64, u64)> {
+    let input = user_input_count();
+    (input != u64::MAX && !PIPE_CLOSED.load(Ordering::SeqCst)).then(|| (input, USER_MOTION.load(Ordering::SeqCst)))
+}
 
 /// The user-input count; `u64::MAX` once the hooks are lost (Esc twice can
 /// no longer be seen, so typing stops).
@@ -71,7 +83,16 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()));
+        let mut event = hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now());
+        if wparam.0 as u32 == hooks::WM_MOUSEMOVE
+            && let Some(e) = &mut event
+        {
+            e.kind = freefall_client_core::safety::UserEventKind::PointerMove { x: m.pt.x, y: m.pt.y };
+            if m.dwExtraInfo != crate::keys::EXTRA_INFO {
+                USER_MOTION.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        forward(event);
     }
     // SAFETY: as above.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -142,11 +163,16 @@ impl Monitor {
     /// Everything the user did since the last call. If the hook thread died,
     /// Esc twice can no longer be seen: report it as pressed (fail-safe).
     pub fn drain(&self) -> Vec<UserEvent> {
+        self.drain_with_status().0
+    }
+
+    pub fn drain_with_status(&self) -> (Vec<UserEvent>, bool) {
         let mut events: Vec<UserEvent> = self.rx.try_iter().collect();
-        if LOST.swap(false, Ordering::SeqCst) {
+        let lost = LOST.swap(false, Ordering::SeqCst);
+        if lost {
             events.extend(hooks::hooks_lost(now()));
         }
-        events
+        (events, lost)
     }
 }
 
