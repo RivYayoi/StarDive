@@ -206,3 +206,15 @@ def test_check_last_frame_when_ax_read_overlaps_navigation_and_respect_method(ta
     result = asyncio.run(brain.run(task))
     assert result.status == expected
     assert len(provider.calls) == 1
+
+
+def test_planner_and_verifier_agree_on_explicit_shortcut_with_whitespace():
+    from freefall.elements import ElementStore
+
+    brain, provider, *_ = navigation(['say "clarify"\n'])
+    brain.elements = ElementStore()
+    brain.elements.put(listing(brain.ring.seq, "Home", ["Archive"]))
+    asyncio.run(brain.run("Select\tArchive then press Command+O"))
+    context = provider.calls[0]["messages"][1].content
+    assert "requested shortcut" in context
+    assert "double the center" not in context

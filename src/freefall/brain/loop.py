@@ -1895,7 +1895,7 @@ class Brain:
                     for n, el in table.elements.items()
                     if element_role(el) == "textfield" and el.get("value") == goal.name
                 )
-                shortcut = self.task.lstrip().lower().startswith(("选中", "选择", "select "))
+                shortcut = goal.required_verb == "press"
                 context = build_context(
                     **{**parts, "hints": [*self.hints, folder_hint(row, shortcut)]}, guide_points=points
                 )
