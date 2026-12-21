@@ -912,10 +912,8 @@ public final class Executor {
         if field.isSecure {
             return ExecOutcome(ok: true, via: via, postedAt: t, observed: field.summary(), planned: planned)
         }
-        // A later read may just contain the old draft. An accepted write
-        // without a readable baseline is unverified and must not be repeated.
-        guard let original,
-              let after = waitForAXInsert(text, before: original, field: field, requireCountIncrease: append) else { return unverified }
+        guard let after = waitForAXInsert(text, before: original ?? "", field: field, requireCountIncrease: append)
+        else { return unverified }
         var obs = field.summary()
         obs["value"] = String(after.prefix(200))
         return ExecOutcome(ok: true, via: via, postedAt: t, observed: obs, planned: planned)

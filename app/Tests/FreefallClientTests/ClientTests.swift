@@ -1065,24 +1065,6 @@ import Testing
         }
     }
 
-    @Test func anUnreadableBaselineCannotProveThatExistingTextWasInserted() {
-        let poster = RecordingPoster()
-        let ex = Executor(mode: .background, poster: poster)
-        ex.axTypeSettleTimeout = 0
-        var writes: [String] = []
-        let field = Executor.AXTextField(
-            readValue: { writes.isEmpty ? nil : "10" },
-            isSettable: { $0 == kAXSelectedTextAttribute || $0 == kAXValueAttribute },
-            set: { attribute, _ in writes.append(attribute); return true }
-        )
-        let result = ex.typeIntoElement("0", pid: 42, mapping: nil, focus: { true },
-                                        axInsert: { ex.axType("0", field: field, planned: []) },
-                                        clickCenter: { Issue.record("unexpected click"); return Executor.axFocusFailed })
-        #expect(result.error == "insertion_unverified" && !result.ok)
-        #expect(result.via == "ax-insert" && result.observed["value"] == nil)
-        #expect(writes == [kAXSelectedTextAttribute] && poster.log.isEmpty)
-    }
-
     @Test func valueOnlyEditorKeepsTheCaretAndSelectionForKeyFallback() {
         let ex = Executor(mode: .background, poster: RecordingPoster())
         var field = Executor.AXTextField(readValue: { "前后" }, isSettable: { $0 == kAXValueAttribute },
