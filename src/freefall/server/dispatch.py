@@ -142,9 +142,14 @@ def _ordinary_field(el):
     # Windows UIA Edit is reported as "field". Apply the same name, dialog
     # and sensitive-field exclusions as the existing named-field path.
     return bool(
-        el and el.get("role") == "field" and el.get("enabled") is not False
-        and not el.get("secure") and not el.get("layer") and not el.get("dialog")
-        and el.get("can_type") is not False and not el.get("value")
+        el
+        and el.get("role") == "field"
+        and el.get("enabled") is not False
+        and not el.get("secure")
+        and not el.get("layer")
+        and not el.get("dialog")
+        and el.get("can_type") is not False
+        and not el.get("value")
         and SafetyGate.fast_field(el, windows_edit=True)
     )
 
@@ -164,8 +169,9 @@ def _field_hit(table, matches):
             continue
         if not label.get("title") or label["title"] not in (field.get("title"), field.get("placeholder")):
             continue
-        if all(field[k] <= label[k] and label[k] + label[d] <= field[k] + field[d]
-               for k, d in (("x", "w"), ("y", "h"))):
+        if all(
+            field[k] <= label[k] and label[k] + label[d] <= field[k] + field[d] for k, d in (("x", "w"), ("y", "h"))
+        ):
             return n
     return None
 
@@ -177,7 +183,8 @@ def _bind_windows_field(cmd, table, previous):
     a = cmd.args
     if cmd.verb == "click" and a.get("button") == "left" and a.get("count") == 1:
         matches = [
-            n for n, e in table.elements.items()
+            n
+            for n, e in table.elements.items()
             if e["x"] <= a["x"] < e["x"] + e["w"] and e["y"] <= a["y"] < e["y"] + e["h"]
         ]
         n = _field_hit(table, matches)
@@ -194,7 +201,7 @@ def _bind_windows_field(cmd, table, previous):
         return None
     # Focus uses SetFocus only. Never turn a permitted focus into Invoke or
     # fall back to raw typing when ValuePattern is unavailable.
-    line = f'type #{n} {quote(a["text"])}' if cmd.verb == "type" else f"focus #{n}"
+    line = f"type #{n} {quote(a['text'])}" if cmd.verb == "type" else f"focus #{n}"
     bound = parse_line(line, elements=table, index=cmd.index)
     if not isinstance(bound, Command) or (cmd.verb == "type" and bound.args["text"] != a["text"]):
         return None
@@ -204,11 +211,16 @@ def _bind_windows_field(cmd, table, previous):
 
 
 def _approval_mismatch(frame, latest, now):
-    if frame is None or latest is None or latest.seq < frame.seq or now - latest.t > 2.5 or "display" not in latest.meta:
+    if (
+        frame is None
+        or latest is None
+        or latest.seq < frame.seq
+        or now - latest.t > 2.5
+        or "display" not in latest.meta
+    ):
         return "age"
     if (frame.width, frame.height) != (latest.width, latest.height) or any(
-        frame.meta.get(k) != latest.meta.get(k)
-        for k in ("display", "region", "scale", "windows", "hold_generation")
+        frame.meta.get(k) != latest.meta.get(k) for k in ("display", "region", "scale", "windows", "hold_generation")
     ):
         return "geometry"
     if latest.jpeg != frame.jpeg:
@@ -242,7 +254,7 @@ async def _wait_after_prompt(s, reference):
     deadline = asyncio.get_running_loop().time() + 2.5
     reason = "no_frame"
     while (remaining := deadline - asyncio.get_running_loop().time()) > 0:
-        fresh = await s.ring.wait_for(lambda f: f.seq > after and f.meta.get("meta_received"), remaining)
+        fresh = await s.ring.wait_for(lambda f, after=after: f.seq > after and f.meta.get("meta_received"), remaining)
         if fresh is None:
             break
         after = fresh.seq
@@ -359,8 +371,9 @@ class WireGate(SafetyGate):
             s.desktop.send("approval_pending", verb=cmd.verb)
             if cmd.verb == "click":
                 if s.private_capture and current is not None and current.meta.get("region"):
-                    s.desktop.send("preview", point=dict(x=cmd.args["x"], y=cmd.args["y"]),
-                                   surface=s.desktop.surface(s, current))
+                    s.desktop.send(
+                        "preview", point=dict(x=cmd.args["x"], y=cmd.args["y"]), surface=s.desktop.surface(s, current)
+                    )
                 what = f"点击位置（{cmd.args['x']}, {cmd.args['y']}）\n请核对画面中的目标，无法确认时请选择否。\n{what}"
             elif cmd.verb == "press" and "return" in cmd.args["keys"]:
                 what = f"按回车，可能发送消息或提交表单。请核对收件人和正文。\n{what}"
@@ -665,9 +678,14 @@ class WireSink(Executor):
             if cause := _approval_mismatch(reference, latest, s.clock.now()):
                 return _expired_approval(s, cmd, cause)
             item["seq"] = item["frame_seq"] = latest.seq
-        elif (not action and _windows_desktop(s) and cmd.verb in MUTATING
-              and cmd.verb != "open" and cmd.verb not in ELEMENT_REF_VERBS
-              and not _refresh_windows_mapping(s, frame, item)):
+        elif (
+            not action
+            and _windows_desktop(s)
+            and cmd.verb in MUTATING
+            and cmd.verb != "open"
+            and cmd.verb not in ELEMENT_REF_VERBS
+            and not _refresh_windows_mapping(s, frame, item)
+        ):
             s.desktop.send("input_refused", reason="no_frame_mapping")
             return ExecResult(cmd, error="no_frame_mapping")
         s.sent_cmd_id = s.cmd_id
@@ -685,10 +703,30 @@ class WireSink(Executor):
             error = (reply or {}).get("error") or "no acknowledgement"
             if _windows_desktop(s):
                 category = str(error).partition(":")[0]
-                known = {"off_target_window","no_frame_mapping","stale_target","bad_command",
-                         "ambiguous_app","unsupported_app","app_not_foreground_on_display","open_failed","focus_unverified",
-                         "off_target_app","element_disabled","no_target_app","input","modifier_held",
-                         "chat_point","chat_header","chat_draft","chat_marker","chat_empty","chat_title","chat_button","chat_send_point"}
+                known = {
+                    "off_target_window",
+                    "no_frame_mapping",
+                    "stale_target",
+                    "bad_command",
+                    "ambiguous_app",
+                    "unsupported_app",
+                    "app_not_foreground_on_display",
+                    "open_failed",
+                    "focus_unverified",
+                    "off_target_app",
+                    "element_disabled",
+                    "no_target_app",
+                    "input",
+                    "modifier_held",
+                    "chat_point",
+                    "chat_header",
+                    "chat_draft",
+                    "chat_marker",
+                    "chat_empty",
+                    "chat_title",
+                    "chat_button",
+                    "chat_send_point",
+                }
                 s.desktop.send("input_refused", reason=category if category in known else "other")
             if approved and error == "stale_target":
                 return _expired_approval(s, cmd, "client")
@@ -708,8 +746,14 @@ class WireSink(Executor):
             if cmd.verb in MUTATING:
                 self.last_input_seq = s.ring.seq
             if cmd.verb == "click" and self.caption_points and self.caption_points[0] == frame.seq:
-                hit = next(((x, y) for x, y in self.caption_points[1]
-                            if abs(cmd.args["x"] - x) <= 6 and abs(cmd.args["y"] - y) <= 6), None)
+                hit = next(
+                    (
+                        (x, y)
+                        for x, y in self.caption_points[1]
+                        if abs(cmd.args["x"] - x) <= 6 and abs(cmd.args["y"] - y) <= 6
+                    ),
+                    None,
+                )
                 s.desktop.send("caption", state="near" if hit else "elsewhere")
                 if hit:
                     self.caption_click = (self.last_input_seq, hit, frame)
@@ -839,10 +883,16 @@ class SessionBrain(Brain):
         previous = getattr(self, "_bound_field", None)
         self._bound_field = None
         if (
-            _windows_desktop(s) and s.private_capture and self.gate.fast_path
-            and not self._planned_held and not self.gate.held_keys() and not self.gate.mouse_held()
-            and self.table is not None and self.table is s.elements.latest
-            and (newest := s.ring.newest()) is not None and self.table.frame_seq == newest.seq
+            _windows_desktop(s)
+            and s.private_capture
+            and self.gate.fast_path
+            and not self._planned_held
+            and not self.gate.held_keys()
+            and not self.gate.mouse_held()
+            and self.table is not None
+            and self.table is s.elements.latest
+            and (newest := s.ring.newest()) is not None
+            and self.table.frame_seq == newest.seq
             and cmd is not self.gate.unverified_target
         ):
             self._bound_field = _bind_windows_field(cmd, self.table, previous)
@@ -1047,8 +1097,12 @@ class SessionBrain(Brain):
             self.interrupt("command rejected")
             if error == "approval_stale":
                 self.killswitch.trigger("approved target changed")
-            elif (error == "no_frame_mapping" and _windows_desktop(s)
-                  and not self.executor.live_action and self._recoveries < MAX_RECOVERIES):
+            elif (
+                error == "no_frame_mapping"
+                and _windows_desktop(s)
+                and not self.executor.live_action
+                and self._recoveries < MAX_RECOVERIES
+            ):
                 # The client has not dispatched this command. Observe again; never replay a batch.
                 self._recoveries += 1
                 marker = s.ring.seq
@@ -1056,8 +1110,10 @@ class SessionBrain(Brain):
                 if newest is None:
                     self.killswitch.trigger("no fresh frame")
                 else:
-                    self.feedback.append("The last input was NOT posted because its view expired. Re-read the new "
-                                         "screen and plan only what is missing. Do not repeat earlier accepted actions.")
+                    self.feedback.append(
+                        "The last input was NOT posted because its view expired. Re-read the new "
+                        "screen and plan only what is missing. Do not repeat earlier accepted actions."
+                    )
             elif error == "stale_target":
                 if self.executor.live_action:
                     return
@@ -1181,8 +1237,12 @@ class SessionBrain(Brain):
 
     async def run(self, task):
         s = self.executor.s
-        gateway = (_windows_desktop(s) and getattr(s, "live", None) is not None
-                   and s.cfg.provider.startswith("raixis:") and not s.target_app)
+        gateway = (
+            _windows_desktop(s)
+            and getattr(s, "live", None) is not None
+            and s.cfg.provider.startswith("raixis:")
+            and not s.target_app
+        )
         result = await super().run(task)
         click = getattr(self.executor, "caption_click", None)
         if click and result.status == "done":

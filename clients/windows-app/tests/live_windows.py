@@ -1,4 +1,5 @@
 """Run with the packaged interpreter. No actual windows, microphones, or credentials."""
+
 import json
 import sys
 import unittest
@@ -42,10 +43,12 @@ class LiveTests(unittest.TestCase):
             yield b'SDUI {"event":"dismiss","id":"a"}'
 
         task.service = SimpleNamespace(stdout=events())
-        with (patch.object(bridge, "emit"),
-              patch.object(bridge, "dismissible_dialog", return_value=nullcontext()),
-              patch.object(bridge, "operation_prompt", side_effect=prompt),
-              patch.object(bridge.threading, "Thread", side_effect=worker)):
+        with (
+            patch.object(bridge, "emit"),
+            patch.object(bridge, "dismissible_dialog", return_value=nullcontext()),
+            patch.object(bridge, "operation_prompt", side_effect=prompt),
+            patch.object(bridge.threading, "Thread", side_effect=worker),
+        ):
             try:
                 task.read_events()
                 self.assertIsNone(task.pending_prompt)
@@ -64,24 +67,29 @@ class LiveTests(unittest.TestCase):
             t.reply_voice = t.live_ready = True
             t.record = Mock()
             t.service = SimpleNamespace()
-            def events(*messages):
+
+            def events(*messages, t=t):
                 t.service.stdout = [b"SDUI " + json.dumps(dict(event="live", **m)).encode() for m in messages]
                 t.events()
-            with (patch.object(bridge, "emit") as emit, patch.object(bridge, "saved_key", return_value="fake"),
-                  patch.object(bridge.threading, "Thread") as thread,
-                  patch.object(SeedRealtimeBackend, "render_reply", new=AsyncMock(return_value=bytes(2400))) as render):
+
+            with (
+                patch.object(bridge, "emit") as emit,
+                patch.object(bridge, "saved_key", return_value="fake"),
+                patch.object(bridge.threading, "Thread") as thread,
+                patch.object(SeedRealtimeBackend, "render_reply", new=AsyncMock(return_value=bytes(2400))) as render,
+            ):
                 t.answer("已完成")
-                events(dict(kind="turn",state="done"))
+                events(dict(kind="turn", state="done"))
                 args = thread.call_args.kwargs["args"]
                 events(dict(kind="activity", interrupted=True))
                 t.record.assert_any_call("voice_pending_at_onset")
                 if after == "new":
-                    events(dict(kind="transcript",role="user",final=True,text="下一句"))
+                    events(dict(kind="transcript", role="user", final=True, text="下一句"))
                 elif after == "stop":
                     t.cancelled.set()
                 t.speak_reply(*args)
                 self.assertEqual(render.await_count, int(after == "noise"))
-                self.assertEqual(any(m.kwargs.get("kind")=="audio" for m in emit.call_args_list), after=="noise")
+                self.assertEqual(any(m.kwargs.get("kind") == "audio" for m in emit.call_args_list), after == "noise")
 
 
 if __name__ == "__main__":

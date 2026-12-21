@@ -1,4 +1,5 @@
 """Exercise the packaged account bridge without a real session or network."""
+
 import json
 import sys
 import unittest
@@ -12,8 +13,7 @@ import bridge
 
 class AccountTests(unittest.TestCase):
     def cli(self, **reply):
-        result = SimpleNamespace(returncode=0 if reply.get("ok") else 3,
-                                 stdout=json.dumps(reply).encode())
+        result = SimpleNamespace(returncode=0 if reply.get("ok") else 3, stdout=json.dumps(reply).encode())
         return patch.object(bridge.sp, "run", return_value=result)
 
     def test_missing_or_expired_session(self):
@@ -35,8 +35,7 @@ class AccountTests(unittest.TestCase):
 
     def test_zero_balance_still_signed_in_but_cannot_submit(self):
         with self.cli(ok=True, authenticated=True, display_name="Sample", credits=0):
-            self.assertEqual(bridge.run({"op": "whoami"}),
-                             dict(signed=True, name="Sample", credits=0, debt=0))
+            self.assertEqual(bridge.run({"op": "whoami"}), dict(signed=True, name="Sample", credits=0, debt=0))
             with self.assertRaisesRegex(bridge.Failure, "积分不足"):
                 bridge.allowed_account()
 

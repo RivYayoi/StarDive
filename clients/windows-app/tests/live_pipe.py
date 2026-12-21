@@ -1,4 +1,5 @@
 """Offline regression: the last PCM write must not kill the receipt reader."""
+
 from pathlib import Path
 import io
 import json
@@ -18,8 +19,8 @@ def check():
         task.service.stdin.write.side_effect = exc
         phases = []
         task.record = phases.append
-        raw = json.dumps(dict(stream="test", pcm="A"*2731+"=")).encode()+b"\n"
-        stream = io.BytesIO(raw+raw+b'{"stop":true}\n')
+        raw = json.dumps(dict(stream="test", pcm="A" * 2731 + "=")).encode() + b"\n"
+        stream = io.BytesIO(raw + raw + b'{"stop":true}\n')
         with patch("sys.stdin") as source, patch("os._exit") as end:
             source.buffer = stream
             task.commands()

@@ -1,4 +1,5 @@
 """Run with the bundled interpreter. Add --rust to exercise the actual launch pipe."""
+
 import base64
 import json
 import math
@@ -15,13 +16,16 @@ def rust_probe(stage, home, pcm):
     # Popen's Windows pipe permits SetNamedPipeHandleState. Rust's read-only
     # child stdin does not. Compile the app's launcher without starting the UI.
     source = (Path(__file__).resolve().parents[1] / "src-tauri/src/main.rs").read_text("utf-8")
-    launch = source[source.index("fn launch("):source.index("fn execute(")]
+    launch = source[source.index("fn launch(") : source.index("fn execute(")]
     probe = Path(home) / "voice_probe.rs"
     exe = probe.with_suffix(".exe")
-    probe.write_text("""
+    probe.write_text(
+        """
 use std::{io::{Read, Write}, os::windows::process::CommandExt,
           path::PathBuf, process::{Command, Stdio}, time::Instant};
-""" + launch + r"""
+"""
+        + launch
+        + r"""
 fn main() {
     let stage = PathBuf::from(std::env::args_os().nth(1).unwrap());
     let mut request = String::new();
@@ -41,14 +45,19 @@ fn main() {
     std::io::copy(&mut child.stdout.take().unwrap(), &mut std::io::stdout()).unwrap();
     std::process::exit(child.wait().unwrap().code().unwrap_or(1));
 }
-""", encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
     subprocess.run(["rustc", "--edition", "2021", str(probe), "-o", str(exe)], check=True)
     req = dict(op="voice", speech="local", pcm=base64.b64encode(pcm).decode())
     line = json.dumps(req).encode() + b"\n"
     for stop in (False, True):
         result = subprocess.run(
-            [str(exe), str(stage)], input=line + (b'{"stop":true}\n' if stop else b""),
-            stdout=subprocess.PIPE, env=dict(os.environ, LOCALAPPDATA=home), timeout=40,
+            [str(exe), str(stage)],
+            input=line + (b'{"stop":true}\n' if stop else b""),
+            stdout=subprocess.PIPE,
+            env=dict(os.environ, LOCALAPPDATA=home),
+            timeout=40,
         )
         if stop:
             assert result.returncode == 2 and not result.stdout, result
@@ -60,14 +69,20 @@ fn main() {
 
 
 def probe(stage, home, pcm, cancel=None):
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("STARDIVE_", "FREEFALL_", "SEEDDIVE_", "RAIXIS_", "PYTHON"))
-           and not k.endswith(("_API_KEY", "_BASE_URL"))}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("STARDIVE_", "FREEFALL_", "SEEDDIVE_", "RAIXIS_", "PYTHON"))
+        and not k.endswith(("_API_KEY", "_BASE_URL"))
+    }
     env.update(USERPROFILE=home, HOME=home, STARDIVE_DESKTOP_UI="1")
     req = dict(op="voice", speech="local", pcm=base64.b64encode(pcm).decode())
     with subprocess.Popen(
         [sys.executable, "-I", "-B", "-X", "utf8", "-u", "bridge.py"],
-        cwd=stage, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        cwd=stage,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     ) as proc:
         try:

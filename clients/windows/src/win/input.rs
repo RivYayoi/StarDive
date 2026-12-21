@@ -520,6 +520,26 @@ impl Input for WinInput {
     }
 }
 
+type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> Vec<keys::Record>;
+
+impl WinInput {
+    fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
+        if self.held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names = self.held.names();
+        let (screen, front_layout) = screen_and_layout();
+        let layout = self.held_layout.for_release(front_layout);
+        let records = records_for(&self.held, screen, &layout_fn(layout));
+        // Forget them either way: retrying a blocked release would only repeat.
+        self.held.clear();
+        if send(&records) < records.len() {
+            return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
+        }
+        Ok(names)
+    }
+}
+
 #[cfg(test)]
 mod motion_tests {
     use super::*;
@@ -576,25 +596,5 @@ mod motion_tests {
         assert_eq!(seen, [(1, 1)]);
         let result = play_glide(&path, |_| true, |_| Err("input: interrupted".to_string()));
         assert!(result.is_err());
-    }
-}
-
-type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> Vec<keys::Record>;
-
-impl WinInput {
-    fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
-        if self.held.is_empty() {
-            return Ok(Vec::new());
-        }
-        let names = self.held.names();
-        let (screen, front_layout) = screen_and_layout();
-        let layout = self.held_layout.for_release(front_layout);
-        let records = records_for(&self.held, screen, &layout_fn(layout));
-        // Forget them either way: retrying a blocked release would only repeat.
-        self.held.clear();
-        if send(&records) < records.len() {
-            return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
-        }
-        Ok(names)
     }
 }

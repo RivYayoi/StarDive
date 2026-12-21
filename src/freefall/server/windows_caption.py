@@ -34,7 +34,7 @@ def landmarks(frame):
     # axes. Reject text and isolated X icons unless the adjacent glyphs
     # form the horizontal minimize / maximize or restore / close group.
     def at(dx, dy):
-        return grey[10 + dy:h - 10 + dy, 48 + dx:w - 10 + dx]
+        return grey[10 + dy : h - 10 + dy, 48 + dx : w - 10 + dx]
 
     bg = (at(-4, 0) + at(4, 0) + at(0, -4) + at(0, 4)) // 4
     center = at(0, 0) - bg
@@ -54,7 +54,7 @@ def landmarks(frame):
             continue
         left = max(0, x - 176)
         # A thin horizontal dash with blank space above and below it.
-        strip = grey[y - 7:y + 8, left:x - 30]
+        strip = grey[y - 7 : y + 8, left : x - 30]
         contrast = (strip[:-6] + strip[6:]) // 2 - strip[3:-3]
         runs = np.lib.stride_tricks.sliding_window_view(contrast, 5, axis=1)
         row, col = np.nonzero((runs.min(axis=2) > 32) | (runs.max(axis=2) < -32))
@@ -65,10 +65,11 @@ def landmarks(frame):
             mid = (dash + x) // 2
             cy = y + (int(r) - 4) // 2
             # Two vertical edges with a hollow centre at roughly half the spacing.
-            box = grey[cy - 2:cy + 3, mid - 9:mid + 10]
+            box = grey[cy - 2 : cy + 3, mid - 9 : mid + 10]
             edges = box.mean(axis=0) - box[:, 9].mean()
-            if not ((edges[:8].min() < -24 and edges[11:].min() < -24)
-                    or (edges[:8].max() > 24 and edges[11:].max() > 24)):
+            if not (
+                (edges[:8].min() < -24 and edges[11:].min() < -24) or (edges[:8].max() > 24 and edges[11:].max() > 24)
+            ):
                 continue
             found.append((x, y))
             break
@@ -80,7 +81,7 @@ def landmarks(frame):
 def hint(points, frame, space):
     def position(x, y):
         if space == "norm1000":
-            x, y = round((x + .5) * 1000 / frame.width), round((y + .5) * 1000 / frame.height)
+            x, y = round((x + 0.5) * 1000 / frame.width), round((y + 0.5) * 1000 / frame.height)
         return f"({x}, {y})"
 
     locations = ", ".join(position(*p) for p in points)

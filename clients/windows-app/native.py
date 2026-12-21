@@ -1,4 +1,5 @@
 """Physical display and executable identities only. Never return window titles."""
+
 import ctypes as c
 import os
 import time
@@ -71,8 +72,13 @@ def screens():
     def visit(handle, dc, rect, data):
         r = rect.contents
         bounds = (r.left, r.top, r.right, r.bottom)
-        result.append(dict(key=",".join(map(str, [handle, *bounds])), bounds=bounds,
-                           pointer=bool(known and r.left <= pointer.x < r.right and r.top <= pointer.y < r.bottom)))
+        result.append(
+            dict(
+                key=",".join(map(str, [handle, *bounds])),
+                bounds=bounds,
+                pointer=bool(known and r.left <= pointer.x < r.right and r.top <= pointer.y < r.bottom),
+            )
+        )
         return True
 
     if not u.EnumDisplayMonitors(None, None, visit, 0):
@@ -80,7 +86,7 @@ def screens():
     result.sort(key=lambda s: (s["bounds"][:2] != (0, 0), s["bounds"]))
     for i, screen in enumerate(result, 1):
         x, y, r, b = screen["bounds"]
-        screen["label"] = f"显示器 {i} · {r-x} × {b-y}"
+        screen["label"] = f"显示器 {i} · {r - x} × {b - y}"
     return result
 
 
@@ -145,8 +151,11 @@ def focus_bound_app(name, key, display=None):
     if not u.SetForegroundWindow(w.HWND(handle)):
         return "focus_blocked"
     for _ in range(12):
-        if (u.GetForegroundWindow() == handle and identity(_window_pid(handle)) == (name, key)
-                and on_display(handle, display)):
+        if (
+            u.GetForegroundWindow() == handle
+            and identity(_window_pid(handle)) == (name, key)
+            and on_display(handle, display)
+        ):
             return "target_focused"
-        time.sleep(.025)
+        time.sleep(0.025)
     return "focus_blocked"

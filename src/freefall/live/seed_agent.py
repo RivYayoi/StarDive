@@ -921,8 +921,13 @@ class SeedRealtimeAgent(LiveAgent):
                 return
         if ev.kind == "transcript_in":
             # Some Seed sessions send cumulative ASR hypotheses as delta.
-            if (not ev.final and not ev.replace and self.user_text and len(ev.text)>=len(self.user_text)
-                    and re.sub(r"\W","",ev.text).startswith(re.sub(r"\W","",self.user_text))):
+            if (
+                not ev.final
+                and not ev.replace
+                and self.user_text
+                and len(ev.text) >= len(self.user_text)
+                and re.sub(r"\W", "", ev.text).startswith(re.sub(r"\W", "", self.user_text))
+            ):
                 ev = replace(ev, replace=True)
             text = ev.text if ev.final or ev.replace else self.user_text + ev.text
             if inbox := getattr(self.s, "display_inbox", None):

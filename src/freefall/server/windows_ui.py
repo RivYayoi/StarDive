@@ -58,9 +58,15 @@ def attach(session):
 def _receive(msg):
     if "pcm" in msg:
         session = _session
-        if (session and not session._closed and session.owner and session.live is not None
-                and os.environ.get("STARDIVE_LIVE") == "1" and isinstance(msg["pcm"], str)
-                and len(msg["pcm"]) == 2732):
+        if (
+            session
+            and not session._closed
+            and session.owner
+            and session.live is not None
+            and os.environ.get("STARDIVE_LIVE") == "1"
+            and isinstance(msg["pcm"], str)
+            and len(msg["pcm"]) == 2732
+        ):
             try:
                 pcm = base64.b64decode(msg["pcm"], validate=True)
             except ValueError:
@@ -212,9 +218,9 @@ if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--transcrib
 
     try:
         audio = sys.stdin.buffer.read(24000 * 2 * 30 + 1)
-        result = asyncio.run(transcribe(
-            sys.argv[2], audio, on_fallback=lambda: print("SDSTT LOCAL", file=sys.stderr, flush=True)
-        ))
+        result = asyncio.run(
+            transcribe(sys.argv[2], audio, on_fallback=lambda: print("SDSTT LOCAL", file=sys.stderr, flush=True))
+        )
         result = clean_transcript(result)
     except UpstreamAuthError:
         sys.exit(3)

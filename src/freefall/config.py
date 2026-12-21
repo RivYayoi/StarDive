@@ -387,8 +387,11 @@ class Config:
             return f"https://{self.qwen_host()}/compatible-mode/v1"
         if vendor == "ark" and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
             return DEFAULT_BASE_URLS["ark"]
-        if (vendor == "deepseek" and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
-                and os.environ.get("STARDIVE_DESKTOP_UI") == "1"):
+        if (
+            vendor == "deepseek"
+            and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
+            and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
+        ):
             return DEFAULT_BASE_URLS["deepseek"]
         if vendor == "raixis":
             if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":

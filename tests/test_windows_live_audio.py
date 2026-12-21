@@ -60,8 +60,8 @@ def test_windows_audio_pipe_is_bound_to_current_owner(monkeypatch):
     session.owner = False
     windows_ui._receive(sample)
     session.owner = True
-    windows_ui._receive({"pcm":"!" * 2732})
-    windows_ui._receive({"pcm":base64.b64encode(bytes(2049)).decode()})
+    windows_ui._receive({"pcm": "!" * 2732})
+    windows_ui._receive({"pcm": base64.b64encode(bytes(2049)).decode()})
     windows_ui._receive(sample)
     session._closed = True
     windows_ui._receive(sample)
@@ -74,8 +74,11 @@ def test_unrelated_receipts_do_not_grant_pending_confirmations(monkeypatch):
     async def run():
         session = object()
         monkeypatch.setattr(windows_ui, "_session", session)
+
         def answer(event, id):
-            windows_ui._receive({"id":id, "outcome":"verified", "ok":False})
+            windows_ui._receive({"id": id, "outcome": "verified", "ok": False})
+
         monkeypatch.setattr(windows_ui, "send", answer)
         assert await windows_ui.ask_ui(session, "other", 1) is False
+
     asyncio.run(run())

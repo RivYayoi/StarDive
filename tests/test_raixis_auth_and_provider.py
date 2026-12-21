@@ -1515,10 +1515,12 @@ def test_raixis_gateway_auth_failure_is_not_an_expired_user_login(monkeypatch, c
         lambda _: httpx.Response(
             502,
             headers={"x-trace-id": trace},
-            json={"error": {
-                "code": code,
-                "message": f"模型服务暂不可用（HTTP {upstream}），请稍后重试 private-detail upstream_model_error",
-            }},
+            json={
+                "error": {
+                    "code": code,
+                    "message": f"模型服务暂不可用（HTTP {upstream}），请稍后重试 private-detail upstream_model_error",
+                }
+            },
         ),
     )
 
