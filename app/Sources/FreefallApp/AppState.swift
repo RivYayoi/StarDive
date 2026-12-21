@@ -536,6 +536,13 @@ final class AppState: ObservableObject {
         didSet { session?.confirmCountdown = confirmationWait }
     }
     @Published var liveDetail: String?
+    @Published private(set) var listeningPaused = false
+
+    func pauseListening() {
+        guard live else { return }
+        listeningPaused = true
+        setLive(false)
+    }
     let speechModels = SpeechModels()
     /// The model that transcribes on this Mac (LocalSpeechModel id); "" = in the cloud.
     @Published var speechModel: String {
@@ -675,6 +682,7 @@ final class AppState: ObservableObject {
     }
 
     func takeBackControl() {
+        if live { endLive(notify: true) }
         stop()
         mode = .guide
     }
@@ -759,13 +767,13 @@ final class AppState: ObservableObject {
         arkCaptureIssue = "等待画面超时，指令未发送。请检查共享窗口后重试。"
     }
 
-    func cancelCaptureInput() {
+    func cancelCaptureInput(keepingLive: Bool = false) {
         progress(.idle)
         cancelLiveStart()
         if let decision = pendingDecision { decline(decision) }
         pendingText.removeAll()
         wantsLive = false
-        if live { endLive(notify: usesSeedRealtime) }
+        if live && !keepingLive { endLive(notify: usesSeedRealtime) }
         if listening {
             listening = false
             mic.stop()
@@ -881,6 +889,11 @@ final class AppState: ObservableObject {
     private let audioWatchLock = NSLock()
     private var stopAudioWatch: (() -> Void)?
     private var audioGeneration = 0
+    private var streamGeneration = 0
+    private var voiceRetry: DispatchWorkItem?
+    private var voiceRetryCount = 0
+    private var connectedSince: TimeInterval?
+    var reconnectingVoice: Bool { live && !liveReady && voiceRetryCount > 0 }
     /// Set only by a fresh Live acknowledgement for the current capture.
     /// The mic callback reads it under audioWatchLock.
     private weak var doubaoAudioSession: ClientSession?
@@ -1689,6 +1702,10 @@ final class AppState: ObservableObject {
                                     "Screen \(n) is read-only. Change the input screen in Privacy to act there.")
             }
         }
+        s.events.stopTaskRequested = { [weak self, weak s] in
+            guard let self, let s, self.session === s else { return }
+            self.stop()
+        }
         s.events.stoppedInput = { [weak self, weak s] in
             guard let self, let s, self.session === s else { return }
             self.cancelCaptureInput()
@@ -1696,9 +1713,16 @@ final class AppState: ObservableObject {
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
             let matched = l.on && self.live && (!self.usesDoubaoLive || l.provider == self.selectedLiveProvider)
+            let wasReady = self.liveReady
             self.liveReady = matched
+            if matched {
+                self.voiceRetry?.cancel()
+                self.voiceRetry = nil
+                self.connectedSince = self.audioClock()
+            }
             if self.live && self.usesDoubaoLive {
                 self.audioWatchLock.lock()
+                self.streamGeneration &+= 1
                 self.doubaoAudioSession = matched ? s : nil
                 self.audioWatchLock.unlock()
             }
@@ -1710,6 +1734,7 @@ final class AppState: ObservableObject {
                 self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "")，\(Int((l.fps ?? 1).rounded())) fps" }
             }
             if !l.on && self.live {
+                if self.retrySeedStream(l, client: s, wasReady: wasReady) { return }
                 self.endLive(notify: false)
                 // endLive clears the overlay. Keep Doubao's refusal visible.
                 if self.usesDoubaoLive, let reason = l.error, !reason.isEmpty {
@@ -2049,9 +2074,13 @@ final class AppState: ObservableObject {
         userInitiatedStop = true
         clearAwaitingTarget()
         lastFailedRequest = nil
-        cancelCaptureInput()
-        pendingText.removeAll()  // a request still waiting for the brain is dropped too
-        session?.userStop()
+        cancelCaptureInput(keepingLive: true)
+        if live {
+            session?.stopLiveTask()
+            if !answerIsProblem { answer = nil }
+        } else {
+            session?.userStop()
+        }
         cancelFirstLook("Stopped before it finished.")
     }
 
@@ -2090,6 +2119,7 @@ final class AppState: ObservableObject {
             self.audioWatchLock.lock()
             let current = self.audioGeneration
             let accepted = self.doubaoAudioSession
+            let stream = self.streamGeneration
             self.audioWatchLock.unlock()
             guard current == gen else { return }
             if waitForDoubao {
@@ -2100,7 +2130,7 @@ final class AppState: ObservableObject {
                 guard let accepted else { return }
                 DispatchQueue.main.async { [weak self, weak accepted] in
                     guard let self, let accepted, self.live, self.audioGeneration == gen,
-                          self.session === accepted, self.doubaoAudioSession === accepted else { return }
+                          self.streamGeneration == stream, self.session === accepted, self.doubaoAudioSession === accepted else { return }
                     self.audioSeq &+= 1
                     accepted.sendLiveMicrophone(c, seq: self.audioSeq, capturedAt: capturedAt)
                 }
@@ -2210,8 +2240,8 @@ final class AppState: ObservableObject {
     var seedRealtimeNote: String {
         let extra = usesJev ? tr("TypeSafe Jev 会按需接收插话转写、目标描述、控件或所选画面，用于判断插话、定位和核对结果。", "TypeSafe Jev may receive interruption transcripts, target descriptions, controls or the shared view to identify requests, locate targets and verify results. ") : ""
         let relay = usesHostedJev ? tr("锐识网关转发以下判断请求。", "Raixis relays Jev requests. ") : ""
-        return relay + extra + tr("唤起小岛后，即使不说话，也会持续向豆包语音发送所选画面和麦克风声音。点「停止」或连按两次 Esc 结束传输。",
-           "Summoning the island streams your selected screen and microphone audio to Doubao Voice even while silent. Click Stop or press Esc twice to end streaming.")
+        return relay + extra + tr("唤起小岛后，即使不说话，也会持续向豆包语音发送所选画面和麦克风声音。点「停止监听」或连按两次 Esc 结束传输。停止任务后仍会监听。",
+           "Summoning the island streams your selected screen and microphone audio to Doubao Voice even while silent. Use Stop Listening or press Esc twice to end streaming. Stopping a task keeps the microphone on.")
     }
 
     var liveAudioNote: String {
@@ -2328,7 +2358,7 @@ final class AppState: ObservableObject {
     }
 
     var canInvokeLive: Bool {
-        onboarded && !firstLook && automaticIslandVoice && !canStop && !waitingForDecision && !needsRaixisSignIn
+        onboarded && !firstLook && automaticIslandVoice && !listeningPaused && !canStop && !waitingForDecision && !needsRaixisSignIn
     }
 
     /// Returns false when automatic voice wake could not start because no
@@ -2438,6 +2468,7 @@ final class AppState: ObservableObject {
             overlay.model.showError(microphoneFailureMessage(error))
             return .failed
         }
+        listeningPaused = false
         live = true
         liveDetail = "Starting"
         if let session, status == .connected { session.startLive(provider: selectedLiveProvider) } else if status != .connecting { connect() }
@@ -2445,8 +2476,51 @@ final class AppState: ObservableObject {
         return .started
     }
 
+    /// Recover only transport failures of an already authorized Seed call.
+    /// A new live.start uses the existing desktop session and a fresh view.
+    private func retrySeedStream(_ state: LiveState, client: ClientSession, wasReady: Bool) -> Bool {
+        guard usesSeedRealtime, state.provider == LiveProviders.seedRealtime,
+              let reason = state.error, wasReady || voiceRetryCount > 0 else { return false }
+        switch reason {
+        case "live session closed", "ProviderError: Seed-Realtime connection timed out",
+             "ProviderError: Could not connect to Seed-Realtime":
+            break
+        default:
+            guard [500, 502, 503, 504].contains(where: {
+                reason == "ProviderError: Seed-Realtime connection refused (HTTP \($0))"
+            }) else { return false }
+        }
+        if let connectedSince, audioClock() - connectedSince >= 30 { voiceRetryCount = 0 }
+        connectedSince = nil
+        voiceRetry?.cancel()
+        voiceRetryCount = min(voiceRetryCount + 1, 6)
+        let delay = Double(1 << (voiceRetryCount - 1))
+        liveDetail = tr("语音连接中断，正在重连", "Reconnecting voice")
+        overlay.model.set(state: .idle)
+        let ticket = streamGeneration
+        let work = DispatchWorkItem { [weak self, weak client] in
+            guard let self, let client, self.session === client, self.live,
+                  !self.liveReady, self.streamGeneration == ticket else { return }
+            self.voiceRetry = nil
+            guard self.status == .connected, self.usesSeedRealtime, self.disclosureAccepted,
+                  self.doubaoLiveRefusal == nil, !self.needsTarget,
+                  self.readPermissions().microphone == .allowed else {
+                self.endLive(notify: false)
+                return
+            }
+            client.startLive(provider: LiveProviders.seedRealtime)
+        }
+        voiceRetry = work
+        scheduleReconnect(delay, work)
+        return true
+    }
+
     func endLive(notify: Bool) {
         guard live else { return }
+        voiceRetry?.cancel()
+        voiceRetry = nil
+        voiceRetryCount = 0
+        connectedSince = nil
         live = false
         liveDetail = nil
         mic.stop()

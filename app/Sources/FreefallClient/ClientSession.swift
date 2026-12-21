@@ -120,6 +120,7 @@ public struct SessionEvents {
     public var willMoveCapture: () -> Void = {}
     public var sharingEnded: (String) -> Void = { _ in }
     public var displayMatches: ([UInt32]) -> Void = { _ in }
+    public var stopTaskRequested: (() -> Void)?
     public var stoppedInput: () -> Void = {}
     public var frame: (CapturedFrame) -> Void = { _ in }
     public var liveState: (LiveState) -> Void = { _ in }
@@ -392,7 +393,11 @@ public final class ClientSession {
     }
 
     func bindOverlay() {
-        overlay?.model.onStop = { [weak self] in self?.userStop() }
+        overlay?.model.onStop = { [weak self] in
+            guard let self else { return }
+            if let stop = self.events.stopTaskRequested { stop() }
+            else { self.userStop() }
+        }
         overlay?.model.onLog = { [weak self] line in self?.events.log(line) }
         overlay?.model.onConfirm = { [weak self] id, ok in
             self?.decisionAudio.removeAll()
@@ -1996,6 +2001,14 @@ public final class ClientSession {
         }
     }
 
+    /// Cancel even during recognition, before any command has arrived.
+    /// Escape remains the emergency stop for both task and microphone.
+    public func stopLiveTask() {
+        stopSpeaking()
+        flushVoice()
+        halt(nack: .userInput, forceNack: true)
+    }
+
     public func userStop() {
         stopped = true
         halt(nack: .escape)
@@ -2004,7 +2017,7 @@ public final class ClientSession {
     /// Cancel pending work, release held input, tell the brain.
     /// Never blocks the main thread indefinitely if `work` is stuck in a slow AX IPC call:
     /// waits briefly for in-flight execution to drain, then falls back to thread-safe direct release.
-    func halt(nack scope: NackScope?) {
+    func halt(nack scope: NackScope?, forceNack: Bool = false) {
         decisionAudio.removeAll()
         let interruptPlan = scope == .userInput && config.interruptsOnInput && (planning || seedResponding) && !takeoverPending
         planning = false
@@ -2050,7 +2063,7 @@ public final class ClientSession {
             released = exec.releaseAll()
         }
         guard let scope else { return }
-        if interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
+        if forceNack || interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
             if scope == .userInput {
                 if seedLive {
                     awaitingManualInput = false

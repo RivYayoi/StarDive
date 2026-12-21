@@ -85,8 +85,8 @@ extension SettingsView {
                     PreferenceRow(tr("连续语音引擎", "Hands-free voice")) {
                         StatusTag(text: tr("星图锐识 · 豆包 Seed", "Raixis · Doubao Seed"), color: P.accent, symbol: "waveform")
                     }
-                    PreferenceHint(tr("唤起小岛时自动开启连续语音，停顿后按句发给星图锐识。点停止或连按两次 Esc 关麦，回复由本机朗读。",
-                                      "Summoning the island starts hands-free voice and sends clips to Raixis on pause. Stop or press Esc twice to mute. Replies use the system voice."))
+                    PreferenceHint(tr("唤起小岛时自动开启连续语音，停顿后按句发给星图锐识。点「停止监听」或连按两次 Esc 关麦，回复由本机朗读。",
+                                      "Summoning the island starts hands-free voice and sends clips to Raixis on pause. Choose Stop Listening or press Esc twice to mute. Replies use the system voice."))
                 } else {
                     if ark {
                         PreferenceRow(tr("传输方式", "Delivery")) {
@@ -106,8 +106,8 @@ extension SettingsView {
                     }
                     PreferenceSwitch(tr("唤起小岛时自动开启连续语音", "Start hands-free voice when summoned"),
                                      ark && state.seedRealtime ? state.seedRealtimeNote
-                                      : clips ? tr("停顿后按句发给火山方舟。点停止或连按两次 Esc 关麦。", "Sends clips to Ark on pause. Stop or press Esc twice to mute.")
-                                      : tr("向 \(stream) 实时传输声音。点停止或连按两次 Esc 关麦。", "Streams audio to \(stream). Stop or press Esc twice to mute."),
+                                      : clips ? tr("停顿后按句发给火山方舟。点「停止监听」或连按两次 Esc 关麦。", "Sends clips to Ark on pause. Choose Stop Listening or press Esc twice to mute.")
+                                      : tr("向 \(stream) 实时传输声音。点「停止监听」或连按两次 Esc 关麦。", "Streams audio to \(stream). Choose Stop Listening or press Esc twice to mute."),
                                      Binding(get: { clips ? state.doubaoLive : state.realtimeOnWake == stream }, set: {
                                          if clips {
                                              state.doubaoLive = $0

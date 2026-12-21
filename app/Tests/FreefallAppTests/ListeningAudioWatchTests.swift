@@ -4,6 +4,11 @@ import Foundation
 import Testing
 @testable import FreefallApp
 
+private final class SilentVoiceOutput: LiveVoiceOutput {
+    func play(_ pcm: Data) {}
+    func flush() {}
+}
+
 private struct MicFailure: Error {}
 
 private final class FakeMic: MicrophoneStreaming {
@@ -45,6 +50,7 @@ private func watchState(_ mic: FakeMic) -> AppState {
     s.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
     s.recordReadiness = { _ in }
     s.session = ClientSession(config: SessionConfig())
+    s.session?.voice = SilentVoiceOutput()
     s.status = .connected
     return s
 }
@@ -483,11 +489,14 @@ func islandMicKeepsDoubaoListeningAcrossRepliesAndInterruptions() async throws {
     }
     #expect(sent.map(\.type) == [EventType.liveStart])
     island.send(.stop)
+    #expect(state.live && state.liveReady && mic.stops == 0)
+    #expect(sent.last?.type == EventType.inputNack)
+    island.toggleLive()
     mic.emit()
     await drain()
     #expect(!state.live && !state.liveReady && mic.stops == 1)
-    #expect(client.connection.sentFrames == 2 && island.phase == .hidden)
-    #expect(sent.last?.type == EventType.inputNack)
+    #expect(client.connection.sentFrames == 2)
+    #expect(sent.last?.type == EventType.liveStop)
 }
 
 @MainActor @Test
@@ -539,13 +548,13 @@ func islandMicWaitsForAccessAndNeverReopensItself() {
     #expect(mic.starts == 0)
     island.send(.tapSpeech)
     #expect(mic.starts == 1 && state.live)
-    island.send(.stop)
+    island.toggleLive()
     state.label = .paused
     island.refresh()
     #expect(!state.live && mic.stops == 1 && mic.starts == 1)
-    island.send(.invoke)
+    island.toggleLive()
     #expect(state.live && mic.starts == 2)
-    island.send(.stop)
+    island.toggleLive()
 }
 
 @MainActor @Test
@@ -814,7 +823,7 @@ func islandRealtimeWakeRequiresAnExplicitOptInForThatVoiceAndDisclosure() {
     #expect(mic.starts == 0)
     island.send(.invoke)
     #expect(state.live && mic.starts == 1)
-    island.send(.stop)
+    island.toggleLive()
     state.liveProvider = "openai-realtime:other"
     island.send(.invoke)
     #expect(!state.live && mic.starts == 1 && mic.stops == 1)
@@ -1097,4 +1106,139 @@ func seedRealtimeNeedsSeparateConsentAndMatchingState() async throws {
     #expect(!state.live && mic.stops == 1 && client.connection.sentFrames == 3)
     #expect(sent.last?.type == EventType.liveStop)
     #expect(state.keyAccountsForBrain == ["ARK_API_KEY"])
+}
+
+@MainActor @Test
+func continuousVoiceRecoversWithoutReplayingAudioAndPauseCancelsRetry() throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = try #require(state.session)
+    state.seedRealtime = true
+    state.keyIsSaved = { $0 != BrainLaunch.jevKey }
+    state.consent.accept(state.recipients(includeLive: true))
+    client.events.connected(SessionCreated(session: "seed", provider: LiveProviders.doubao,
+                                           decider: "local", stt: "off", voice_local: false))
+    var sent: [Envelope] = []
+    client.connection.sentTap = { sent.append($0) }
+    var retries: [DispatchWorkItem] = []
+    state.scheduleReconnect = { _, work in retries.append(work) }
+    func ready() {
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": true, "provider": .string(LiveProviders.seedRealtime)]))
+    }
+    func drop() {
+        client.handle(Envelope(type: EventType.liveState, ts: 2, data: [
+            "on": false, "provider": .string(LiveProviders.seedRealtime), "error": "live session closed"]))
+    }
+    island.send(.invoke)
+    ready()
+    try #require(state.liveReady)
+    island.send(.stop)
+    #expect(state.live && state.liveReady && mic.stops == 0)
+    #expect(sent.last?.type == EventType.inputNack && sent.last?.data["scope"]?.string == "user-input")
+    drop()
+    #expect(state.live && !state.liveReady && mic.stops == 0)
+    mic.emit()
+    try #require(retries.count == 1)
+    retries.removeFirst().perform()
+    #expect(sent.filter { $0.type == EventType.liveStart }.count == 2)
+    ready()
+    #expect(state.liveReady && mic.starts == 1 && client.connection.sentFrames == 0)
+    drop()
+    try #require(retries.count == 1)
+    state.setLive(false)
+    retries.removeFirst().perform()
+    #expect(!state.live && mic.stops == 1)
+    #expect(sent.filter { $0.type == EventType.liveStart }.count == 2)
+}
+
+@MainActor @Test
+func continuousVoicePauseRequiresExplicitResume() throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    island.send(.invoke)
+    try #require(island.state.live)
+    island.toggleLive()
+    island.send(.dismiss)
+    island.send(.invoke)
+    #expect(!island.state.live && mic.starts == 1 && mic.stops == 1)
+    island.toggleLive()
+    #expect(island.state.live && mic.starts == 2)
+    island.toggleLive()
+}
+
+@MainActor @Test
+func continuousVoiceRetryBacksOffAndStopsOnAuthFailure() throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = try #require(state.session)
+    state.seedRealtime = true
+    state.keyIsSaved = { $0 != BrainLaunch.jevKey }
+    state.consent.accept(state.recipients(includeLive: true))
+    client.events.connected(SessionCreated(session: "seed", provider: LiveProviders.doubao,
+                                           decider: "local", stt: "off", voice_local: false))
+    var retries: [DispatchWorkItem] = []
+    var delays: [Double] = []
+    state.scheduleReconnect = { delay, work in delays.append(delay); retries.append(work) }
+    island.send(.invoke)
+    client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+        "on": true, "provider": .string(LiveProviders.seedRealtime)]))
+    for reason in ["live session closed", "ProviderError: Seed-Realtime connection timed out"] {
+        client.handle(Envelope(type: EventType.liveState, ts: 2, data: [
+            "on": false, "provider": .string(LiveProviders.seedRealtime), "error": .string(reason)]))
+        try #require(retries.count == 1)
+        retries.removeFirst().perform()
+    }
+    #expect(delays == [1, 2])
+    client.handle(Envelope(type: EventType.liveState, ts: 3, data: [
+        "on": false, "provider": .string(LiveProviders.seedRealtime), "error": "ProviderError: missing key"]))
+    #expect(retries.isEmpty && !state.live && mic.stops == 1)
+}
+
+@MainActor @Test
+func continuousVoiceRevokedPermissionBlocksRecovery() throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = try #require(state.session)
+    state.seedRealtime = true
+    state.keyIsSaved = { $0 != BrainLaunch.jevKey }
+    state.consent.accept(state.recipients(includeLive: true))
+    client.events.connected(SessionCreated(session: "seed", provider: LiveProviders.doubao,
+                                           decider: "local", stt: "off", voice_local: false))
+    var retries: [DispatchWorkItem] = []
+    state.scheduleReconnect = { _, work in retries.append(work) }
+    var starts = 0
+    client.connection.sentTap = { if $0.type == EventType.liveStart { starts += 1 } }
+    island.send(.invoke)
+    client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+        "on": true, "provider": .string(LiveProviders.seedRealtime)]))
+    client.handle(Envelope(type: EventType.liveState, ts: 2, data: [
+        "on": false, "provider": .string(LiveProviders.seedRealtime), "error": "live session closed"]))
+    try #require(retries.count == 1)
+    state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .denied) }
+    retries.removeFirst().perform()
+    #expect(starts == 1 && !state.live && mic.stops == 1)
+}
+
+@MainActor @Test
+func continuousVoiceOverlayStopKeepsStream() throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+    client.voice = SilentVoiceOutput()
+    state.session = client
+    state.wire(client)
+    client.bindOverlay()
+    island.send(.invoke)
+    client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+        "on": true, "provider": .string(LiveProviders.doubao)]))
+    try #require(state.liveReady)
+    state.overlay.model.onStop?()
+    #expect(state.liveReady && !client.stopped && mic.stops == 0)
+    client.userStop()
+    #expect(!state.live && mic.stops == 1)
 }
