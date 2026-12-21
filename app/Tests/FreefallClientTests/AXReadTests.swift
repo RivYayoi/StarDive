@@ -37,7 +37,7 @@ import Testing
                                          copySingle: { n.values[$0] })
         }
         func children(_ n: Node) -> [Node] { childReads.append(n.key); return n.children }
-        func collect(_ roots: [Node], limit: Int = 300, maxNodes: Int = 4000) -> [(Node, AXElementInfo)] {
+        func collect(_ roots: [Node], limit: Int = 300, maxNodes: Int = 4000) -> [(Node, AXElementInfo, String?)] {
             AXSearch.collect(roots: roots, mapping: mapping, limit: limit, maxNodes: maxNodes, read: read, children: children)
         }
     }
@@ -170,10 +170,10 @@ import Testing
         popover.children = [action]
         menu.children = [item]
         window.children = [behind, popover, menu]
-        let transient = [(node: popover, layer: "popover", dialog: "Delete account?"),
-                         (node: menu, layer: "menu", dialog: "")]
+        let transient = [(node: popover, layer: "popover", dialog: "Delete account?", row: "fixture" as String?),
+                         (node: menu, layer: "menu", dialog: "", row: nil)]
         let t = Tree()
-        func walk(_ limit: Int, _ maxNodes: Int = 4000) -> [(Node, AXElementInfo)] {
+        func walk(_ limit: Int, _ maxNodes: Int = 4000) -> [(Node, AXElementInfo, String?)] {
             AXSearch.collect(roots: [window], transient: transient, mapping: t.mapping, limit: limit, maxNodes: maxNodes,
                              read: t.read, children: t.children, isSame: { $0 === $1 })
         }
@@ -181,6 +181,7 @@ import Testing
         #expect(all.map { $0.0.key } == ["action", "item", "behind"])
         let info = try #require(all.first?.1)
         #expect(info.layer == "popover" && info.dialog == "Delete account?")
+        #expect(all[0].2 == "fixture" && all[1].2 == nil && all[2].2 == nil)
         #expect(all[1].1.layer == "menu" && all[2].1.layer == nil)
         #expect(walk(1).map { $0.0.key } == ["action"])
         #expect(walk(300, 2).map { $0.0.key } == ["action"])
