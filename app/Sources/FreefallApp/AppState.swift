@@ -1053,7 +1053,8 @@ final class AppState: ObservableObject {
             return tr("云端转写已关闭。默认转写需要单独的 OpenAI API 密钥，ChatGPT 订阅不包含这项服务。也可选择本机转写模型。",
                       "Cloud speech is off. Default transcription needs an OpenAI API key separate from your ChatGPT plan. You can also choose a model on this Mac.")
         }
-        guard autoStartBrain, BrainLaunch.localEndpoint(brainURL) != nil, !keyIsSaved("OPENAI_API_KEY") else { return nil }
+        guard !startingLocalService, autoStartBrain, BrainLaunch.localEndpoint(brainURL) != nil,
+              !keyIsSaved("OPENAI_API_KEY") else { return nil }
         return tr("默认云端转写需要单独的 OpenAI API 密钥，ChatGPT 订阅不包含这项服务。也可选择本机转写模型。",
                       "Default cloud transcription needs an OpenAI API key separate from your ChatGPT plan. You can also choose a model on this Mac.")
     }
