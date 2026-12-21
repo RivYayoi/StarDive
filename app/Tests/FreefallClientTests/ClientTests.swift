@@ -589,6 +589,14 @@ import Testing
         shared.inFlight = cmd
         shared.finish(cmd, out)
         #expect(overlay.model.labelText == "Blocked by another app")
+
+        // A reference display is read-only. Only show a fixed hint when sharing the overlay.
+        let second = WireCommand(cmdID: "c2", line: "click 1 1", frameSeq: nil, mode: "drive")
+        var reference = ExecOutcome(ok: false, error: "read_only_display", via: "none")
+        reference.localNote = "Private fixture text"
+        shared.inFlight = second
+        shared.finish(second, reference)
+        #expect(overlay.model.labelText == tr("请指定操作屏。参考屏只能读取。", "Choose the input display."))
     }
 
     @Test func keychainInsertOnlyWhenMissing() {
