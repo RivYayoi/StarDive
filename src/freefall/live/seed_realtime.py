@@ -171,12 +171,12 @@ class _Replies:
                 return False
             if not self.remember("item", _id(event, "item_id")):
                 return False
-            if self.require_input:
-                words = clean_transcript(text)
-                if not words or re.fullmatch(r"[嗯呃唔，。！、\s]+", words):
+            words = clean_transcript(text)
+            if not words or re.fullmatch(r"[嗯呃唔，。！、\s]+", words):
+                if self.require_input:
                     self.early.clear()
                     return False
-            if not finishing_old:
+            elif not finishing_old:
                 self.trigger = "speech"
         if self.phase is _Phase.WAITING_FOR_INPUT and (self.asr_open or not finishing_old):
             self.phase = _Phase.READY
@@ -224,13 +224,19 @@ class _Replies:
                 return []
             self.batches.clear()
             self.speech_resolved.set()
-            followup = self.require_input and self.trigger == "tool"
+            # Only an accepted user's utterance can release a previous action's
+            # feedback guard. A new response ID alone may be a tool follow-up.
+            args = {}
+            if self.trigger == "speech":
+                args["from_speech"] = True
+            elif self.require_input and self.trigger == "tool":
+                args["continuation"] = True
             self.trigger = ""
             self.serial += 1
             self.rid, self.qid = rid, qid
             self.identity = rid if rid and not rid.startswith("local:") else f"local:{self.serial}"
             self.phase = _Phase.ACTIVE
-            return [LiveEvent("response_started", args={"continuation": True} if followup else {})]
+            return [LiveEvent("response_started", args=args)]
         if self.phase is _Phase.READY or (self.rid and rid and rid != self.rid):
             self.remember("reply", rid)
             self.remember("question", qid)

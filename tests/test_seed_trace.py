@@ -109,6 +109,7 @@ def test_read_failure_timeline_after_session_closed(monkeypatch, journal, capsys
     assert call[4]["effect"] == "not_checked" and call[5]["state"] == "sent"
     finish = next(r for r in rows if r["event"] == "turn_complete")
     assert finish["send_claim_hint"] and (finish["turn"], finish["response"]) == (1, 2)
+    assert finish["output_suppressed"]
     monkeypatch.setenv("FREEFALL_DATA_DIR", str(journal.parent))
     monkeypatch.setattr(config, "CONFIG_PATHS", [])
     assert main([]) == 0
