@@ -107,6 +107,9 @@ mod app {
     }
 
     pub fn run() -> windows::core::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, WS_EX_TOPMOST};
+        let full = std::env::args().nth(1).as_deref() == Some("--fullscreen-fixture");
+        let _com = full.then(|| freefall_windows::win::init().expect("fixture DPI awareness"));
         // SAFETY: a plain Win32 window on this thread with its message loop.
         unsafe {
             let instance = GetModuleHandleW(None)?;
@@ -120,15 +123,20 @@ mod app {
                 ..Default::default()
             };
             RegisterClassW(&wc);
+            let [x, y, width, height] = if full {
+                [0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)]
+            } else {
+                [120, 120, 440, 200]
+            };
             let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                if full { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) },
                 class,
                 w!("StarDive Fixture"),
                 WS_POPUP | WS_BORDER | WS_VISIBLE,
-                120,
-                120,
-                440,
-                200,
+                x,
+                y,
+                width,
+                height,
                 None,
                 None,
                 Some(instance.into()),
@@ -162,7 +170,7 @@ mod app {
                 [100, 110, 140, 34],
             )?;
             let _ = ShowWindow(hwnd, SW_SHOW);
-            SetTimer(Some(hwnd), 1, LIFETIME_MS, None);
+            SetTimer(Some(hwnd), 1, if full { 10_000 } else { LIFETIME_MS }, None);
             println!("ready pid={}", std::process::id());
             let _ = std::io::stdout().flush();
             let mut msg = MSG::default();
