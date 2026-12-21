@@ -276,8 +276,28 @@ pub struct ClientState {
     pub drive_consent: Option<bool>,
 }
 
+/// The client's identity for a control's nearest enclosing row. Only
+/// equality matters. A row outside the frame may have a private ID.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalRowId(std::sync::Arc<str>);
+
+impl From<&str> for LocalRowId {
+    fn from(id: &str) -> Self {
+        Self(id.into())
+    }
+}
+
+impl std::fmt::Debug for LocalRowId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LocalRowId")
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct AxElement {
+    /// Local comparison only. Never send this ID or accept one from the wire.
+    #[serde(skip)]
+    pub local_row: Option<LocalRowId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n: Option<u32>,
     pub role: String,
