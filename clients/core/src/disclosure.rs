@@ -37,6 +37,7 @@ fn company(vendor: &str) -> Option<&'static str> {
         "deepseek" => "DeepSeek",
         "bailian" | "dashscope" | "qwen" | "qwen-omni" => "Alibaba Cloud",
         "ark" => "Volcengine Ark (Doubao)",
+        "raixis" => "Raixis (Doubao Seed)",
         "vercel" => "Vercel",
         "groq" => "Groq",
         "jev" | "typesafe" => "TypeSafe",
