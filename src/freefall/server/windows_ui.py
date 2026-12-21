@@ -8,6 +8,7 @@ approval. A response must match a fresh, pending request on this pipe.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -18,11 +19,16 @@ _enabled = False
 _loop = None
 _session = None
 _pending = {}
+_previous = None
 
 
 def start():
-    global _enabled
+    global _enabled, _previous
     _enabled = True
+    # One launcher-owned pipe per job. Consume the optional private preamble
+    # before starting the regular reader; history cannot be an approval/PCM message.
+    if os.environ.pop("STARDIVE_CONTEXT_PIPE", "") == "1":
+        _previous = json.loads(sys.stdin.buffer.readline(131072))
 
     def reader():
         try:
@@ -47,10 +53,80 @@ def attach(session):
         return False
     _loop = asyncio.get_running_loop()
     _session = session
+    provider = os.environ.get("STARDIVE_MEMORY_PROVIDER")
+    if provider in ("ark", "raixis") and session.cfg.provider.startswith(provider + ":"):
+        from .windows_memory import Memory
+
+        try:
+            store = Memory(provider)
+            if store.enabled:
+                session.desktop_memory = store
+                session.set_memory(store.context())
+                restore_context(session, _previous)
+        except (OSError, ValueError):
+            send("status", label="本机记忆不可用")
+    # Only this launcher's authenticated session may use its safety preference.
+    # The gate still denies forbidden actions and asks for close/quit.
+    if os.environ.get("STARDIVE_CONFIRM_RISKY") == "0":
+        session.confirmations = False
     return True
 
 
+def restore_context(session, previous):
+    """Rebase monotonic stamps between Windows' one-job Python processes."""
+    from .session import GUIDE_HISTORY, HISTORY_TTL_S, TASK_HISTORY
+
+    if not isinstance(previous, dict) or session.desktop_memory is None:
+        return
+    now = session.clock.now()
+    for stamp, mode, question, answer, user in previous.get("tasks", [])[-TASK_HISTORY:]:
+        t = session.clock.from_mono(stamp)
+        if 0 <= now - t <= HISTORY_TTL_S:
+            session._history.append((t, mode, question, answer, user))
+    for stamp, question, answer in previous.get("guide", [])[-GUIDE_HISTORY:]:
+        t = session.clock.from_mono(stamp)
+        if 0 <= now - t <= HISTORY_TTL_S:
+            session._guide_history_times.append(t)
+            session.guide_history.append((question, answer))
+
+
+def save_context(session):
+    from .windows_memory import clean
+
+    # Only the native process receives this bounded state. No task logs or webviews.
+    t0 = session.clock.t0_mono
+    tasks = [
+        [t0 + t, mode, question, answer, user]
+        for t, mode, q, a, user in session._history
+        if (question := clean(q, 300)) and (answer := clean(a, 400))
+    ]
+    guide = [
+        [t0 + t, question, answer]
+        for t, (q, a) in zip(session._guide_history_times, session.guide_history, strict=True)
+        if (question := clean(q, 300)) and (answer := clean(a, 600))
+    ]
+    send("private_context", value=dict(tasks=tasks, guide=guide))
+
+
 def _receive(msg):
+    if "pcm" in msg:
+        session = _session
+        if (
+            session
+            and not session._closed
+            and session.owner
+            and session.live is not None
+            and os.environ.get("STARDIVE_LIVE") == "1"
+            and isinstance(msg["pcm"], str)
+            and len(msg["pcm"]) == 2732
+        ):
+            try:
+                pcm = base64.b64decode(msg["pcm"], validate=True)
+            except ValueError:
+                return
+            if len(pcm) == 2048:
+                session.live.feed_audio(pcm)
+        return
     key = msg.get("id")
     if isinstance(key, str) and key in _pending:
         session, future = _pending[key]
@@ -73,6 +149,8 @@ async def ask_ui(session, event, timeout, **data):
         async with asyncio.timeout(timeout):
             return await future
     except TimeoutError:
+        if event == "approve":
+            send("approval_timeout", id=key)
         return False
     finally:
         _pending.pop(key, None)
@@ -154,25 +232,53 @@ def selection(session):
     return session._guide_selection({"seq": frame.seq, "points": points})
 
 
-async def transcribe(model, pcm):
+async def transcribe(model, pcm, *, on_fallback=None):
     """An opt-in one-shot pipe, separate from screen/task sessions."""
-    from ..audio.local_speech import LocalTranscription, is_local
-    from ..audio.stt import ArkTranscription
-    from ..config import Config
+    from ..audio import local_speech
+    from ..audio.stt import AudioTooLong, make_stt
+    from ..config import RAIXIS_SEED, Config
 
     if not 0 < len(pcm) <= 24000 * 2 * 30 or len(pcm) % 2:
         raise ValueError("invalid PCM length")
-    if is_local(model):
-        engine = LocalTranscription(model)
-    else:
-        engine = ArkTranscription(model, Config(), "zh")
-    async with asyncio.timeout(35):
-        return await engine.transcribe(pcm, 24000)
+    cfg = Config()
+    cfg.stt_language = os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
+    spec = model if model in (RAIXIS_SEED, "whisper-local") or local_speech.is_local(model) else f"ark:{model}"
+    # Match Session.transcribe. Keep time for the bundled recognizer inside
+    # the launcher's 42 s deadline and never upload a local recording.
+    try:
+        async with asyncio.timeout(22 if spec == RAIXIS_SEED else 35):
+            return await make_stt(spec, cfg).transcribe(pcm, 24000)
+    except AudioTooLong:
+        raise
+    except Exception as exc:
+        if spec != RAIXIS_SEED:
+            raise
+        local = await asyncio.to_thread(local_speech.downloaded, exclude=spec)
+        if not local:
+            raise
+        if on_fallback:
+            on_fallback()
+        try:
+            async with asyncio.timeout(15):
+                return await make_stt(local, cfg).transcribe(pcm, 24000)
+        except Exception:
+            raise exc from None
 
 
 if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--transcribe":
+    from ..audio.utterance import clean_transcript
+    from ..providers.base import UpstreamAuthError
+
     try:
-        result = asyncio.run(transcribe(sys.argv[2], sys.stdin.buffer.read(24000 * 2 * 30 + 1)))
+        audio = sys.stdin.buffer.read(24000 * 2 * 30 + 1)
+        result = asyncio.run(
+            transcribe(sys.argv[2], audio, on_fallback=lambda: print("SDSTT LOCAL", file=sys.stderr, flush=True))
+        )
+        result = clean_transcript(result)
+    except UpstreamAuthError:
+        sys.exit(3)
     except Exception:
         sys.exit(1)
+    if not result:
+        sys.exit(2)
     print(result)

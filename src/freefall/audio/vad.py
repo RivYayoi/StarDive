@@ -69,6 +69,7 @@ class EnergyVAD:
     _buf: bytearray = field(default_factory=bytearray)
     _pre: list[bytes] = field(default_factory=list)
     _total_samples: int = 0
+    guard_quiet_onsets: bool = False
 
     @property
     def _t(self) -> float:
@@ -82,6 +83,25 @@ class EnergyVAD:
     @property
     def threshold_db(self) -> float:
         return max(self.min_db, self.noise_db + self.margin_db)
+
+    def _onset_ready(self, db: float) -> bool:
+        if self._voiced_samples * 1000 < self.start_ms * self.rate:
+            return False
+        if not self.guard_quiet_onsets:
+            return True
+        # Windows Live feeds 40 ms blocks. Keep the fast path for clear
+        # speech, but don't let a single loud click qualify a quiet run.
+        recent = [rms_dbfs(block) for block in self._pre[-4:-1]] + [db]
+        if min(recent[-3:]) >= self.threshold_db + 9:
+            return True
+        # A weak onset needs a fourth block and some syllable variation.
+        # Keep listening through steady noise without interrupting a task.
+        # The existing pre-roll retains the start of the word.
+        if self._voiced_samples * 1000 < 160 * self.rate:
+            return False
+        # Ignore the loudest block so one transient over a fan cannot open the gate.
+        levels = sorted(recent)
+        return len(levels) >= 4 and levels[-2] - levels[0] >= 2
 
     def feed(self, pcm: bytes, *, emit_speech: bool = True, pause_complete: bool = False) -> list[VADEvent]:
         """Process every sample. Skip speech snapshots with emit_speech=False.
@@ -103,7 +123,7 @@ class EnergyVAD:
             self._pre = (self._pre + [pcm])[-10:]
             self._voiced_samples = self._voiced_samples + samples if voiced else 0
             self._peak_db = max(self._peak_db, db) if voiced else -120.0
-            if self._voiced_samples * 1000 >= self.start_ms * self.rate:
+            if self._onset_ready(db):
                 self._active = True
                 self._silent_samples = 0
                 self._steady_samples = 0
