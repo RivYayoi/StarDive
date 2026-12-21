@@ -1,13 +1,46 @@
-﻿param([string]$MakeNSIS=(Get-Command makensis.exe -ErrorAction Stop).Source)
+param(
+ [string]$MakeNSIS=(Get-Command makensis.exe -ErrorAction Stop).Source,
+ [string]$CaptionStage,
+ [string]$CaptionOutput
+)
 $ErrorActionPreference='Stop'
-Set-Location -LiteralPath (Split-Path $PSScriptRoot)
-$env:TEMP=$env:TMP=(New-Item -ItemType Directory -Force -Path .\clients\windows\packaging\out\ui-temp).FullName
-$stage=(Resolve-Path -LiteralPath .\clients\windows\packaging\out\stage).Path
+$options=@()
+if($CaptionStage){
+ if(!$CaptionOutput){throw 'Specify -CaptionOutput for the Tauri installer'}
+ $stage=(Resolve-Path -LiteralPath $CaptionStage).Path
+ $outputPath=[IO.Path]::GetFullPath($CaptionOutput,(Get-Location).Path)
+ if((Test-Path -LiteralPath $outputPath) -or (Test-Path -LiteralPath "$outputPath.sha256") -or
+    $outputPath.StartsWith("$stage\",[StringComparison]::OrdinalIgnoreCase) -or
+    [IO.Path]::GetExtension($outputPath) -ne '.exe'){throw 'Choose a fresh .exe outside the stage'}
+ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $outputPath) | Out-Null
+ $manifestDir=Join-Path $env:TEMP ("caption-nsis-"+[guid]::NewGuid().ToString('N'))
+ New-Item -ItemType Directory -Path $manifestDir | Out-Null
+ $options=@("/DCAPTION_STAGE=$stage","/DCAPTION_MANIFESTS=$manifestDir","/DCAPTION_OUTPUT=$outputPath")
+ $specific=@('bridge.py','native.py','LICENSE','LICENSES\Freefall-MIT.txt','brain\python\Lib\site-packages\freefall\server\windows_caption.py')
+}else{
+ if($CaptionOutput){throw 'Specify -CaptionStage for the Tauri installer'}
+ $root=Split-Path $PSScriptRoot
+ $stage=(Resolve-Path -LiteralPath "$root\clients\windows\packaging\out\stage").Path
+ $manifestDir=(New-Item -ItemType Directory -Force -Path "$root\clients\windows\packaging\out\ui-temp").FullName
+ $env:TEMP=$env:TMP=$manifestDir
+ $specific=@('DesktopUpdate.py','LICENSE.txt','Freefall-MIT.txt')
+ $outputPath="$root\dist\StarDive-windows-x64.exe"
+ New-Item -ItemType Directory -Path "$root\dist" -Force | Out-Null
+}
 $items=Get-ChildItem -LiteralPath $stage -Recurse -Force
 if($items.Count -eq 0 -or ($items | Where-Object {$_.Attributes -band [IO.FileAttributes]::ReparsePoint})){throw 'Invalid stage'}
 $files=@($items | Where-Object {-not $_.PSIsContainer})
+if($CaptionStage){
+ foreach($file in $files){
+  $relative=$file.FullName.Substring($stage.Length+1)
+  if($relative -notmatch '^(brain\\(python|models)\\.+|bin\\stardive-windows\.exe|StarDiveDesktop\.exe|bridge\.py|native\.py|desktop\.toml|LICENSE|LICENSES\\Freefall-MIT\.txt|NOTICE\.md)$' -or
+     $relative -match '(^|\\)(\.stardive|\.env|\.git|__pycache__)(\\|$)|\.(log|jsonl|db|sqlite|key|pyc|bin|wav)$'){
+    throw "Unexpected file in Caption stage: $relative"
+  }
+ }
+}
 if(Test-Path -LiteralPath "$stage\demo.txt"){throw "Unexpected demo content"}
-foreach($required in @("StarDiveDesktop.exe","DesktopUpdate.py","desktop.toml","bin\stardive-windows.exe","brain\python\python.exe","brain\python\Lib\site-packages\freefall\server\windows_ui.py","brain\models\sensevoice-small\model.int8.onnx","brain\models\sensevoice-small\tokens.txt","LICENSE.txt","NOTICE.md","Freefall-MIT.txt")){
+foreach($required in @("StarDiveDesktop.exe","desktop.toml","bin\stardive-windows.exe","brain\python\python.exe","brain\python\Lib\site-packages\freefall\server\windows_ui.py","brain\models\sensevoice-small\model.int8.onnx","brain\models\sensevoice-small\tokens.txt","NOTICE.md")+$specific){
  if(!(Test-Path -LiteralPath (Join-Path $stage $required) -PathType Leaf)){throw "Missing $required"}
 }
 $commands=foreach($f in $files){
@@ -17,7 +50,7 @@ $commands=foreach($f in $files){
 $commands+=foreach($d in ($items | Where-Object PSIsContainer | Sort-Object {$_.FullName.Length} -Descending)){
  'RMDir "$INSTDIR\'+$d.FullName.Substring($stage.Length+1).Replace('$','$$')+'"'
 }
-[IO.File]::WriteAllLines("$env:TEMP\files.nsh",[string[]]$commands,[Text.UTF8Encoding]::new($true))
+[IO.File]::WriteAllLines("$manifestDir\files.nsh",[string[]]$commands,[Text.UTF8Encoding]::new($true))
 # Only move paths owned by this payload. Keep unrelated files in place.
 $payload=@('Uninstall.exe')+@($files | ForEach-Object {$_.FullName.Substring($stage.Length+1).Replace('$','$$')})
 $save=@()
@@ -31,9 +64,17 @@ for($i=0;$i -lt $payload.Length;$i++){
  $discard+=('Delete "'+$backup+'"')
 }
 foreach($part in 'save','restore','discard'){
- [IO.File]::WriteAllLines("$env:TEMP\$part.nsh",[string[]](Get-Variable -Name $part -ValueOnly),[Text.UTF8Encoding]::new($true))
+ [IO.File]::WriteAllLines("$manifestDir\$part.nsh",[string[]](Get-Variable -Name $part -ValueOnly),[Text.UTF8Encoding]::new($true))
 }
-New-Item -ItemType Directory -Path .\dist -Force | Out-Null
-& $MakeNSIS /INPUTCHARSET UTF8 /V3 windows-ui\Setup.nsi
+& $MakeNSIS /INPUTCHARSET UTF8 /V3 @options "$PSScriptRoot\Setup.nsi"
 if($LASTEXITCODE){throw '打包失败'}
-Get-FileHash -LiteralPath .\dist\StarDive-windows-x64.exe | Format-List
+$checksum=Get-FileHash -LiteralPath $outputPath
+if($CaptionStage){
+ $line=$checksum.Hash.ToLowerInvariant()+'  '+(Split-Path -Leaf $outputPath)
+ Set-Content -LiteralPath "$outputPath.sha256" -Value $line -Encoding ascii
+ foreach($part in 'save','restore','discard','files'){
+  Remove-Item -LiteralPath "$manifestDir\$part.nsh"
+ }
+ [IO.Directory]::Delete($manifestDir)
+}
+$checksum | Format-List

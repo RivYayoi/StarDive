@@ -8,6 +8,7 @@ approval. A response must match a fresh, pending request on this pipe.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -47,10 +48,26 @@ def attach(session):
         return False
     _loop = asyncio.get_running_loop()
     _session = session
+    # Only this launcher's authenticated session may use its safety preference.
+    # The gate still denies forbidden actions and asks for close/quit.
+    if os.environ.get("STARDIVE_CONFIRM_RISKY") == "0":
+        session.confirmations = False
     return True
 
 
 def _receive(msg):
+    if "pcm" in msg:
+        session = _session
+        if (session and not session._closed and session.owner and session.live is not None
+                and os.environ.get("STARDIVE_LIVE") == "1" and isinstance(msg["pcm"], str)
+                and len(msg["pcm"]) == 2732):
+            try:
+                pcm = base64.b64decode(msg["pcm"], validate=True)
+            except ValueError:
+                return
+            if len(pcm) == 2048:
+                session.live.feed_audio(pcm)
+        return
     key = msg.get("id")
     if isinstance(key, str) and key in _pending:
         session, future = _pending[key]
@@ -73,6 +90,8 @@ async def ask_ui(session, event, timeout, **data):
         async with asyncio.timeout(timeout):
             return await future
     except TimeoutError:
+        if event == "approve":
+            send("approval_timeout", id=key)
         return False
     finally:
         _pending.pop(key, None)
@@ -154,25 +173,53 @@ def selection(session):
     return session._guide_selection({"seq": frame.seq, "points": points})
 
 
-async def transcribe(model, pcm):
+async def transcribe(model, pcm, *, on_fallback=None):
     """An opt-in one-shot pipe, separate from screen/task sessions."""
-    from ..audio.local_speech import LocalTranscription, is_local
-    from ..audio.stt import ArkTranscription
-    from ..config import Config
+    from ..audio import local_speech
+    from ..audio.stt import AudioTooLong, make_stt
+    from ..config import RAIXIS_SEED, Config
 
     if not 0 < len(pcm) <= 24000 * 2 * 30 or len(pcm) % 2:
         raise ValueError("invalid PCM length")
-    if is_local(model):
-        engine = LocalTranscription(model)
-    else:
-        engine = ArkTranscription(model, Config(), "zh")
-    async with asyncio.timeout(35):
-        return await engine.transcribe(pcm, 24000)
+    cfg = Config()
+    cfg.stt_language = os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
+    spec = model if model in (RAIXIS_SEED, "whisper-local") or local_speech.is_local(model) else f"ark:{model}"
+    # Match Session.transcribe. Keep time for the bundled recognizer inside
+    # the launcher's 42 s deadline and never upload a local recording.
+    try:
+        async with asyncio.timeout(22 if spec == RAIXIS_SEED else 35):
+            return await make_stt(spec, cfg).transcribe(pcm, 24000)
+    except AudioTooLong:
+        raise
+    except Exception as exc:
+        if spec != RAIXIS_SEED:
+            raise
+        local = await asyncio.to_thread(local_speech.downloaded, exclude=spec)
+        if not local:
+            raise
+        if on_fallback:
+            on_fallback()
+        try:
+            async with asyncio.timeout(15):
+                return await make_stt(local, cfg).transcribe(pcm, 24000)
+        except Exception:
+            raise exc from None
 
 
 if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--transcribe":
+    from ..audio.utterance import clean_transcript
+    from ..providers.base import UpstreamAuthError
+
     try:
-        result = asyncio.run(transcribe(sys.argv[2], sys.stdin.buffer.read(24000 * 2 * 30 + 1)))
+        audio = sys.stdin.buffer.read(24000 * 2 * 30 + 1)
+        result = asyncio.run(transcribe(
+            sys.argv[2], audio, on_fallback=lambda: print("SDSTT LOCAL", file=sys.stderr, flush=True)
+        ))
+        result = clean_transcript(result)
+    except UpstreamAuthError:
+        sys.exit(3)
     except Exception:
         sys.exit(1)
+    if not result:
+        sys.exit(2)
     print(result)
