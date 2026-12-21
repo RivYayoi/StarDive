@@ -562,6 +562,9 @@ class WireSink(Executor):
             # since: after a click, key or typed text (even one that failed)
             # the old scroll is no longer what the user is looking at.
             s.last_scroll = None
+        # A Guide reply may have become stale while the model was writing it.
+        if s.mode == "guide" and not linked and s.frame_hold(frame) is not None:
+            return ExecResult(cmd, error=s.held_message())
         if cmd.verb == "say" and not linked:
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb == "task":
@@ -1083,6 +1086,14 @@ class SessionBrain(Brain):
             self._refused_turn = True
             self.interrupt("display choice required")
             self.killswitch.trigger("read_only_display")
+            return
+        if error and self.cfg.guide and s.sent_cmd_id != cmd_id and s.frame_hold(frame) is not None:
+            # This reply never left the brain. A capture hold is not an
+            # optional drawing failure that can complete a Guide turn.
+            if cmd.verb in ("say", "answer", "el_answer") and self.said and self.said[-1] == cmd.args.get("text"):
+                self.said.pop()
+            reason = s.held_message() if s.frames_held else "the screen paused before the reply could be delivered"
+            self.killswitch.trigger(reason)
             return
         if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
             # A drawing the client could not show (over a password field, too

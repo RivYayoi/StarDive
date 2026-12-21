@@ -377,6 +377,7 @@ class Session:
         self.typed_line = TypedLine()
         self.status = "Listening"
         self._fresh_cutoff: tuple[float, int] | None = None
+        self._history_after: tuple[float, int] | None = None
         self.capture = None
         self._local_retry: asyncio.TimerHandle | None = None  # the next try after a lost local grab
         self._local_retries = 0  # tries since the last local frame
@@ -740,6 +741,17 @@ class Session:
             self._validated_jpeg = (payload, w, h)
         prev = self.ring.newest()
         meta = {"client_ts": ts, "display": self.display}
+        if self.target_app:
+            if prev and self._frame_ready(prev, self._fresh_cutoff):
+                meta["tables_from"] = prev.meta.get("tables_from", 0)
+            else:
+                # An AX update may arrive before its JPEG. At a capture
+                # boundary it cannot prove anything about the resumed image.
+                meta["tables_from"] = seq
+                invalidated = self.frame_hold(prev) is not None or self.fresh_after is not None
+                table = self.elements.latest
+                if invalidated and table is not None and table.frame_seq >= seq:
+                    self.elements.clear()
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
         pushed = self.ring.push(
@@ -1798,6 +1810,8 @@ class Session:
         if self.frame_hold(frame) is not None:
             return False
         if after is None:
+            after = self._history_after
+        if after is None:
             return True
         # A heartbeat can share Stop's clock tick. Its sequence must still
         # be newer than the last frame in the ring when Stop ran.
@@ -1830,6 +1844,9 @@ class Session:
             # Another hold or Stop can land while this wait is pending.
             if self.frames_held is not None or self._frame_generation != generation or self._fresh_cutoff != after:
                 continue
+            # Stop's wait is satisfied, but pre-Stop history is still in the ring.
+            if after is not None:
+                self._history_after = after
             self.fresh_after = None
             return
 
