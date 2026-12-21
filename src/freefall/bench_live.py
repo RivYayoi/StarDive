@@ -391,7 +391,9 @@ class Bench:
                     r.verified = s.clock.now()
                     r.ok = True
                     break
-                await asyncio.sleep(0.05)
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    await asyncio.sleep(min(0.05, remaining))
             stop.set()
             if guard.tripped:
                 raise GuardTripped(guard.tripped)

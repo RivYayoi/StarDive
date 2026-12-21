@@ -176,6 +176,7 @@ def test_bench_picks_bundled_native_client_or_override(monkeypatch, tmp_path, ov
         (1.225, 0, None, 1, False),
         (0.25, 0.75, None, 2, False),
         (0, 1.0004, None, 2, False),  # also rounds to 1000 ms
+        (0.9496, None, None, 3, False),  # still closed after a full poll and a 0.4 ms remainder
         (0, 0, "result-label", 1, False),
         (0, 0, "opened-label", 2, False),
     ],
@@ -200,10 +201,24 @@ def test_only_timely_labels_from_an_uninterrupted_run_count(
     monkeypatch.setattr(bench, "client_up", AsyncMock(return_value=(proc, session, Mock())))
     monkeypatch.setattr(bench_live, "assert_private", AsyncMock(return_value=guard))
     labels = []
+    waits = []
+
+    async def sleep(delay):
+        nonlocal now
+        assert 0 < delay <= 0.05 and len(waits) < 2
+        waits.append(delay)
+        now += delay
+
+    if open_s is None:
+        # Only the polling task should advance the clock.
+        monkeypatch.setattr(bench_live, "guard_watchdog", AsyncMock())
+        monkeypatch.setattr(bench_live.asyncio, "sleep", sleep)
 
     async def read(ident):
         nonlocal now
         labels.append(ident)
+        if ident == "opened-label" and open_s is None:
+            return "Nothing opened"
         now += search_s if ident == "result-label" else open_s
         if ident == trip_on:
             guard.tripped = "fixture changed"
@@ -218,8 +233,10 @@ def test_only_timely_labels_from_an_uninterrupted_run_count(
         session.telemetry.close()  # The mock session has no disconnect cleanup.
 
     row = bench_live.summary([result])[0]
-    assert labels == ["result-label", "opened-label"][:reads]
-    assert result.search_done == (search_s if reads == 2 else None)
+    assert labels == ["result-label"] + ["opened-label"] * (reads - 1)
+    if open_s is None:
+        assert waits == pytest.approx([0.05, 0.0004])
+    assert result.search_done == (search_s if reads > 1 else None)
     assert result.guard_tripped == ("fixture changed" if trip_on else None)
     assert result.ok is ok and result.verified == (now if ok else None)
     assert row["runs"] == 1 and row["verified"] == int(ok)
