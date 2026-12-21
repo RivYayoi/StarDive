@@ -42,15 +42,15 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import httpx
 
 from . import __version__
-from .config import _is_loopback
+from .config import RAIXIS_API, RAIXIS_TEST, _is_loopback
 from .redact import error_text, redact_provider_text
 
-DEFAULT_WEB_BASE = "https://www.raixis.com"
-DEFAULT_API_BASE = "https://api.raixis.com"
+DEFAULT_WEB_BASE = "https://test.raixis.com" if RAIXIS_TEST else "https://www.raixis.com"
+DEFAULT_API_BASE = RAIXIS_API
 RECHARGE_URL = "https://www.raixis.com/recharge?tab=credits&from=seeddive"
 
 KEYCHAIN_SERVICE = "com.starixs.StarDive"
-KEYCHAIN_ACCOUNT = "RAIXIS_SESSION"
+KEYCHAIN_ACCOUNT = "RAIXIS_TEST_SESSION" if RAIXIS_TEST else "RAIXIS_SESSION"
 
 REFRESH_SKEW_S = 60.0
 HTTP_TIMEOUT_S = 20.0
@@ -343,10 +343,34 @@ def _try_hex_json(text: str) -> dict[str, Any] | None:
     return _try_json(decoded)
 
 
+def _windows_session_bytes(data: bytes, *, protect: bool) -> bytes:
+    """Use current-user DPAPI for the Windows desktop's private session."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.c_void_p)]
+
+    buf = ctypes.create_string_buffer(data)
+    src = Blob(len(data), ctypes.addressof(buf))
+    dst = Blob()
+    crypt = ctypes.WinDLL("crypt32", use_last_error=True)
+    transform = crypt.CryptProtectData if protect else crypt.CryptUnprotectData
+    # CRYPTPROTECT_UI_FORBIDDEN, no machine-wide access.
+    if not transform(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(dst)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(dst.data, dst.size)
+    finally:
+        ctypes.memset(dst.data, 0, dst.size)
+        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(dst.data))
+
+
 class FileCredentialStore:
     """Owner-only JSON credential store with atomic `0600` temp-file replacement."""
 
-    def __init__(self, path: str | Path | None = None) -> None:
+    def __init__(self, path: str | Path | None = None, *, protected: bool = False) -> None:
+        self.protected = protected
         if path is None:
             raw_dir = os.environ.get("FREEFALL_DATA_DIR", "").strip()
             data_dir = Path(raw_dir or (Path.home() / ".stardive")).expanduser()
@@ -394,8 +418,10 @@ class FileCredentialStore:
         if len(raw) > _MAX_SESSION_BYTES:
             return None
         try:
+            if self.protected:
+                raw = _windows_session_bytes(raw, protect=False)
             text = raw.decode("utf-8")
-        except UnicodeDecodeError:
+        except (UnicodeDecodeError, OSError):
             return None
         return _decode_session_payload(text)
 
@@ -406,6 +432,10 @@ class FileCredentialStore:
         if self.path.exists() and not self.path.is_file():
             raise PermissionError("credential path is not a regular file")
         payload = json.dumps(session.to_dict(), ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        if self.protected:
+            payload = _windows_session_bytes(payload, protect=True)
+            if len(payload) > _MAX_SESSION_BYTES:
+                raise OSError("encrypted session is too large")
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         fd: int | None = None
         tmp_path: Path | None = None
@@ -523,6 +553,8 @@ def default_store() -> CredentialStore:
         return FileCredentialStore(custom)
     if sys.platform == "darwin":
         return MacOSKeychainStore()
+    if sys.platform == "win32" and os.environ.get("STARDIVE_DESKTOP_UI") == "1":
+        return FileCredentialStore(Path.home() / ".stardive" / "raixis_session.bin", protected=True)
     return FileCredentialStore()
 
 
