@@ -74,7 +74,6 @@ class FolderGoal:
     title_y: int
     width: int
     height: int
-    required_verb: str | None = None
 
     @classmethod
     def from_table(cls, task: str, table: ElementTable) -> FolderGoal | None:
@@ -106,12 +105,7 @@ class FolderGoal:
             for el in elements
         ):
             return None
-        required = None
-        if re.match(r"(?:选中|选择|select\s+)", task.strip(), re.I):
-            required = "press"
-        elif re.match(r"(?:请|帮我)?(?:双击|double[- ]click\s+)", task.strip(), re.I):
-            required = "double"
-        return cls(name, header["y"], table.width, table.height, required)
+        return cls(name, header["y"], table.width, table.height)
 
     def matches(self, table: ElementTable) -> bool:
         elements = _listing(table)

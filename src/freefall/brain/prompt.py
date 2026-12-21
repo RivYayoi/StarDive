@@ -155,7 +155,7 @@ BACKGROUND_HINT = (
 NAVIGATION_CHECK = (
     "Verify the user's requested outcome in the latest view. A dispatched command, attempt, selection or "
     "claim of success alone is insufficient. For a folder, its title or path must now identify the requested "
-    "directory. An empty folder is valid. Check every requested step."
+    "directory, regardless of the opening method. An empty folder is valid. Check all requested outcomes."
 )
 
 
