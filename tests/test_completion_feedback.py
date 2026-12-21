@@ -138,3 +138,43 @@ def test_selection_and_open_shortcut_require_actual_navigation():
     brain, *_ = navigation(['press cmd+o\ndone "attempted"\n'], max_turns=1)
     result = asyncio.run(brain.run("选中Archive文件夹，然后按 Command+O"))
     assert result.status == "unverified"
+
+
+@pytest.mark.parametrize(
+    "task,command,expected",
+    [
+        ("打开Archive", "double 170 118", "done"),
+        ("双击Archive文件夹", "press cmd+o", "unverified"),
+        ("选中Archive文件夹，然后按 Command+O", "double 170 118", "unverified"),
+    ],
+)
+def test_check_last_frame_when_ax_read_overlaps_navigation_and_respect_method(task, command, expected):
+    from freefall.elements import ElementStore
+    from freefall.types import Frame
+
+    brain, provider, *_ = navigation([command + "\n"], max_turns=1)
+    brain.elements = ElementStore()
+    brain.elements.put(listing(brain.ring.seq, "Home", ["Archive"]))
+    execute = brain.executor.execute
+    read = brain.elements.wait_for
+
+    async def navigate(cmd, frame):
+        result = await execute(cmd, frame)
+        current = brain.ring.push(Frame(b"animation", 1280, 831, brain.clock.now()))
+        brain.elements.put(listing(current.seq, "Home", ["Archive"]))
+        return result
+
+    async def overlap(seq, *args, **kwargs):
+        table = await read(seq, *args, **kwargs)
+        if seq == 2:
+            last = brain.ring.push(Frame(b"opened", 1280, 831, brain.clock.now()))
+            brain.elements.put(listing(last.seq, "Archive", []))
+            if expected == "unverified":
+                return brain.elements.latest
+        return table
+
+    brain.executor.execute = navigate
+    brain.elements.wait_for = overlap
+    result = asyncio.run(brain.run(task))
+    assert result.status == expected
+    assert len(provider.calls) == 1
