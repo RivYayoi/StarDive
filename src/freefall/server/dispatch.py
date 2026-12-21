@@ -1272,13 +1272,20 @@ class SessionBrain(Brain):
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
-        # Seed has already mapped view pixels into source pixels. No element
-        # IDs to parse. Only a real click or drop needs a table for the gate.
-        direct = self.executor.live_action is not None
+
+        def parse(table=None):
+            return [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
+
+        # A batch of spoken text has no element references or input targets.
+        # Keep the initial table and each per-line refresh for mixed batches.
         table = None
-        if self.elements and not direct:
+        commands = parse()
+        spoken = all(isinstance(cmd, Command) and cmd.verb == "say" for cmd in commands)
+        direct = self.executor.live_action is not None
+        if self.elements and not direct and not spoken:
             table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
-        commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
+            if table is not None:
+                commands = parse(table)
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
         self.task = "Direct commands"
@@ -1287,7 +1294,10 @@ class SessionBrain(Brain):
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
-                    if (
+                    if self.elements and spoken and not direct:
+                        # Let a queued Stop run before the next line is announced.
+                        await asyncio.sleep(0)
+                    elif (
                         self.elements
                         and not self.gate.direct
                         and (
