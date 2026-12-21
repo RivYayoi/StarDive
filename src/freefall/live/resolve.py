@@ -99,9 +99,13 @@ ORDINALS = {
     "sixth": 6,
     "6th": 6,
     "seventh": 7,
+    "7th": 7,
     "eighth": 8,
+    "8th": 8,
     "ninth": 9,
+    "9th": 9,
     "tenth": 10,
+    "10th": 10,
     "last": -1,
     # Chinese ordinals
     "第一": 1,
@@ -147,6 +151,8 @@ _ZH_ORDINAL_MAP = {
 }
 _ZH_STOP_PREFIX = re.compile(r"^(?:请|帮我|麻烦)?(?:点击|点一下|按一下|按下|点|按|打开|选择|选中)?(?:这个|那个)?")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+NAME_MARKERS = ("named", "called", "labeled")
+NAME_MARKER = re.compile(r"\b(?:" + "|".join(NAME_MARKERS) + r")\s+", re.I)
 STOP = {
     "the",
     "a",
@@ -164,9 +170,7 @@ STOP = {
     "one",
     "item",
     "element",
-    "named",
-    "called",
-    "labeled",
+    *NAME_MARKERS,
     "with",
     "list",
     "page",
@@ -294,6 +298,97 @@ def _visible_names(c: dict) -> frozenset[str]:
     )
 
 
+def _normalized_labels(c: dict) -> tuple[str, ...]:
+    return tuple(" ".join(label.split()) for label in _visible_names(c))
+
+
+def _position_roles(roles: set[str]) -> set[str]:
+    # A link can act like a button, but it must not take one of the numbered
+    # buttons' positions. Use the parsed role set for "7th 下载按钮" too.
+    if BUTTON_ROLES <= roles:
+        return {"AXButton", "AXMenuButton", "AXPopUpButton", "button"}
+    if TEXT_ROLES <= roles:
+        return roles | {"field", "combobox"}
+    aliases = {"AXLink": "link", "AXMenuItem": "menuitem", "AXCheckBox": "checkbox", "AXTab": "tab"}
+    return roles | {short for ax, short in aliases.items() if ax in roles}
+
+
+def _split_role(name: str, candidates: list[dict]) -> tuple[str, str]:
+    """Separate the trailing control type from an unquoted numbered label."""
+    head, _, tail = name.rpartition(" ")
+    if tail.isascii() and tail.lower() in ROLE_WORDS:
+        return tail, head
+    # "7th 上海按钮" and "7th 上海 按钮" can both mean the button
+    # "7th 上海". Prefer the complete label if a button actually has it.
+    for suffix, roles in _ZH_ROLE_SUFFIXES:
+        if name.endswith(suffix):
+            family = _position_roles(roles)
+            if not any(c.get("role") in family and name.casefold() in _normalized_labels(c) for c in candidates):
+                name = name.removesuffix(suffix).rstrip()
+            return suffix, name
+    return "", name
+
+
+def _numbered_suffix(name: str) -> str | None:
+    match = re.fullmatch(r"[0-9]+(?:st|nd|rd|th) (.+)", name)
+    return match[1] if match else None
+
+
+def _ordinal_name(target: str, candidates: list[dict]) -> tuple[str, str] | None:
+    """Separate the requested position and role from a name like '7th Avenue'."""
+    # Quotes delimit the label even without "named". Only the words outside
+    # them can specify a position or role, as in '7th "Link" button'.
+    opening = re.search(r"""(?<!\S)["'“‘]""", target)
+    marker = NAME_MARKER.search(target)
+    if opening and (not marker or marker.start() > opening.start() or marker.end() == opening.start()):
+        closing = {'"': '"', "'": "'", "“": "”", "‘": "’"}[opening[0]]
+        end = target.rfind(closing, opening.end())
+        if end >= 0:
+            name = target[opening.end() : end]
+            request = target[: opening.start()]
+            trailing = words(target[end + 1 :])
+            if trailing and trailing[0] in ROLE_WORDS:
+                request += " " + trailing[0]
+            return request, " ".join(name.casefold().split())
+
+    request = target[: marker.start()] if marker else ""
+    name = " ".join((target[marker.end() :] if marker else target).split())
+    # A spoken request may end in punctuation or "please". Prefer a literal
+    # label containing that ending, including after "named" or "called".
+    plain = re.sub(r",? please$", "", name.rstrip(" .!?。！？"), flags=re.I)
+    if plain != name and not any(name.casefold() in _normalized_labels(c) for c in candidates):
+        name = plain
+    if marker:
+        return request, name.casefold()
+
+    request, name = _split_role(name, candidates)
+    name = name.casefold()
+    # "7th link" and "7th result" are positions even if a label matches.
+    terms = set(re.findall(r"\w+", name))
+    if not terms.difference(ORDINALS, ROLE_WORDS, STOP, {"result", "results"}):
+        return None
+
+    roles = _position_roles(ROLE_WORDS.get(request.casefold(), set()))
+    labels = {label for c in candidates if not roles or c.get("role") in roles for label in _normalized_labels(c)}
+    if name not in labels:
+        name = name.removeprefix("the ")
+    if name in labels:
+        return request, name
+
+    # Count only exact labels when the name repeats. A second attribute
+    # such as "Download link" must not outrank the visible title "Download".
+    position, _, label = name.partition(" ")
+    if request and position in ORDINALS and label in labels:
+        return f"{position} {request}", label
+
+    # Two numbered names with the same suffix establish a series. If
+    # "7th Avenue" is absent, a different number is not a substitute.
+    suffix = _numbered_suffix(name)
+    if suffix and suffix not in labels and sum(_numbered_suffix(s) == suffix for s in labels) >= 2:
+        return request, name
+    return None
+
+
 def _ax_key(c: dict) -> _AXKey:
     # Keep the identity of the control, never its editable value.
     return _AXKey(c.get("role", ""), c.get("id", ""), c.get("layer", ""), _visible_names(c))
@@ -308,8 +403,8 @@ def describe(c: dict) -> str:
     return f"{c.get('role', '')} '{name}'".strip()
 
 
-def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) -> float:
-    cw = set(words(candidate_text(c)))
+def score_candidate(target_words: list[str], roles: set[str] | None, c: dict, *, labels_only: bool = False) -> float:
+    cw = set(words(" ".join(_normalized_labels(c)) if labels_only else candidate_text(c)))
     if not target_words:
         s = 0.6 if roles else 0.0
     else:
@@ -334,7 +429,7 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
             s = 0.0
     if role == "AXStaticText":
         s *= 0.8
-    elif role not in INTERACTIVE:
+    elif role not in INTERACTIVE and not (labels_only and roles and role in roles):
         s *= 0.6
     if any(_coordinate(side) and side <= 0 for side in (c.get("w"), c.get("h"))):
         s = 0.0
@@ -434,7 +529,26 @@ def _match_ax(
         if contact:
             return None  # Never fuzzy-match a person's name against a field value or an unrelated label.
     toks, ordinal, roles, content = _parse_query(target)
-    scored = [(score_candidate(content, roles, c), c) for c in candidates]
+    # A quoted name may itself contain an ordinal or a role. Parse the
+    # request outside the name before deciding which rows to count.
+    positional = ordinal is not None and any(t.isascii() and t in ORDINALS for t in toks)
+    named = _ordinal_name(target, candidates) if positional else None
+    if named:
+        toks, ordinal, roles, content = _parse_query(named[0])
+        name = named[1]
+        if not name:
+            return None
+        candidates = [c for c in candidates if name in _normalized_labels(c)]
+        content.extend(words(name))
+    # Count the requested control type across client role spellings. A
+    # hidden automation ID must not add a row to "7th Download link".
+    explicit_role = positional and bool(roles)
+    if positional and roles:
+        roles = _position_roles(roles)
+        candidates = [c for c in candidates if c.get("role") in roles]
+    # Native Chinese ordinals also use visible text when counting labels.
+    labels_only = explicit_role or (ordinal is not None and bool(roles and content))
+    scored = [(score_candidate(content, roles, c, labels_only=labels_only), c) for c in candidates]
     scored = [(s, c) for s, c in scored if s > 0]
     if not scored:
         return None
@@ -448,7 +562,7 @@ def _match_ax(
     count_rows = _counts_numbered_results(target, tied) if ordinal is not None else False
     if isinstance(count_rows, Ambiguous):
         return count_rows
-    if not count_rows and len(tied) > 1:
+    if not named and not count_rows and len(tied) > 1:
         # Check all visible names before availability or ordinal counting.
         # A disabled Save must never redirect to an enabled Save As.
         requested = set(content) or set(toks).difference(ROLE_WORDS, ORDINALS, {"a", "an", "the"})
@@ -470,23 +584,53 @@ def _match_ax(
         if ordinal > len(rows):
             return None
         return rows[-1 if ordinal == -1 else ordinal - 1], best
-    # Count distinct positions per role so an AX proxy cannot become the
-    # second button. Keep the most common role, then count in reading order.
-    positions: dict[str, dict[tuple[int, int], dict]] = {}
-    for c in tied:
-        slots = positions.setdefault(c.get("role", ""), {})
-        xy = _center(c)
-        if xy not in slots or slots[xy].get("enabled") is False:
-            slots[xy] = c
-    role = max(positions, key=lambda r: (len(positions[r]), r in INTERACTIVE and r != "AXStaticText"))
-    group = sorted(positions[role].values(), key=lambda c: (round(c["y"] / 8), c["x"]))
-    i = len(group) - 1 if ordinal == -1 else ordinal - 1
-    if i >= len(group):
-        # Duplicate records don't authorize a fallback click on the first.
-        if sum(c.get("role", "") == role for c in tied) > i:
+    if not explicit_role:
+        # Prefer the most common role, counting each center once. If no
+        # leading role has enough records, this is still an ordinary miss.
+        by_role: dict[str, list[dict]] = {}
+        for c in tied:
+            by_role.setdefault(c.get("role", ""), []).append(c)
+        ranks = {
+            role: (len({_center(c) for c in rows}), role in INTERACTIVE and role != "AXStaticText")
+            for role, rows in by_role.items()
+        }
+        top = max(ranks.values())
+        leaders = [rows for role, rows in by_role.items() if ranks[role] == top]
+        if ordinal > max(map(len, leaders)):
+            return None
+        if len(leaders) > 1:
             return Ambiguous(target)
-        return None
-    return group[i], best
+        tied = leaders[0]
+    return _at_position(target, tied, ordinal, best)
+
+
+def _at_position(target: str, tied: list[dict], ordinal: int, score: float) -> tuple[dict, float] | Ambiguous | None:
+    """Count distinct centers. Each alias must put the requested point in the same position."""
+
+    def order(c: dict) -> tuple[int, float]:
+        return round(c["y"] / 8), c["x"]
+
+    points: dict[tuple[int, int], list[dict]] = {}
+    for c in sorted(tied, key=order):
+        points.setdefault(_center(c), []).append(c)
+    groups = list(points.values())
+    i = len(groups) - 1 if ordinal == -1 else ordinal - 1
+    if i >= len(groups):
+        # Duplicate records don't authorize a fallback click on the first.
+        return Ambiguous(target) if i < len(tied) else None
+
+    # Alias rectangles can differ in height. Every earlier group must end
+    # before this one starts, and every later group must start after it ends.
+    # A conflict entirely above or below the requested row is harmless.
+    chosen = groups[i]
+    first, last = order(chosen[0]), order(chosen[-1])
+    if any(order(g[-1]) >= first for g in groups[:i]) or any(order(g[0]) <= last for g in groups[i + 1 :]):
+        return Ambiguous(target)
+    if len({c.get("enabled") is False for c in chosen}) > 1:
+        return Ambiguous(target)
+    # The role is part of a saved AX reference. Reordering the same aliases
+    # must not invalidate it, and a real role change must still fail recheck.
+    return min(chosen, key=lambda c: str(c.get("role", ""))), score
 
 
 def _counts_numbered_results(target: str, tied: list[dict]) -> bool | Ambiguous:
