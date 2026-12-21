@@ -563,13 +563,13 @@ struct AgentIsland: View {
                 if recording && !decision.voice { Image(systemName: "mic.fill").foregroundStyle(P.success).accessibilityLabel(tr("麦克风开", "Microphone on")) }
                 Spacer()
                 TimelineView(.periodic(from: .now, by: 0.25)) { _ in
-                    let remaining = decision.remaining(at: BuddyModel.now)
+                    let (remaining, paused) = decision.countdown(at: BuddyModel.now)
                     let seconds = Int(remaining.rounded(.up))
-                    Text(decision.hoverStart == nil
+                    Text(!paused
                          ? tr("\(seconds) 秒后自动拒绝", "Auto-decline in \(seconds) s")
                          : tr("已暂停，剩余 \(seconds) 秒", "Paused, \(seconds) s left"))
                         .monospacedDigit().font(T.callout).foregroundStyle(P.hold)
-                        .accessibilityLabel(BuddyModel.Confirm.spokenCountdown(remaining: remaining, paused: decision.hoverStart != nil))
+                        .accessibilityLabel(BuddyModel.Confirm.spokenCountdown(remaining: remaining, paused: paused))
                 }
                 Button { session.send(.stop) } label: {
                     Text(tr("停止", "Stop")).font(T.caption).foregroundStyle(P.danger)

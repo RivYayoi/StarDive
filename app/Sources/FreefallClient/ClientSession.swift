@@ -1518,7 +1518,8 @@ public final class ClientSession {
             }
             events.confirmationShown(r)
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
-                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown), voice: spoken)
+                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown), voice: spoken,
+                                   requestWindow: r.countdown_s)
         } else {
             let ok = config.autoConfirm ?? false
             events.log("confirmation \(ok ? "approved" : "denied") by --confirm policy")

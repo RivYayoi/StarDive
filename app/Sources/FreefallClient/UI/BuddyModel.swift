@@ -66,6 +66,8 @@ public final class BuddyModel: ObservableObject {
         public var voice: Bool = false
         public var total: Double
         public var start: Double
+        /// The request keeps its own deadline even while the pointer pauses the local timer.
+        var requestWindow: Double?
         public var pausedFor: Double = 0
         public var hoverStart: Double?
         /// Keep the spoken deadline in step with both visible timers, including a hover pause.
@@ -86,9 +88,16 @@ public final class BuddyModel: ObservableObject {
             return tr("StarDive 请求确认。\(action)\(stop) \(note)", "StarDive asks permission. \(action)\(stop) \(note)")
         }
 
+        public func countdown(at time: Double) -> (remaining: Double, paused: Bool) {
+            let elapsed = max(0, time - start)
+            let hover = hoverStart.map { max(0, time - $0) } ?? 0
+            let local = max(0, total - max(0, elapsed - pausedFor - hover))
+            let limit = requestWindow.map { max(0, $0 - elapsed) } ?? .infinity
+            return (min(local, limit), hoverStart != nil && local > 0 && local < limit)
+        }
+
         public func remaining(at time: Double) -> Double {
-            let paused = pausedFor + (hoverStart.map { time - $0 } ?? 0)
-            return max(0, total - (time - start - paused))
+            countdown(at: time).remaining
         }
     }
 
@@ -233,10 +242,12 @@ public final class BuddyModel: ObservableObject {
         return injected
     }
 
-    public func requestConfirm(id: String, summary: String, countdown: Double, voice: Bool = false) {
+    public func requestConfirm(id: String, summary: String, countdown: Double, voice: Bool = false,
+                               requestWindow: Double? = nil) {
         onNeedsDisplay?()
-        let total = max(1, countdown)
-        confirm = Confirm(id: id, summary: summary, voice: voice, total: total, start: clock())
+        let window = requestWindow.map { $0.isFinite && $0 > 0 ? $0 : max(1, countdown) }
+        let total = min(max(1, countdown), window ?? .infinity)
+        confirm = Confirm(id: id, summary: summary, voice: voice, total: total, start: clock(), requestWindow: window)
         set(state: .waiting, text: "Waiting for you")
         Announcer.shared.announce(Confirm.spokenPrompt(summary, remaining: total), high: true)
     }
@@ -245,22 +256,25 @@ public final class BuddyModel: ObservableObject {
     /// first `approveSettle` seconds, never from input StarDive posted.
     public func answerConfirm(_ approved: Bool, source: ConfirmSource = .program) {
         guard let c = confirm else { return }
-        if approved {
-            if let why = Self.approvalRefusal(sinceShown: clock() - c.start, injected: injectedReason()) {
+        let now = clock()
+        // An answer can arrive before the next animation frame checks the deadline.
+        let allow = approved && c.remaining(at: now) > 0
+        if allow {
+            if let why = Self.approvalRefusal(sinceShown: now - c.start, injected: injectedReason()) {
                 onLog?("confirmation \(c.id): approval by \(source.rawValue) ignored: \(why)")
                 return
             }
             onLog?("confirmation \(c.id) approved (\(source.rawValue))")
         }
         confirm = nil
-        if !approved { cancelPreview() }  // declined or timed out: the previewed line will not run
-        onConfirm?(c.id, approved)
-        set(state: approved ? .working : .idle)
+        if !allow { cancelPreview() }  // declined or timed out: the previewed line will not run
+        onConfirm?(c.id, allow)
+        set(state: allow ? .working : .idle)
     }
 
     public func hoverConfirm(_ inside: Bool) {
         guard var c = confirm else { return }
-        let t = Self.now
+        let t = clock()
         if inside, c.hoverStart == nil { c.hoverStart = t }
         if !inside, let h = c.hoverStart { c.pausedFor += t - h; c.hoverStart = nil }
         confirm = c
