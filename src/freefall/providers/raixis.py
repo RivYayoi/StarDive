@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import uuid
 from collections.abc import AsyncIterator
+from functools import partial
 from typing import Any, NoReturn
+
+import httpx
 
 from .. import raixis_auth
 from ..config import Config
 from ._http import sse_json
 from .ark import ArkProvider, _UpstreamProviderError
-from .base import ProviderError, StreamTiming
+from .base import ProviderError, StreamTiming, UpstreamAuthError
 
 _LOGIN_REQUIRED_MSG = "尚未登录锐识账号，请先执行 stardive login 登录。"
 _AUTH_EXPIRED_MSG = "锐识登录已失效，请重新登录（stardive login）。"
@@ -33,6 +37,25 @@ def _raise_auth_error(exc: raixis_auth.RaixisAuthError) -> NoReturn:
     if exc.status_code is not None and exc.status_code not in (401, 403):
         raise ProviderError(f"Raixis HTTP {exc.status_code}", status=exc.status_code, vendor="raixis") from None
     raise ProviderError(_AUTH_EXPIRED_MSG, status=401, vendor="raixis") from None
+
+
+def _gateway_error(response: httpx.Response) -> UpstreamAuthError | None:
+    """Only classify the gateway's own error code. Never display a raw response."""
+    if response.status_code != 502:
+        return None
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    err = data.get("error", data) if isinstance(data, dict) else None
+    if not isinstance(err, dict) or err.get("code") != "upstream_model_error":
+        return None
+    message = err.get("message")
+    if not isinstance(message, str) or not re.search(r"\bHTTP\s+401\b", message):
+        return None
+    trace = response.headers.get("x-trace-id", "")
+    suffix = f" trace={trace}" if re.fullmatch(r"[a-fA-F0-9]{32}", trace) else ""
+    return UpstreamAuthError(f"Raixis HTTP 502 (upstream HTTP 401){suffix}", status=502, vendor="raixis")
 
 
 class RaixisProvider(ArkProvider):
@@ -102,7 +125,7 @@ class RaixisProvider(ArkProvider):
                 error_prefix="Raixis",
                 transcript=transcript,
                 vendor="raixis",
-                sse=sse_json,
+                sse=partial(sse_json, map_http_error=_gateway_error),
             )
             retry_with_refresh = False
             try:
@@ -112,6 +135,10 @@ class RaixisProvider(ArkProvider):
                 return
             except _UpstreamProviderError as wrapped:
                 exc = wrapped.error
+                # A gateway 502 can wrap a rejected provider credential. Never
+                # forward the actual error body or refresh the user's session.
+                if isinstance(exc, UpstreamAuthError):
+                    raise exc from None
                 if exc.status == 401:
                     if attempt == 0 and can_retry and not yielded:
                         retry_with_refresh = True

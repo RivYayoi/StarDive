@@ -2,7 +2,7 @@
 PY := .venv/bin/python
 CLI := $(PY) -m freefall.cli
 
-.PHONY: app app-debug app-stable app-adhoc app-signed forget-signing brain-only open brain doctor demo dmg dmg-signed dmg-check test test-python test-swift clean help
+.PHONY: app app-cn app-debug app-stable app-adhoc app-signed forget-signing brain-only open brain doctor demo dmg dmg-cn dmg-signed dmg-signed-cn dmg-check publish-oss release-cn test test-python test-swift clean help
 
 STARIXS_TEAM_ID := 2AR7MGAGB6
 STARIXS_SIGN_ID := Developer ID Application: beijing starixs technology co ltd ($(STARIXS_TEAM_ID))
@@ -10,6 +10,7 @@ STARIXS_SIGN_ID := Developer ID Application: beijing starixs technology co ltd (
 help:
 	@echo "make app         Python brain + StarDive.app in one go (scripts/install.sh), signed with a"
 	@echo "                 stable identity so rebuilds keep macOS permissions (the build says which)"
+	@echo "make app-cn      same as make app, using China PyPI mirror (mirrors.aliyun.com)"
 	@echo "make app-signed  same, signed with Starixs Developer ID Application ($(STARIXS_TEAM_ID))"
 	@echo "make app-debug   same, with a faster debug build of the app"
 	@echo "make app-adhoc   same as make app, ad-hoc signed (permissions drop on each rebuild)"
@@ -19,12 +20,20 @@ help:
 	@echo "make demo        safe dry run in the terminal with the scripted demo model (no key)"
 	@echo "make brain       run the brain on ws://127.0.0.1:8765 (the app starts one by itself)"
 	@echo "make dmg         dist/StarDive.dmg with the brain inside (scripts/build_dmg.sh)"
+	@echo "make dmg-cn      same as make dmg, using China mirrors (npmmirror/Aliyun PyPI/hf-mirror, SHA-256 verified)"
 	@echo "make dmg-signed  Developer ID signed, notarized & Gatekeeper-verified DMG (scripts/build_signed_dmg.sh)"
+	@echo "make dmg-signed-cn  same as make dmg-signed, using China mirrors for build dependencies"
 	@echo "make dmg-check   mount it and prove the app runs its bundled brain (scripts/check_dmg.sh)"
+	@echo "make publish-oss upload verified dist/ installers & signed manifest to China OSS mirror and verify public URLs"
+	@echo "make release-cn  build signed/notarized DMG via China mirrors and publish to China OSS mirror"
 	@echo "make bench-click   check first clicks on paired synthetic screens, offline (scripts/bench_click.py)"
 	@echo "make bench-speed end of speech to feedback, first action and written answer, offline (scripts/bench_speed.py)"
 	@echo "make bench-report  BENCHMARKS.md from the raw runs in benchmarks/ (scripts/bench_report.py)"
 	@echo "make bench-check   check archived trials and the published page offline"
+	@echo "make ui-check    capture one StarDive sample window and write a JSON report (macOS)"
+	@echo "make ui-log      stream StarDive panel events locally until Ctrl-C (macOS)"
+	@echo "make seed-trace  inspect the latest local Seed-Realtime timeline (read-only)"
+	@echo "make test-seed-trace  run synthetic Seed trace and interruption scenarios offline"
 	@echo "make test        Python tests and Swift tests"
 	@echo "make test-all    brain, macOS, Windows and Linux clients, protocol (clients/MONOREPO.md)"
 	@echo "make check-windows  type-check the real Windows backends from any OS (rustup target add x86_64-pc-windows-msvc)"
@@ -35,6 +44,9 @@ help:
 
 app:
 	FREEFALL_SIGNING=stable scripts/install.sh
+
+app-cn:
+	FREEFALL_CN_MIRROR=1 FREEFALL_SIGNING=stable scripts/install.sh
 
 app-debug:
 	FREEFALL_SIGNING=stable scripts/install.sh --debug
@@ -76,11 +88,22 @@ demo: $(PY)
 dmg:
 	scripts/build_dmg.sh
 
+dmg-cn:
+	FREEFALL_CN_MIRROR=1 scripts/build_dmg.sh
+
 dmg-signed:
 	scripts/build_signed_dmg.sh
 
+dmg-signed-cn:
+	FREEFALL_CN_MIRROR=1 scripts/build_signed_dmg.sh
+
 dmg-check:
 	scripts/check_dmg.sh
+
+publish-oss:
+	scripts/publish_oss.sh
+
+release-cn: dmg-signed-cn publish-oss
 
 test: test-python test-swift
 
@@ -121,6 +144,20 @@ test-all: test-brain test-macos test-clients
 
 test-brain: venv
 	$(PY) -m pytest -p no:cacheprovider
+
+.PHONY: ui-check ui-log
+ui-check:
+	@app/scripts/ui-shots.sh check
+
+ui-log:
+	@/usr/bin/log stream --style compact --level debug --predicate 'subsystem == "com.starixs.StarDive" AND category == "Island"'
+
+.PHONY: seed-trace test-seed-trace
+seed-trace:
+	$(PY) -m freefall.live.trace_report
+
+test-seed-trace:
+	$(PY) -m pytest -p no:cacheprovider -rx tests/test_seed_scenarios.py tests/test_seed_trace.py tests/test_trace_store.py
 
 test-protocol: venv
 	$(PY) -m pytest -p no:cacheprovider tests/test_protocol_spec.py
@@ -274,9 +311,10 @@ ci-swift-lint:
 	@if grep -rnE '@(SwiftUI\.)?State([^A-Za-z0-9_]|$$)' app/Sources app/Tests | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then \
 		echo "bare @State found: use @ViewState instead (#386)"; exit 1; fi
 
+# UI suites share the main actor. Keep unrelated work out of timing-sensitive dispatch tests.
 ci-swift: ci-swift-lint
 	@if [ "$$(uname -s)" = Darwin ]; then \
-		swift build --package-path app && app/scripts/test.sh; \
+		swift build --package-path app && app/scripts/test.sh --no-parallel; \
 	else echo "swift: macOS only, skipped on $$(uname -s)"; fi
 
 ci-security: ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts

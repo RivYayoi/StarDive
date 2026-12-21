@@ -68,21 +68,24 @@ class SeedView:
     image: str = field(repr=False)
     _source: _Geometry
     _jpeg: bytes = field(repr=False)
-    canvas_size: tuple[int, int]
+    context_only: bool
 
     @property
     def frame_id(self) -> str:
         return f"frame_{self.seq}"
 
     def grid_line(self, line: str) -> str | None:
-        """Grid spans the transmitted JPEG. Only its shared pixels may be targeted."""
+        """Project the grid directly onto the capture, without rounding at the JPEG preview size."""
+        if self.context_only:
+            return None
         cmd = parse_line(line, width=GRID + 1, height=GRID + 1)
         if not isinstance(cmd, Command):
             return None
-        converted = grid_to_frame(cmd, *self.canvas_size)
+        w, h = self._source.width, self._source.height
+        converted = grid_to_frame(cmd, w, h)
         if not isinstance(converted, Command):
             return None
-        if not isinstance(parse_line(converted.raw, width=self.width, height=self.height), Command):
+        if not isinstance(parse_line(converted.raw, width=w, height=h), Command):
             return None
         return converted.raw
 
@@ -107,9 +110,17 @@ class SeedView:
         except (TypeError, ValueError, OverflowError):
             return False
 
-    def unchanged(self, frames: list[Frame], points: list[tuple[int, int]], *, include_scene: bool = False) -> bool:
+    def unchanged(
+        self,
+        frames: list[Frame],
+        points: list[tuple[int, int]],
+        *,
+        include_scene: bool = False,
+        base_jpeg: bytes | None = None,
+    ) -> bool:
         w, h = self._source.width, self._source.height
         boxes = [(max(0, x - 8), max(0, y - 8), min(w, x + 9), min(h, y + 9)) for x, y in points]
+        origin = self._jpeg if base_jpeg is None else base_jpeg
 
         def regions(jpeg):
             with Image.open(BytesIO(jpeg), formats=["JPEG"]) as image:
@@ -118,8 +129,12 @@ class SeedView:
                     patches.append(image.resize((16, 12), Image.Resampling.BOX).convert("RGB"))
                 return patches
 
-        base = regions(self._jpeg)
+        base = regions(origin)
+        prev = origin
         for frame in frames:
+            if frame.jpeg == origin or frame.jpeg == prev:
+                continue
+            prev = frame.jpeg
             for a, b in zip(base, regions(frame.jpeg)):
                 delta = ImageChops.difference(a, b)
                 # Both inputs are RGB, so Pillow returns one pair per channel.
@@ -127,6 +142,34 @@ class SeedView:
                 if any(hi > 12 for _, hi in extrema):
                     return False
         return True
+
+
+def same_scene(
+    a_jpeg: bytes,
+    b_jpeg: bytes,
+    *,
+    mean_limit: float = 6.0,
+    cell_threshold: int = 24,
+    max_changed_cells: int = 6,
+) -> bool:
+    """Coarse 16x12 scene check: tolerates cursor blinks, clock ticks, and small badges while catching UI transitions."""
+    if a_jpeg == b_jpeg:
+        return True
+    try:
+        with (
+            Image.open(BytesIO(a_jpeg), formats=["JPEG"]) as ia,
+            Image.open(BytesIO(b_jpeg), formats=["JPEG"]) as ib,
+        ):
+            ta = ia.resize((16, 12), Image.Resampling.BOX).convert("RGB")
+            tb = ib.resize((16, 12), Image.Resampling.BOX).convert("RGB")
+    except (OSError, Image.DecompressionBombError):
+        return False
+    delta = ImageChops.difference(ta, tb)
+    raw = delta.tobytes()
+    if (sum(raw) / len(raw)) > mean_limit:
+        return False
+    changed = sum(1 for i in range(0, len(raw), 3) if max(raw[i], raw[i + 1], raw[i + 2]) > cell_threshold)
+    return changed <= max_changed_cells
 
 
 def _topology(draw: ImageDraw.ImageDraw, right: int, top: int, displays: dict, current: int) -> None:
@@ -164,7 +207,7 @@ def _scaled_pixels(jpeg: bytes, source: _Geometry, size: tuple[int, int]) -> Ima
 
 
 class ViewEncoder:
-    """One bounded pixel cache per stream. The VIEW and clock are always fresh."""
+    """One bounded pixel cache per stream. Each capture retains its own VIEW."""
 
     def __init__(self):
         self.pixels = lru_cache(maxsize=3)(_scaled_pixels)
@@ -192,30 +235,43 @@ def encode_view(
     w, h = source.width, source.height
     if w * h > 16_000_000:
         raise ValueError("frame exceeds session limit")
-    ratio = min(1, max(720 / w, (720 - _BAR) / h), _MAX_EDGE / w, (_MAX_EDGE - _BAR) / h)
+    bar = _BAR if context_only else 0
+    ratio = min(1, max(720 / w, (720 - bar) / h), _MAX_EDGE / w, (_MAX_EDGE - bar) / h)
     width, height = max(1, round(w * ratio)), max(1, round(h * ratio))
+    image = pixels(jpeg, source, (width, height))
+    if context_only:
+        image = _reference_image(image, frame, source, displays, private, cursor)
+    out = BytesIO()
+    image.save(out, "JPEG", quality=75, subsampling=0)
+    return SeedView(seq, width, height, base64.b64encode(out.getvalue()).decode("ascii"), source, jpeg, context_only)
+
+
+def _reference_image(image, frame, source, displays, private, cursor):
+    width, height = image.size
+    w, h, stamp = source.width, source.height, frame.t
     display = source.display
     layout = not private and display is not None and len(displays) > 1 and display in displays
     screen = "APP" if private else f"DISPLAY {display if display is not None else '?'}"
+    ordinal = frame.meta.get("ordinal")
+    if layout and type(ordinal) is int and 1 <= ordinal <= len(displays):
+        screen = f"SCREEN {ordinal}"
     pointer = ""
     if not private and cursor and 0 <= cursor[0] < w and 0 <= cursor[1] < h:
         pointer = f"    CURSOR {cursor[0] * width // w},{cursor[1] * height // h}"
     lines = (
-        f"VIEW {seq}    {screen}    {round(stamp * 1000)} ms{pointer}",
-        "READ ONLY    NO INPUT" if context_only else f"TOP LEFT (0,0)    CLICK AREA {width} x {height} px",
+        f"{screen}    {round(stamp * 1000)} ms{pointer}",
+        "READ ONLY    NO INPUT",
     )
     font = ImageFont.load_default(size=17)
     minimum = math.ceil(max(map(font.getlength, lines))) + 24 + (148 if layout else 0)
     canvas = Image.new("RGB", (max(width, minimum), height + _BAR), "#131c2a")
-    canvas.paste(pixels(jpeg, source, (width, height)), (0, 0))
+    canvas.paste(image, (0, 0))
     draw = ImageDraw.Draw(canvas)
     for i, line in enumerate(lines):
         draw.text((10, height + 5 + 23 * i), line, font=font, fill="white")
     if layout and display is not None:
         _topology(draw, canvas.width, height, displays, display)
-    out = BytesIO()
-    canvas.save(out, "JPEG", quality=75, subsampling=0)
-    return SeedView(seq, width, height, base64.b64encode(out.getvalue()).decode("ascii"), source, jpeg, canvas.size)
+    return canvas
 
 
 def source_line(view: SeedView, cmd) -> str:

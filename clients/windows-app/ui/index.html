@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>StarDive</title>
+<link rel="stylesheet" href="style.css"><script defer src="app.js"></script></head>
+<body id="settings">
+<aside><h2><img src="mark.png" alt="">设置</h2>
+<nav><button data-page="0">通用与快捷键</button><button data-page="1">模型与语音</button><button data-page="2">隐私与安全</button><button data-page="3">高级与关于</button></nav>
+<footer>桌面服务<p id="service">待命</p><button id="open">打开指令框</button></footer></aside>
+<main><header><h1></h1><button id="stop"><kbd>Esc</kbd> <kbd>Esc</kbd> 停止</button></header>
+<div id="tabs"></div>
+<article>
+<section>
+<button class="row" data-jump="2">当前模型<span id="modelSummary"></span></button>
+<button class="row" data-jump="3">语音输入<span id="speechSummary"></span></button>
+<button class="row" data-jump="4">共享范围<span id="summary"></span></button>
+<p>本机记忆默认开启。开启时会将记忆摘要发给所选模型，可在「隐私与共享」中关闭。</p>
+<button class="row" data-jump="5">系统权限<span>查看授权　〉</span></button>
+<button class="row" data-jump="1">打开指令框<span>Ctrl Shift Space　〉</span></button>
+<h3>操作模式</h3><div class="segments" id="modes"></div><p id="hint"></p>
+<label>执行速度<span>稳妥　<input type="range" min="0" max="2" id="pace">　快速</span></label>
+<p>稳妥模式会在每一步后等待画面稳定。</p>
+<h3>桌面指示器</h3><label>操作时显示落点光标<input id="pointer" type="checkbox"></label>
+</section>
+<section hidden>
+<h3>指令与中断</h3><label>打开指令框<kbd>Ctrl + Shift + Space</kbd></label>
+<label>发送指令<kbd>Enter</kbd></label><label>停止当前任务<kbd>Esc　Esc</kbd></label>
+<p>管理员窗口可能拦截 Esc。也可以从小岛或任务栏菜单停止。</p>
+</section>
+<section hidden>
+<h3>模型服务</h3>
+<div class="segments" id="providers" aria-label="选择模型服务">
+<button data-provider="raixis">锐识网关</button><button data-provider="ark">火山方舟直连</button></div>
+<p id="chooseProvider" role="status" hidden>此版本不再提供原来的选项。密钥仍保存在本机，请重新选择任务服务。</p>
+<div id="raixisPanel">
+<label>豆包 Seed<span>doubao-seed-2-2-turbo</span></label>
+<p>任务通过锐识网关发送，可能消耗账号积分。无需填写模型密钥。</p>
+<button class="row" data-jump="3">连续语音<span>在语音中选择锐识网关　〉</span></button>
+<h3>锐识账号</h3><label id="profile" aria-live="polite"></label><div class="actions">
+<button id="login" hidden>登录锐识账号</button><button id="whoami">刷新账号</button><button id="logout" hidden>退出登录</button></div>
+<p id="accountNote" role="status"></p>
+</div>
+<div id="arkPanel" hidden>
+<label id="directModel"></label>
+<p id="directInfo"></p>
+<h3 id="keyTitle"></h3>
+<input id="arkKey" type="password" autocomplete="off" spellcheck="false" maxlength="4096" aria-label="方舟 API Key" placeholder="粘贴你的方舟 API Key">
+<div class="actions"><button id="arkSave" disabled>保存密钥</button><button id="arkVerify" disabled>验证密钥</button><button id="arkRemove" disabled>移除密钥</button></div>
+<p id="arkNote" role="status"></p>
+<p>密钥在本机分别加密保存。点击验证并确认后，仅查询一次所选服务的模型列表，不发送屏幕或指令。</p>
+</div>
+</section>
+<section hidden>
+<h3>语音输入</h3><label>语音服务<select id="speech"><option value="local">本机转写 · SenseVoice</option><option value="raixis">锐识网关 · 豆包转写</option><option value="raixis-live">连续语音 · 锐识网关</option><option value="seed">实时对话 · 豆包直连</option></select></label>
+<p id="speechHint"></p>
+<div id="gatewayVoice" hidden>
+<button class="row" data-jump="2">任务服务<span id="gatewayState"></span></button>
+<label>豆包原声播报回复<input id="gatewaySpeak" type="checkbox"></label>
+<p>开启后，仅把本轮回复文字直传豆包 Seed-Realtime 合成语音，使用已保存的豆包语音密钥，可能另行计费。画面与录音仍只交给锐识网关。</p>
+<p>点小岛麦克风开始。停顿后，每段语音、指令、所选画面和控件会交给锐识网关的豆包 Seed，可能消耗积分。前台模式可直接执行任务。点停止或连按两次 Esc 结束，最长 5 分钟。</p>
+</div>
+<div id="realtime" hidden>
+<button class="row" id="route" data-jump="2">任务服务<span id="routeState"></span></button>
+<p>点击小岛麦克风开始连续对话，自动断句。麦克风和所选画面直传豆包语音，方舟可处理画面、控件和指令，可能计费。前台模式可直接执行任务。点停止或连按两次 Esc 结束，最长 5 分钟。</p>
+<h3>豆包实时音视频 · Seed-Realtime</h3>
+<p>使用豆包语音控制台的独立 API Key，在本机加密保存。保存不会开麦、共享画面或更换方舟密钥。</p>
+<input id="seedKey" type="password" autocomplete="off" spellcheck="false" maxlength="4096" aria-label="豆包语音 Seed-Realtime API Key" placeholder="粘贴独立的豆包语音 API Key">
+<div class="actions"><button id="seedSave" disabled>保存语音密钥</button><button id="seedRemove" disabled>移除语音密钥</button></div>
+<p id="seedNote" role="status"></p>
+</div>
+<h3>语音输出</h3><label>朗读文字任务的回复<input id="read" type="checkbox"></label>
+</section>
+<section hidden>
+<h3>共享范围</h3><div class="segments" id="scopes"><button>整个屏幕</button><button>单个应用</button></div>
+<label><span id="which"></span><select id="target"></select></label><button class="regular" id="refresh">刷新列表</button>
+<p id="scopeNote"></p><h3>会话隐私</h3>
+<p>小岛显示共享范围和模型。提交后直接共享指令、画面和控件信息，可能计费。运行时 Windows 会显示捕获边框，停止后不再共享。</p>
+<h3>本机记忆</h3>
+<label>记住最近的任务和偏好<input id="memoryOn" type="checkbox" disabled></label>
+<p id="memoryRoute"></p>
+<p>本机记忆默认开启。开启时，记忆摘要和近期上下文会随请求发送给所选模型。任务与偏好各保留 12 条，按服务分开加密保存在当前 Windows 用户下。关闭后停止记录和使用，已保存的条目仍可删除。</p>
+<div id="memoryList"></div>
+<form id="memoryForm"><input id="memoryText" type="text" autocomplete="off" maxlength="200" placeholder="添加一条偏好，例如默认用中文回复" aria-label="添加一条偏好" disabled>
+<button class="regular" id="memoryAdd" disabled>添加</button></form>
+<div class="actions"><button id="memoryClear" disabled>清空记忆</button><button id="memoryCancel" hidden>取消</button></div>
+<p id="memoryNote" role="status"></p>
+<h3>应用备注</h3>
+<p>备注单独保存在本机，独立于记忆开关。匹配当前前台或指定应用时，会随请求发给当前模型，切换服务后仍然适用。请勿填写敏感信息。</p>
+<div id="noteList"></div>
+<label>应用<select id="noteApp" disabled></select></label>
+<form id="noteForm"><input id="noteText" maxlength="200" autocomplete="off" placeholder="单行备注，最多 200 字" aria-label="应用备注" disabled>
+<button id="noteAdd" class="regular" disabled>添加</button></form>
+<p id="noteStatus" role="status"></p>
+</section>
+<section hidden>
+<h3>操作安全</h3><label>启用前台控制<input id="drive" type="checkbox"></label>
+<p>回车或点击发送直接执行。移动鼠标可接管，已执行的操作不会自动撤销。</p>
+<label>执行敏感操作前询问<input id="confirmRisky" type="checkbox"></label>
+<p>关闭后，发送消息、删除、购买、付款和输入密码等操作可能直接执行。退出应用、关闭窗口或标签页的快捷键仍会询问。</p>
+<label>鼠标接管灵敏度<select id="tolerance"><option value="sensitive">灵敏</option><option value="standard">标准</option><option value="assistive">宽松</option></select></label>
+<h3>紧急停止</h3><p>连按两次 Esc，或在任务栏菜单中选择「停止」。</p>
+</section>
+<section hidden>
+<h3>关于 StarDive</h3><label>Windows 本地测试版<span>0.0.7</span></label><label>图形界面<span>Tauri 2 · WebView2</span></label>
+<label>桌面服务<span>Python · 仅本机回环</span></label><p>提交指令后，任务、画面和控件信息会发送给所选服务。</p>
+<button class="regular" id="quit">退出 StarDive</button>
+</section></article></main></body></html>
