@@ -26,7 +26,10 @@ DEFAULT_MODEL = "gemini-4-neon"
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_ENVIRONMENT = "ENVIRONMENT_DESKTOP"
 GRID_SIZE = 1000
-DEFAULT_SCROLL_MAGNITUDE = 300
+# Gemini's magnitude_in_pixels is already a distance. Older magnitude
+# values are normalized to the requested axis.
+DEFAULT_SCROLL_PIXELS = 300
+MAX_SCROLL_PIXELS = 999
 
 # Extra key aliases emitted by Gemini Computer Use (X11 / Playwright / W3C names)
 # mapped into canonical `freefall.act.keys` names.
@@ -84,12 +87,24 @@ def format_say(text: str) -> str:
     return f"say {quote_arg(cleaned or 'action noted')}"
 
 
+def _number(value: object, what: str) -> int | float:
+    """Reject invalid model numbers before conversion to float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"invalid {what}: {value!r}"[:200])
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"invalid {what}: {value!r}"[:200])
+        return value
+    if value.bit_length() > 64:
+        raise ValueError(f"invalid {what}: number is too large")
+    return value
+
+
 def denormalize_coord(value: int | float, size: int) -> int:
     """Map a normalized 0-999 coordinate to `[0, size - 1]` screenshot pixels."""
     if size <= 0:
         raise ValueError(f"screenshot dimension must be positive, got {size}")
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ValueError(f"invalid coordinate: {value!r}")
+    value = _number(value, "coordinate")
     clamped = max(0.0, min(float(GRID_SIZE - 1), float(value)))
     px = int((clamped / float(GRID_SIZE)) * size)
     return max(0, min(size - 1, px))
@@ -104,10 +119,17 @@ def denormalize_magnitude(magnitude: int | float, axis_size: int) -> int:
     """Map a 0-999 scroll magnitude into positive screenshot pixels."""
     if axis_size <= 0:
         raise ValueError(f"axis dimension must be positive, got {axis_size}")
-    if isinstance(magnitude, bool) or not isinstance(magnitude, (int, float)) or not math.isfinite(magnitude):
-        raise ValueError(f"invalid scroll magnitude: {magnitude!r}")
+    magnitude = _number(magnitude, "scroll magnitude")
     clamped = max(0.0, min(float(GRID_SIZE), abs(float(magnitude))))
     return max(1, int(round((clamped / float(GRID_SIZE)) * axis_size)))
+
+
+def scroll_pixels(magnitude: int | float, axis_size: int) -> int:
+    """Limit pixel requests to one axis and the documented maximum."""
+    if axis_size <= 0:
+        raise ValueError(f"axis dimension must be positive, got {axis_size}")
+    magnitude = _number(magnitude, "scroll magnitude")
+    return max(1, min(axis_size, MAX_SCROLL_PIXELS, int(round(abs(magnitude)))))
 
 
 def normalize_gemini_key(raw: str) -> str | None:
@@ -239,21 +261,29 @@ def action_to_lines(
             if pt is None:
                 return [_unsupported_say(action, data, "missing or invalid scroll coordinates")]
         direction = str(data.get("direction", "down")).strip().lower()
-        raw_mag = data.get("magnitude_in_pixels", data.get("magnitude", DEFAULT_SCROLL_MAGNITUDE))
+
+        def distance(axis_size: int) -> int:
+            """Pixels to scroll on that axis. `magnitude_in_pixels` is already
+            pixels, `magnitude` is a 0-999 grid value, and with neither the
+            documented default is 300 pixels."""
+            if "magnitude_in_pixels" in data:
+                return scroll_pixels(data["magnitude_in_pixels"], axis_size)
+            if "magnitude" in data:
+                return denormalize_magnitude(data["magnitude"], axis_size)
+            return scroll_pixels(DEFAULT_SCROLL_PIXELS, axis_size)
+
         try:
             if direction == "down":
-                dx, dy = 0, denormalize_magnitude(raw_mag, height)
+                dx, dy = 0, distance(height)
             elif direction == "up":
-                dx, dy = 0, -denormalize_magnitude(raw_mag, height)
+                dx, dy = 0, -distance(height)
             elif direction == "right":
-                dx, dy = denormalize_magnitude(raw_mag, width), 0
+                dx, dy = distance(width), 0
             elif direction == "left":
-                dx, dy = -denormalize_magnitude(raw_mag, width), 0
+                dx, dy = -distance(width), 0
             else:
                 return [_unsupported_say(action, data, f"unknown scroll direction {direction!r}")]
-        except OverflowError:
-            return [_unsupported_say(action, data, "invalid scroll magnitude")]
-        except ValueError as exc:
+        except (ValueError, OverflowError) as exc:
             return [_unsupported_say(action, data, str(exc))]
         return [f"scroll {pt[0]} {pt[1]} {dx} {dy}"]
 

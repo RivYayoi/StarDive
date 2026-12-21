@@ -32,6 +32,7 @@ from freefall.providers.gemini_computer_use import (
     denormalize_magnitude,
     denormalize_point,
     normalize_gemini_key,
+    scroll_pixels,
 )
 from freefall.providers.gemini_live import (
     DEFAULT_MODEL as LIVE_DEFAULT_MODEL,
@@ -139,11 +140,33 @@ def test_grid_denormalize_points_and_bounds():
     assert denormalize_magnitude(1, 800) >= 1
     assert denormalize_magnitude(1000, 800) == 800
 
+    # `magnitude_in_pixels` is a distance in pixels, not a grid value.
+    assert scroll_pixels(300, 800) == 300
+    assert scroll_pixels(0, 800) == 1
+    assert scroll_pixels(250.6, 800) == 251
+    assert scroll_pixels(-250, 800) == 250
+    assert scroll_pixels(2000, 1280) == 999  # the documented 0-999 range
+    assert scroll_pixels(2000, 800) == 800  # and never past the axis
+    assert scroll_pixels(999, 300) == 300
+    for bad in (float("nan"), float("inf"), True, "500", None):
+        with pytest.raises(ValueError):
+            scroll_pixels(bad, 800)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        scroll_pixels(300, 0)
+
     for bad in (float("nan"), float("inf"), True, "500"):
         with pytest.raises(ValueError):
             denormalize_coord(bad, 1280)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         denormalize_coord(500, 0)
+    # An int too large for a float is refused, not an OverflowError.
+    for huge in (10**400, -(10**400)):
+        with pytest.raises(ValueError):
+            denormalize_coord(huge, 1280)
+        with pytest.raises(ValueError):
+            denormalize_magnitude(huge, 800)
+        with pytest.raises(ValueError):
+            scroll_pixels(huge, 800)
 
 
 # ---------------------------------------------------------------------------
@@ -175,22 +198,22 @@ def test_grid_denormalize_points_and_bounds():
         (
             "scroll",
             {"x": 500, "y": 500, "direction": "down", "magnitude_in_pixels": 300},
-            ["scroll 640 400 0 240"],
+            ["scroll 640 400 0 300"],
         ),
         (
             "scroll",
             {"x": 500, "y": 500, "direction": "up", "magnitude_in_pixels": 250},
-            ["scroll 640 400 0 -200"],
+            ["scroll 640 400 0 -250"],
         ),
         (
             "scroll",
             {"x": 500, "y": 500, "direction": "right", "magnitude_in_pixels": 250},
-            ["scroll 640 400 320 0"],
+            ["scroll 640 400 250 0"],
         ),
         (
             "scroll",
             {"x": 500, "y": 500, "direction": "left", "magnitude_in_pixels": 250},
-            ["scroll 640 400 -320 0"],
+            ["scroll 640 400 -250 0"],
         ),
         (
             "scroll_document",
@@ -302,14 +325,27 @@ def test_scroll_at_without_coordinates_is_not_a_document_scroll():
 
 @pytest.mark.parametrize("action", ["scroll", "scroll_document"])
 def test_untargeted_scroll_keeps_the_document_center_default(action):
-    assert action_to_lines(action, {"direction": "down"}, width=1280, height=800) == ["scroll 640 400 0 240"]
+    assert action_to_lines(action, {"direction": "down"}, width=1280, height=800) == ["scroll 640 400 0 300"]
 
 
 @pytest.mark.parametrize("action", ["scroll", "scroll_at", "scroll_document"])
 def test_valid_scroll_target_uses_the_requested_point(action):
     assert action_to_lines(action, {"x": 100, "y": 200, "direction": "down"}, width=1280, height=800) == [
-        "scroll 128 160 0 240"
+        "scroll 128 160 0 300"
     ]
+
+
+@pytest.mark.parametrize("action", ["scroll", "scroll_at", "scroll_document"])
+def test_scroll_distance_uses_pixels_and_keeps_legacy_grid_units(action):
+    point = {"x": 100, "y": 200, "direction": "right"}
+    px = {**point, "magnitude_in_pixels": 250, "magnitude": 500}
+    assert action_to_lines(action, px, width=1280, height=800) == ["scroll 128 160 250 0"]
+    legacy = {**point, "magnitude": 500}
+    assert action_to_lines(action, legacy, width=1280, height=800) == ["scroll 128 160 640 0"]
+    for field in ("magnitude", "magnitude_in_pixels"):
+        for bad in (True, None, "300", 10**400, float("inf"), float("nan")):
+            lines = action_to_lines(action, {**point, field: bad}, width=1280, height=800)
+            assert len(lines) == 1 and lines[0].startswith('say "')
 
 
 def test_safety_decision_handling():
@@ -392,7 +428,7 @@ def test_computer_use_stream_refuses_bad_scroll_target_and_keeps_valid_scroll():
     refused = parse_line(chunks[0].strip(), width=1280, height=800)
     assert isinstance(refused, Command) and refused.verb == "say"
     assert "invalid scroll coordinates" in refused.args["text"]
-    assert chunks[1] == "scroll 128 160 0 240\n"
+    assert chunks[1] == "scroll 128 160 0 300\n"
 
 
 def test_computer_use_stream_sse_and_request_shape():
