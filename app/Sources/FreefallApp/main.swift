@@ -8,7 +8,7 @@ import SwiftUI
 // StarDive hosts one on-demand desktop surface and secondary utility windows.
 //
 //   StarDive.app                      normal launch
-//   FreefallApp --shot popover|onboarding|settings|history [--theme light|dark] [--frame-file PATH]
+//   FreefallApp --shot island|popover|onboarding|settings|privacy|history [--theme light|dark] [--frame-file PATH]
 //                                     render one window with sample data for screenshots
 //                                     (no brain connection, no microphone, no prompts)
 //   StarDive --self-test DIR          onboarding to the Demo model and a dry run with the
@@ -61,7 +61,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        if AppInstallLifecycle.prepareLaunch() == .terminateNow { return }
+        if AppInstallLifecycle.prepareLaunch(onMoveFailed: { [weak self] in self?.finishLaunch() }) == .terminateNow { return }
+        finishLaunch()
+    }
+
+    private func finishLaunch() {
         // Apps a crashed or killed run asked for their accessibility tree go back first.
         try? FileManager.default.createDirectory(at: UpdateController.profile, withIntermediateDirectories: true)
         SecureFieldMask.manualStateFile = UpdateController.profile.appendingPathComponent("manual-accessibility.json")
@@ -112,7 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // or without a key is offered the ChatGPT plan without opening Settings.
         // A provider the user never chose is the first model that works here
         // (ModelChoice.firstWorking); the slow checks finish before connecting.
-        if state.usesRaixis {
+        if state.usesRaixis || state.usesHostedJev {
             state.refreshRaixisAccount()
         }
         if !state.onboarded {
@@ -480,7 +484,7 @@ if let i = argv.firstIndex(of: "--render-catalog"), i + 1 < argv.count {
 } else if let i = argv.firstIndex(of: "--render-onboarding"), i + 1 < argv.count {
     exit(MainActor.assumeIsolated { OnboardingRender.run(to: argv[i + 1]) } ? 0 : 1)
 } else if let i = argv.firstIndex(of: "--shot"), i + 1 < argv.count {
-    Shots.run(name: argv[i + 1], argv: argv)
+    MainActor.assumeIsolated { Shots.run(name: argv[i + 1], argv: argv) }
 } else if let i = argv.firstIndex(of: "--self-test"), i + 1 < argv.count {
     SelfTest.run(outDir: argv[i + 1])
 } else {

@@ -278,13 +278,18 @@ pub fn run_with_output(
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
+    let desktop = verified
+        && !a.fake
+        && a.text.is_some()
+        && client_name.starts_with("stardive-windows/")
+        && std::env::var("STARDIVE_RESULT").as_deref() == Ok("1");
     cfg.mode = a.mode;
-    if a.mode == Mode::Drive {
-        if !verified || a.private.is_none() || a.fake || cfg.platform.as_deref() != Some("windows") {
-            return Err("foreground control requires an authorized private desktop session".into());
+    if a.mode == Mode::Drive || (a.mode == Mode::Background && a.private.is_none()) {
+        if !verified || a.fake || cfg.platform.as_deref() != Some("windows") || !a.yes || a.text.is_none() {
+            return Err("control requires an authorized desktop session".into());
         }
         // The Windows entry point obtains separate, native consent for this run.
-        cfg.drive_consent = true;
+        cfg.drive_consent = a.mode == Mode::Drive;
     }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -303,9 +308,19 @@ pub fn run_with_output(
             binding: hooks.target,
             name: name.clone(),
         };
+    } else if let Some(display) = backends.capture.selected_display() {
+        cfg.scope = CaptureScope::FullScreen { display };
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
+    if verified && cfg!(windows) && matches!(a.mode, Mode::Drive | Mode::DryRun) {
+        use crate::safety::PointerTolerance;
+        c.set_pointer_tolerance(match std::env::var("STARDIVE_POINTER_TOLERANCE").as_deref() {
+            Ok("sensitive") => PointerTolerance::Sensitive,
+            Ok("assistive") => PointerTolerance::Assistive,
+            _ => PointerTolerance::Standard,
+        });
+    }
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
@@ -331,6 +346,9 @@ pub fn run_with_output(
         recipients.extend(disclosure::brain_recipient(&a.brain));
         gate.check(&recipients, &mut output)?;
     }
+    if desktop {
+        println!("SD verified");
+    }
     let sent = c.capture_once().map_err(|e| {
         if a.text.is_some() {
             format!("{e} (initial capture, task text not sent)")
@@ -342,6 +360,9 @@ pub fn run_with_output(
         output(line);
     }
     if !sent {
+        if desktop {
+            return Err("desktop capture refused".into());
+        }
         // A refused first capture (Private-mode plan or guard) used to leave
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
@@ -355,6 +376,33 @@ pub fn run_with_output(
             let start = Instant::now();
             stay_connected(&mut c, Duration::from_secs(a.stay), || start.elapsed())
         }
+        Some(text)
+            if desktop
+                && matches!(text.as_str(), "Seed-Realtime" | "Raixis-Live")
+                && std::env::var("STARDIVE_LIVE").as_deref() == Ok("1") =>
+        {
+            c.start_seed_live(text)?;
+            let start = Instant::now();
+            let mut last = start;
+            while start.elapsed() < Duration::from_secs(300) {
+                c.poll_user()?;
+                if c.stopped() {
+                    break;
+                }
+                let count = c.results.len();
+                c.pump(Duration::from_millis(40))?;
+                if c.stopped() {
+                    break;
+                }
+                if count != c.results.len() || last.elapsed() >= Duration::from_millis(300) {
+                    if !c.capture_once()? {
+                        return Err("desktop capture refused".into());
+                    }
+                    last = Instant::now();
+                }
+            }
+            c.stop_seed_live()
+        }
         Some(text) => {
             c.send_text(text)?;
             let start = Instant::now();
@@ -364,6 +412,26 @@ pub fn run_with_output(
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
+    if desktop {
+        // Separate from all free-form diagnostic, model and service strings.
+        for result in &c.results {
+            println!("SD {}", if result.ok { "accepted" } else { "refused" });
+        }
+        let state = if c.stopped() {
+            "escape"
+        } else if c.capture_blocked() {
+            "capture"
+        } else {
+            match outcome.as_ref() {
+                Ok(()) => "done",
+                Err(e) if e.starts_with("timed out before") => "timeout",
+                Err(e) if e.ends_with("(capture refresh, task text already sent)") => "capture",
+                Err(e) if e == "task stopped" => "task_stopped",
+                Err(_) => "connection",
+            }
+        };
+        println!("SD terminal {state}");
+    }
     for r in &c.results {
         output(format!(
             "{} ok={} {}",
@@ -412,6 +480,31 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
         .collect()
 }
 
+// Let the window paint after posted input, then check again for delayed UI.
+// Coalesce rapid commands and leave the ordinary one-second heartbeat intact.
+#[derive(Default)]
+struct PaintChecks {
+    next: Option<Duration>,
+    follow_up: bool,
+}
+
+impl PaintChecks {
+    fn posted(&mut self, now: Duration) {
+        let soon = now + Duration::from_millis(80);
+        self.next = Some(self.next.map_or(soon, |pending| pending.min(soon)));
+        self.follow_up = true;
+    }
+
+    fn due(&mut self, now: Duration) -> bool {
+        if !self.next.is_some_and(|at| now >= at) {
+            return false;
+        }
+        self.next = self.follow_up.then_some(now + Duration::from_millis(280));
+        self.follow_up = false;
+        true
+    }
+}
+
 /// Answer the brain until the task ends. `Ok` when it is done or the user
 /// pressed Esc twice (their own stop, reported as a line); an error when the
 /// brain stopped it or `budget` ran out. Polls take the remaining budget, so a
@@ -422,6 +515,10 @@ fn wait_for_task<T: Transport>(
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
+    let mut paint = PaintChecks::default();
+    let observe_input = c.cfg.owner_token.is_some()
+        && c.cfg.client_name.starts_with("stardive-windows/")
+        && !c.cfg.mode.posts_nothing();
     loop {
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
@@ -431,6 +528,7 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
+        let before = c.results.len();
         let event = c.pump(remaining.min(Duration::from_millis(100)))?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
@@ -452,9 +550,24 @@ fn wait_for_task<T: Transport>(
         if now >= budget {
             break;
         }
-        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+        if observe_input
+            && c.results[before..].iter().any(|result| {
+                result.ok
+                    && result
+                        .observed
+                        .as_ref()
+                        .and_then(|v| v["via"].as_str())
+                        .is_some_and(|via| via != "noop")
+            })
+        {
+            paint.posted(now);
+        }
+        if paint.due(now) || now.saturating_sub(last_frame) >= Duration::from_secs(1) {
             c.capture_once()
                 .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
+            if c.capture_blocked() {
+                return Err("desktop capture refused".into());
+            }
             last_frame = elapsed();
         }
     }
@@ -928,6 +1041,24 @@ mod tests {
                 assert_eq!(error, "unknown display (capture refresh, task text already sent)");
             }
         }
+    }
+
+    #[test]
+    fn input_refresh_is_bounded_and_coalesces_bursts() {
+        let mut paint = PaintChecks::default();
+        let ms = Duration::from_millis;
+        assert!(!paint.due(ms(0)));
+        paint.posted(ms(10));
+        paint.posted(ms(50));
+        assert!(!paint.due(ms(89)));
+        assert!(paint.due(ms(90)));
+        assert!(!paint.due(ms(369)));
+        assert!(paint.due(ms(370)));
+        assert!(!paint.due(ms(1000)));
+        paint.posted(ms(1100));
+        assert!(paint.due(ms(1180)));
+        paint.posted(ms(1190));
+        assert!(paint.due(ms(1270)));
     }
 
     #[test]

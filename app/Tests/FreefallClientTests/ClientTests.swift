@@ -9,11 +9,30 @@ import Testing
 
 /// Everything here is offline: no screen capture, no microphone, no posted events.
 @Suite struct ClientTests {
+    @Test func seedDrivePostsEdgeClicksAndReportsTheirExactPoints() throws {
+        let map = Mapping(shotW: 500, shotH: 300,
+                          display: DisplayGeometry(id: 2, x: -1000, y: -600, widthPt: 1000, heightPt: 600, scale: 2))
+        let session = ClientSession(config: SessionConfig())
+        let wire = WireCommand(cmdID: "c1", line: "click 0 299", frameSeq: 1, mode: "drive")
+        for cmd: Command in [.click(x: 0, y: 299, button: .left, count: 1), .double(x: 0, y: 299)] {
+            let poster = RecordingPoster()
+            let ex = Executor(mode: .drive, poster: poster)
+            let result = ex.execute(cmd, mapping: map, directPixels: true, commandID: wire.cmd_id)
+            let data = try JSONEncoder().encode(session.commandResult(wire, result))
+            let sent = try JSONDecoder().decode(CommandResult.self, from: data)
+            #expect(sent.ok)
+            #expect(sent.observed == .object(["via": .string("hid-events"),
+                                           "screen_x": .string("-999.0"), "screen_y": .string("-1.0")]))
+            #expect(poster.log.allSatisfy { $0.1 == .system && $0.0.x == -999 && $0.0.y == -1 })
+            #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == (cmd.verb == "double" ? 2 : 1))
+        }
+    }
+
     // MARK: Self-test session switches
 
     @Test func sessionsCaptureAndTapByDefaultAndBlankFramesHoldNoPixels() throws {
         let cfg = SessionConfig()
-        #expect(cfg.captureEnabled && cfg.inputTap && !cfg.blankFrames && cfg.flyToTargets)
+        #expect(cfg.captureEnabled && cfg.inputTap && !cfg.blankFrames && cfg.previewTargets)
         #expect(!cfg.speakLive && cfg.speech == nil)  // spoken replies are opt-in
         #expect(!ClientSession(config: cfg).speakLive)
         let jpeg = try #require(ClientSession.grayJPEG(width: 64, height: 40))
@@ -562,6 +581,14 @@ import Testing
         s.inFlight = cmd
         s.finish(cmd, out)
         #expect(logged.contains("cmd c1: Blocked by Slack"))
+
+        var config = SessionConfig()
+        config.capture.includeOwnWindows = true
+        let overlay = OverlayController()
+        let shared = ClientSession(config: config, overlay: overlay)
+        shared.inFlight = cmd
+        shared.finish(cmd, out)
+        #expect(overlay.model.labelText == "Blocked by another app")
     }
 
     @Test func keychainInsertOnlyWhenMissing() {
@@ -881,23 +908,6 @@ import Testing
 
     // MARK: Overlay math
 
-    @Test func flightArcsUpAndLandsOnTarget() {
-        let s = CGPoint(x: 100, y: 500), t = CGPoint(x: 700, y: 500)
-        let f = Flight.plan(from: s, to: t, at: 0)
-        #expect(f.control.y < 500)  // over, never under
-        #expect(f.duration >= 0.55 && f.duration <= 1.2)
-        let end = f.pose(at: f.duration)
-        #expect(abs(end.point.x - 700) < 0.01 && abs(end.point.y - 500) < 0.01)
-        let mid = f.pose(at: f.duration / 2)
-        #expect(mid.point.y < 500)
-        #expect(abs(mid.scale - 1.12) < 0.01)
-        #expect(abs(mid.tilt) <= Theme.Buddy.maxTilt)
-        #expect(!f.trail(at: f.duration / 2).isEmpty)
-        #expect(f.trail(at: f.duration + 0.1).isEmpty)
-        // also arcs up when flying right-to-left
-        #expect(Flight.plan(from: t, to: s, at: 0).control.y < 500)
-    }
-
     @Test func labelsMapToBuddyStates() {
         #expect(BuddyState(label: "Listening") == .listening)
         #expect(BuddyState(label: "Waiting for you") == .waiting)
@@ -1033,6 +1043,38 @@ import Testing
 
     // MARK: Regression tests for axType duplicate insertion
 
+    @Test func onlyUnavailableTextInputFallsBackToProcessKeys() {
+        for writable in [false, true] {
+            let poster = RecordingPoster()
+            let ex = Executor(mode: .background, poster: poster)
+            ex.lastPID = 2147483647
+            ex.axTypeSettleTimeout = 0
+            var attempts = 0
+            let field = Executor.AXTextField(readValue: { "" }, isSettable: { _ in writable },
+                                            set: { _, _ in attempts += 1; return true })
+            let out = ex.typeIntoElement("苹果", pid: 2147483647, mapping: nil, focus: { true },
+                                         axInsert: { ex.axType("苹果", field: field, planned: []) },
+                                         clickCenter: { Issue.record("unexpected click"); return Executor.axFocusFailed })
+            if writable {
+                #expect(out.error == "insertion_unverified" && attempts == 1 && poster.log.isEmpty)
+            } else {
+                #expect(out.ok && out.via == "pid-events" && attempts == 0)
+                #expect(poster.log.compactMap { $0.0.text } == ["苹果"])
+                #expect(poster.log.allSatisfy { $0.1 == .process(2147483647) })
+            }
+        }
+    }
+
+    @Test func valueOnlyEditorKeepsTheCaretAndSelectionForKeyFallback() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        var field = Executor.AXTextField(readValue: { "前后" }, isSettable: { $0 == kAXValueAttribute },
+                                         set: { _, _ in Issue.record("unexpected append"); return false })
+        for range in [NSRange(location: 1, length: 0), NSRange(location: 1, length: 1)] {
+            field.readRange = { range }
+            #expect(ex.axType("中", field: field, planned: []) == nil)
+        }
+    }
+
     @Test func axTypeWaitsForAsyncChromiumSelectedTextInsteadOfDuplicating() {
         // Electron/Chromium `contenteditable` starts with `"\n"` and applies
         // `kAXSelectedTextAttribute` asynchronously across renderer IPC.
@@ -1138,15 +1180,15 @@ import Testing
         #expect(secureOut?.observed["value"] == nil)
         #expect(secureSets == 1)
 
-        // Genuine AX no-op still returns nil so pid-events fallback remains available.
+        // A delayed success and an ignored write look identical at the deadline.
         var noopSets = 0
         let noopField = Executor.AXTextField(
             readValue: { "" },
             isSettable: { $0 == kAXSelectedTextAttribute || $0 == kAXValueAttribute },
             set: { _, _ in noopSets += 1; return true }
         )
-        #expect(ex.axType("hello", field: noopField, planned: []) == nil)
-        #expect(noopSets == 2)
+        #expect(ex.axType("hello", field: noopField, planned: [])?.error == "insertion_unverified")
+        #expect(noopSets == 1)
     }
 
     @Test func axTypeRequiresCountIncreaseWhenAppendingDuplicateTextViaAXValue() {
@@ -1161,7 +1203,7 @@ import Testing
             isSettable: { $0 == kAXValueAttribute },
             set: { _, _ in changed = true; return true }
         )
-        #expect(ex.axType("hello", field: field, planned: []) == nil)
+        #expect(ex.axType("hello", field: field, planned: [])?.error == "insertion_unverified")
 
         // When it truly appends a second "hello", accept it.
         var appended = false
