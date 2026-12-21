@@ -147,8 +147,12 @@ public enum LiveProviders {
     public static let doubao = BrainLaunch.spec(provider: "Doubao", model: "")
 
     public static func isDoubao(_ spec: String?) -> Bool {
-        guard let s = spec?.trimmingCharacters(in: .whitespacesAndNewlines), s.hasPrefix("ark:") else { return false }
-        let model = String(s.dropFirst(4))
+        guard let s = spec?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let colon = s.firstIndex(of: ":") else { return false }
+        let vendor = s[..<colon].lowercased()
+        guard vendor == "ark" || vendor == "raixis" else { return false }
+        let model = String(s[s.index(after: colon)...])
+        guard !model.isEmpty else { return false }
         return s == doubao || model.hasPrefix("coze-") || model.hasPrefix("doubao-seed-") || model.hasPrefix("ep-")
     }
 
@@ -482,6 +486,7 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     /// ts). The brain counts a frame captured after a command's `at` as
     /// showing it, even when the frame arrives before the acknowledgement.
     public var captured: Double?
+    public var mapping_floor: UInt32? = nil
     public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?, region: [Double]? = nil,
                 windows: Int? = nil, captured: Double? = nil) {
         self.seq = seq
@@ -513,6 +518,7 @@ public struct GuidePoints: Codable, Equatable, Sendable {
 }
 
 public struct SessionCreated: Codable, Equatable, Sendable {
+    public var display_segments: Bool? = nil
     public var discard_audio: Bool? = nil
     public var guide_points: Bool? = nil
     public var routines: Bool? = nil
@@ -586,6 +592,8 @@ public struct WireCommand: Codable, Equatable, Sendable {
     /// refuse with `ax_focus_failed` rather than click or type at the
     /// element's centre when AX focus fails.
     public var ax_only: Bool?
+    /// Require this specific click's text element, never the current keyboard destination alone.
+    public var after_click: String?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
                 axOnly: Bool? = nil) {
         self.cmd_id = cmdID
@@ -614,7 +622,7 @@ public struct SafetyEvent: Codable, Equatable, Sendable {
     public var outcome: String?
     public var reason: String?
     /// `computer.safety.started` for a line that acts at a point: where, in
-    /// pixels of frame `frame_seq`. Feedback only (the overlay flies there).
+    /// pixels of frame `frame_seq`. Feedback only (static overlay marker).
     public var target: WireCommand.Target?
     public var frame_seq: UInt32?
     /// A second `computer.safety.finished` for a line that showed a target
@@ -744,7 +752,7 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
 }
 
 public enum StarDive {
-    public static let version = "0.0.3"
+    public static let version = "0.0.12"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.

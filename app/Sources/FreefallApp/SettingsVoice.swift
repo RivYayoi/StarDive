@@ -14,6 +14,25 @@ extension SettingsView {
         return tr(Locale(identifier: "zh-Hans").localizedString(forLanguageCode: state.voiceLanguage) ?? name, name)
     }
 
+    @ViewBuilder private var jevGateway: some View {
+        PreferenceRow(RaixisAccount.testGateway ? tr("JEV · 锐识测试网关", "JEV · Raixis test gateway")
+                      : tr("JEV 判断与定位", "JEV decisions and targeting")) {
+            if state.raixisStatus == .signingIn {
+                Button(tr("取消登录", "Cancel sign-in")) { state.cancelRaixisSignIn() }
+            } else if state.usesHostedJev {
+                Text(tr("锐识网关", "Raixis gateway")).foregroundStyle(P.accent)
+                Button(tr("退出账号", "Sign out")) { state.signOutRaixis() }
+            } else if state.raixisStatus.isSignedIn {
+                Text(tr("网关尚未启用", "Gateway unavailable")).foregroundStyle(P.hold)
+                Button(tr("刷新", "Refresh")) { state.refreshRaixisAccount(showError: true) }
+            } else {
+                Button(tr("登录锐识网关", "Sign in to Raixis")) { state.signInRaixis(forJev: true) }
+            }
+        }
+        .disabled(state.live || state.listening || state.current != nil || state.raixisSigningOut)
+        if case .failed(let error) = state.raixisStatus { PreferenceHint(error, color: P.hold) }
+    }
+
     @ViewBuilder var voice: some View {
         PreferenceGroup(tr("声音输入", "Audio input"), icon: "mic") {
             PreferenceRow(tr("麦克风", "Microphone")) {
@@ -57,45 +76,55 @@ extension SettingsView {
                                   "\(m.name) below takes precedence and keeps Live off even if you turn this switch off."))
             }
         }
-        if LiveProviders.isDoubao(state.providerSpec) || (!state.usesArk && state.provider != "Demo") {
+        if LiveProviders.isDoubao(state.providerSpec) || (!state.usesSeedModel && state.provider != "Demo") {
+            let clips = state.usesSeedModel
             let ark = state.usesArk
             let stream = state.selectedLiveProvider
-            PreferenceGroup(ark ? tr("豆包连续语音", "Doubao Live") : tr("连续语音", "Live voice"), icon: "waveform.and.mic") {
-                if ark {
-                    PreferenceRow(tr("传输方式", "Delivery")) {
-                        SetupSegments(label: tr("传输方式", "Delivery"),
-                                      options: [(false, tr("方舟按句", "Ark clips")), (true, tr("豆包实时音视频", "Doubao Live A/V"))],
-                                      selection: Binding(get: { state.seedRealtime }, set: { enabled in
-                                          state.seedRealtime = enabled
-                                          state.brainSettingsChanged()
-                                      })).frame(width: 278)
+            PreferenceGroup(clips ? tr("豆包连续语音", "Doubao Live") : tr("连续语音", "Live voice"), icon: "waveform.and.mic") {
+                if state.usesRaixis {
+                    PreferenceRow(tr("连续语音引擎", "Hands-free voice")) {
+                        StatusTag(text: tr("星图锐识 · 豆包 Seed", "Raixis · Doubao Seed"), color: P.accent, symbol: "waveform")
                     }
-                    .disabled(state.listening || state.current != nil || state.status == .connecting)
-                    if state.seedRealtime {
-                        PreferenceHint(tr("在「模型与服务 → API 密钥 → 密钥归属」选择「豆包语音（Seed-Realtime）」，单独保存语音密钥。",
-                                          "In Models → API keys → Key for, select Doubao Voice (Seed-Realtime) and save its separate key."))
+                    PreferenceHint(tr("唤起小岛时自动开启连续语音，停顿后按句发给星图锐识。点停止或连按两次 Esc 关麦，回复由本机朗读。",
+                                      "Summoning the island starts hands-free voice and sends clips to Raixis on pause. Stop or press Esc twice to mute. Replies use the system voice."))
+                } else {
+                    if ark {
+                        PreferenceRow(tr("传输方式", "Delivery")) {
+                            SetupSegments(label: tr("传输方式", "Delivery"),
+                                          options: [(false, tr("方舟按句", "Ark clips")), (true, tr("豆包实时音视频", "Doubao Live A/V"))],
+                                          selection: Binding(get: { state.seedRealtime }, set: { enabled in
+                                              state.seedRealtime = enabled
+                                              state.brainSettingsChanged()
+                                          })).frame(width: 278)
+                        }
+                        .disabled(state.listening || state.current != nil || state.status == .connecting)
+                        if state.seedRealtime {
+                            jevGateway
+                            PreferenceHint(tr("在「模型与服务 → API 密钥 → 密钥归属」选择「豆包语音（Seed-Realtime）」，单独保存语音密钥。",
+                                              "In Models → API keys → Key for, select Doubao Voice (Seed-Realtime) and save its separate key."))
+                        }
                     }
+                    PreferenceSwitch(tr("唤起小岛时自动开启连续语音", "Start hands-free voice when summoned"),
+                                     ark && state.seedRealtime ? state.seedRealtimeNote
+                                      : clips ? tr("停顿后按句发给火山方舟。点停止或连按两次 Esc 关麦。", "Sends clips to Ark on pause. Stop or press Esc twice to mute.")
+                                      : tr("向 \(stream) 实时传输声音。点停止或连按两次 Esc 关麦。", "Streams audio to \(stream). Stop or press Esc twice to mute."),
+                                     Binding(get: { clips ? state.doubaoLive : state.realtimeOnWake == stream }, set: {
+                                         if clips {
+                                             state.doubaoLive = $0
+                                             state.brainSettingsChanged()
+                                         } else {
+                                             state.realtimeOnWake = $0 ? stream : nil
+                                         }
+                                     }))
+                    .disabled(state.live || state.wantsLive || state.listening || state.current != nil
+                              || state.voiceKeptLocal || state.voiceStaysLocal || state.status == .connecting)
                 }
-                PreferenceSwitch(tr("唤起小岛时自动开启连续语音", "Start hands-free voice when summoned"),
-                                 ark && state.seedRealtime ? state.seedRealtimeNote
-                                  : ark ? tr("停顿后按句发给火山方舟。点停止或连按两次 Esc 关麦。", "Sends clips to Ark on pause. Stop or press Esc twice to mute.")
-                                  : tr("向 \(stream) 实时传输声音。点停止或连按两次 Esc 关麦。", "Streams audio to \(stream). Stop or press Esc twice to mute."),
-                                 Binding(get: { ark ? state.doubaoLive : state.realtimeOnWake == stream }, set: {
-                                     if ark {
-                                         state.doubaoLive = $0
-                                         state.brainSettingsChanged()
-                                     } else {
-                                         state.realtimeOnWake = $0 ? stream : nil
-                                     }
-                                 }))
-                .disabled(state.live || state.wantsLive || state.listening || state.current != nil
-                          || state.voiceKeptLocal || state.voiceStaysLocal || state.status == .connecting)
                 if state.voiceKeptLocal || state.voiceStaysLocal {
                     PreferenceHint(tr("当前使用本机转写，连续语音已关闭。",
                                       "Live is unavailable while transcription stays on this Mac."))
-                } else if state.status == .connecting {
+                } else if !state.usesRaixis && state.status == .connecting {
                     PreferenceHint(tr("连接完成后可更改此项。", "Wait for the connection to finish before changing this setting."))
-                } else if state.live || state.wantsLive || state.listening || state.current != nil {
+                } else if !state.usesRaixis && (state.live || state.wantsLive || state.listening || state.current != nil) {
                     PreferenceHint(tr("停止收音并结束当前任务后可更改此项。", "Stop listening and finish the current task to change this setting."))
                 }
             }

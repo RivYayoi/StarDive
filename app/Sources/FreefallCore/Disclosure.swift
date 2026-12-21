@@ -20,6 +20,8 @@ public enum Disclosure {
         case "bailian", "dashscope", "qwen", "qwen-omni": return "Alibaba Cloud"
         case "seed-realtime": return seedRealtimeRecipient
         case "ark": return "Volcengine Ark (Doubao)"
+        case "raixis": return "Raixis (Doubao Seed)"
+        case "raixis-jev": return "Raixis (Jev)"
         case "vercel": return "Vercel"
         case "groq": return "Groq"  // speech-to-text
         case "jev", "typesafe": return "TypeSafe"  // the Jev safety check
