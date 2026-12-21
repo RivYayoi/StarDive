@@ -122,6 +122,8 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
+    /// Brain messages read for keepalive, in wire order, until consent is granted.
+    pending: VecDeque<String>,
     b: Backends,
     started: Instant,
     ids: u64,
@@ -160,6 +162,7 @@ impl<T: Transport> Client<T> {
         Client {
             cfg,
             t,
+            pending: VecDeque::new(),
             b,
             started: Instant::now(),
             ids: 0,
@@ -441,12 +444,77 @@ impl<T: Transport> Client<T> {
         )
     }
 
+    /// Reading the WebSocket answers pings. Borrow just the transport while
+    /// the terminal blocks, never the OS backends or the command dispatcher.
+    pub(crate) fn during_consent(&mut self, ask: impl FnOnce(&dyn Fn()) -> Result<(), String>) -> Result<(), String>
+    where
+        T: Send,
+    {
+        let (transport, pending) = (&mut self.t, &mut self.pending);
+        std::thread::scope(|scope| {
+            // Send once when the question opens. Dropping the sender ends
+            // the wait even when no question was needed or it unwinds.
+            let (prompt, waiting) = std::sync::mpsc::channel::<()>();
+            let reader = std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    // Even without a prompt, check for an already buffered
+                    // close before the first frame, without an idle poll.
+                    let mut timeout = if waiting.recv().is_ok() {
+                        Duration::from_millis(50)
+                    } else {
+                        Duration::ZERO
+                    };
+                    // Normally just the initial label. Bound both bytes and
+                    // message count even if the question stays open indefinitely.
+                    let mut remaining = 1024 * 1024;
+                    let mut ignored = 0;
+                    loop {
+                        match transport.recv(timeout)? {
+                            Some(Incoming::Closed) => return Err(closed(transport.close_reason())),
+                            Some(Incoming::Text(text)) => {
+                                if pending.len() >= 64 || text.len() > remaining {
+                                    return Err("too much data while waiting for consent".into());
+                                }
+                                remaining -= text.len();
+                                pending.push_back(text);
+                            }
+                            // Only buffered data remains after the decision. A label
+                            // can precede a close. Bound unused audio during this drain.
+                            Some(Incoming::Binary(_)) if timeout.is_zero() => {
+                                ignored += 1;
+                                if ignored > 64 {
+                                    return Err("too much data while waiting for consent".into());
+                                }
+                            }
+                            None if timeout.is_zero() => return Ok(()),
+                            Some(Incoming::Binary(_)) | None => {}
+                        }
+                        if !timeout.is_zero()
+                            && matches!(waiting.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected))
+                        {
+                            timeout = Duration::ZERO;
+                        }
+                    }
+                })
+                .map_err(|e| format!("cannot start consent reader: {e}"))?;
+            let decision = ask(&|| {
+                let _ = prompt.send(());
+            });
+            drop(prompt);
+            decision.and(reader.join().expect("consent reader panicked"))
+        })
+    }
+
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
-        let text = match self.t.recv(timeout)? {
+        let incoming = match self.pending.pop_front() {
+            Some(text) => Some(Incoming::Text(text)),
+            None => self.t.recv(timeout)?,
+        };
+        let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
@@ -861,6 +929,33 @@ impl<T: Transport> Drop for Client<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_close_behind_a_queued_label_still_prevents_capture() {
+        for ask in [true, false] {
+            let (wire, mut peer) = crate::transport::mem_pair();
+            let (backends, handles) = crate::fakes::backends(None);
+            let mut client = Client::new(ClientConfig::new("fixture"), wire, backends);
+            peer.send_text(encode(
+                ev::LABEL_UPDATED,
+                Some("s"),
+                0.0,
+                1,
+                &json!({"label":"Listening"}),
+            ))
+            .unwrap();
+            drop(peer);
+            let outcome = client.during_consent(|prompt| {
+                if ask {
+                    prompt();
+                }
+                Ok(())
+            });
+            assert_eq!(outcome.unwrap_err(), "brain closed the session");
+            assert!(client.labels.is_empty());
+            assert_eq!(*handles.grabs.borrow(), 0);
+        }
+    }
 
     #[test]
     fn a_refusal_hint_needs_one_unambiguous_input_family() {
