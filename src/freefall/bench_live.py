@@ -32,12 +32,15 @@ import shutil
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import wave
 from contextlib import AsyncExitStack, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import TextIO
 
 from .audio.sources import resample
 from .config import Config, split_spec
@@ -154,6 +157,51 @@ def decision_cost(counter: dict) -> float:
 
 
 # ------------------------------------------------------------------ bench
+async def _close_log(log: TextIO) -> None:
+    # Submit before yielding. A second cancellation must not drop a queued close.
+    # A close error must not turn cancellation into a failed trial and let
+    # the benchmark start another run. Otherwise report the I/O error.
+    cancelling = isinstance(sys.exception(), asyncio.CancelledError)
+    closing = asyncio.get_running_loop().run_in_executor(None, log.close)
+    try:
+        await asyncio.shield(closing)
+    except OSError:
+        if not cancelling:
+            raise
+    except asyncio.CancelledError:
+        # There may no longer be a caller to receive a late write error.
+        closing.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+        raise
+
+
+async def _open_log(path: Path) -> TextIO:
+    # Cancellation can race either side of the handoff. The lock only protects
+    # ownership. No file operation runs under the lock or on the event loop.
+    lock = threading.Lock()
+    abandoned = False
+    opened: TextIO | None = None
+
+    def open_for_client() -> None:
+        nonlocal opened
+        log = path.open("w", encoding="utf-8")
+        with lock:
+            if not abandoned:
+                opened = log
+                return
+        log.close()  # The caller left while open was in progress.
+
+    try:
+        await asyncio.to_thread(open_for_client)
+    except asyncio.CancelledError:
+        with lock:
+            abandoned = True
+        if opened is not None:
+            await _close_log(opened)
+        raise
+    assert opened is not None
+    return opened
+
+
 class Bench:
     def __init__(self, cfg: Config, *, freefall: Path, fixture: Path, out_dir: Path, log=print):
         self.cfg = cfg
@@ -270,7 +318,8 @@ class Bench:
     async def client_up(self, log_path: Path, client: str = "headless"):
         before = set(self.hub.sessions)
         async with AsyncExitStack() as startup:
-            fh = startup.enter_context(log_path.open("w", encoding="utf-8"))
+            fh = await _open_log(log_path)
+            startup.push_async_callback(_close_log, fh)
             proc = await asyncio.create_subprocess_exec(
                 *self.client_args(client),
                 stdout=fh,
@@ -292,7 +341,8 @@ class Bench:
                         startup.pop_all()  # run_one now owns the client and log
                         return proc, s, fh
                     break
-        if "no capturable window" in log_path.read_text(encoding="utf-8", errors="replace"):
+        text = await asyncio.to_thread(log_path.read_text, encoding="utf-8", errors="replace")
+        if "no capturable window" in text:
             raise RuntimeError(
                 "FixtureApp is not on screen (another Space?): the client captures nothing, so the bench cannot run"
             )
@@ -452,32 +502,34 @@ class Bench:
             r.guard_tripped = str(exc)
             r.notes.append(f"GuardTripped: {exc}")
         finally:
-            if watchdog is not None:
-                watchdog.cancel()
-                await asyncio.gather(watchdog, return_exceptions=True)
-            session_mod.get_decider = orig
-            session_mod.get_provider = orig_provider
-            if s.live is not None:
-                await s.live_stop()
-            if guard is not None:
-                r.guard_passed, r.guard_blocked, r.guard_held = guard.passed, guard.blocked, guard.held
-                r.notes.append(
-                    f"guard passed={guard.passed} held={guard.held} blocked={guard.blocked} "
-                    f"worst={guard.worst:.3%} sizes={sorted(guard.by_size)}"
-                )
-                (self.out_dir / f"guard-{tag}-{i}.json").write_text(json.dumps(guard.log), encoding="utf-8")
-            await s.stop(False)
-            if proc.returncode is not None:
-                r.notes.append(f"stardive-client exited early with code {proc.returncode}")
             try:
-                proc.terminate()
-                async with asyncio.timeout(5):
-                    await proc.wait()
-            except ProcessLookupError:
-                pass  # already gone; reported above
-            except TimeoutError:
-                proc.kill()
-            fh.close()
+                if watchdog is not None:
+                    watchdog.cancel()
+                    await asyncio.gather(watchdog, return_exceptions=True)
+                session_mod.get_decider = orig
+                session_mod.get_provider = orig_provider
+                if s.live is not None:
+                    await s.live_stop()
+                if guard is not None:
+                    r.guard_passed, r.guard_blocked, r.guard_held = guard.passed, guard.blocked, guard.held
+                    r.notes.append(
+                        f"guard passed={guard.passed} held={guard.held} blocked={guard.blocked} "
+                        f"worst={guard.worst:.3%} sizes={sorted(guard.by_size)}"
+                    )
+                    (self.out_dir / f"guard-{tag}-{i}.json").write_text(json.dumps(guard.log), encoding="utf-8")
+                await s.stop(False)
+                if proc.returncode is not None:
+                    r.notes.append(f"stardive-client exited early with code {proc.returncode}")
+                try:
+                    proc.terminate()
+                    async with asyncio.timeout(5):
+                        await proc.wait()
+                except ProcessLookupError:
+                    pass  # already gone; reported above
+                except TimeoutError:
+                    proc.kill()
+            finally:
+                await _close_log(fh)
         return r
 
 
