@@ -83,9 +83,9 @@ extension SettingsView {
             PreferenceGroup(clips ? tr("豆包连续语音", "Doubao Live") : tr("连续语音", "Live voice"), icon: "waveform.and.mic") {
                 if state.usesRaixis {
                     PreferenceRow(tr("连续语音引擎", "Hands-free voice")) {
-                        StatusTag(text: tr("星图锐识 · 豆包 Seed", "Raixis · Doubao Seed"), color: P.accent, symbol: "waveform")
+                        StatusTag(text: state.hostedVoice ? tr("星图锐识 · 实时音视频", "Raixis · Live A/V") : tr("星图锐识 · 豆包 Seed", "Raixis · Doubao Seed"), color: P.accent, symbol: "waveform")
                     }
-                    PreferenceHint(tr("唤起小岛时自动开启连续语音，停顿后按句发给星图锐识。点「停止监听」或连按两次 Esc 关麦，回复由本机朗读。",
+                    PreferenceHint(state.hostedVoice ? state.seedRealtimeNote : tr("唤起小岛时自动开启连续语音，停顿后按句发给星图锐识。点「停止监听」或连按两次 Esc 关麦，回复由本机朗读。",
                                       "Summoning the island starts hands-free voice and sends clips to Raixis on pause. Choose Stop Listening or press Esc twice to mute. Replies use the system voice."))
                 } else {
                     if ark {

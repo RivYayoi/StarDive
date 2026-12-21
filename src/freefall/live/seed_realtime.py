@@ -17,7 +17,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Sequence
 import certifi
 from PIL import Image
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from ..audio.utterance import clean_transcript
 from ..audio.vad import EnergyVAD
@@ -328,20 +328,24 @@ class SeedRealtimeBackend:
     guard_retries = True
     frame_allowed: Callable[[Frame], bool] | None = None
 
-    def __init__(self, model: str = _MODEL, *, api_key: str | None):
+    def __init__(self, model: str = _MODEL, *, api_key: str | None, hosted_session: str | None = None):
         if model != _MODEL:
             raise ProviderError("unsupported Seed-Realtime model")
-        if not api_key or not api_key.strip():
+        if not hosted_session and (not api_key or not api_key.strip()):
             raise ProviderError("missing SEED_REALTIME_API_KEY")
         self.model = model
-        self.name = f"seed-realtime:{model}"
-        self._key = api_key.strip()
+        self.name = f"raixis-realtime:{model}" if hosted_session else f"seed-realtime:{model}"
+        self._hosted_session = hosted_session
+        self.terminal_error = None
+        self._key = (api_key or "").strip()
         self._ws: ClientConnection | None = None
         self._read_lock = asyncio.Lock()
         self._closed_ack = False
         self._pcm = bytearray()
         self._next = 0.0
         self._replies = _Replies()
+        if hosted_session:
+            self.require_user_turns()
         self._onset = _SpeechOnset()
         self.playing: Callable[[], bool] | None = None
         self.classify_interruption: Callable[[str], Awaitable[str]] | None = None
@@ -403,7 +407,20 @@ class SeedRealtimeBackend:
                 self.observe(kind)
 
     async def _receive(self, ws: ClientConnection) -> dict:
-        event = json.loads(await ws.recv())
+        try:
+            event = json.loads(await ws.recv())
+        except ConnectionClosed as exc:
+            if self._hosted_session and exc.rcvd:
+                self.terminal_error = {
+                    4400: "锐识实时语音请求无效",
+                    # An open socket may outlive its bearer. Reconnect once with a fresh token.
+                    4401: None if self._ws is ws else "锐识登录已过期，请重新登录",
+                    4402: "锐识积分不足，请充值后恢复监听",
+                    4403: "锐识实时语音未开通",
+                    4429: "锐识实时语音连接过多",
+                    4510: "锐识实时语音服务拒绝了请求",
+                }.get(exc.rcvd.code)
+            raise
         if not isinstance(event, dict):
             raise ValueError("invalid Seed-Realtime message")
         kind = _string(event, "type")
@@ -432,14 +449,24 @@ class SeedRealtimeBackend:
             # The vendor's Python, Go and Web demos put extension next to session.
             "extension": {"video": {"frame_format": "JPEG", "frame_rate": int(self.max_fps)}},
         }
+        url = _URL
+        headers = {"X-Api-Key": self._key}
+        if self._hosted_session:
+            from .. import raixis_auth
+
+            url = raixis_auth.api_base().replace("http", "ws", 1) + "/api/seeddive/v1/realtime"
+            token = await asyncio.to_thread(raixis_auth.get_access_token)
+            if not token:
+                raise ProviderError("请先登录锐识账号")
+            headers = {"Authorization": f"Bearer {token}", "X-SeedDive-Session-Id": self._hosted_session}
         ws = None
         try:
             async with asyncio.timeout(10):
                 ws = await _Connect(
-                    _URL,
-                    additional_headers={"X-Api-Key": self._key},
-                    ssl=ssl.create_default_context(cafile=certifi.where()),
-                    proxy=ws_proxy(_URL),
+                    url,
+                    additional_headers=headers,
+                    ssl=ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss:") else None,
+                    proxy=ws_proxy(url),
                     close_timeout=2,
                 )
                 await ws.send(json.dumps(payload))
@@ -454,6 +481,8 @@ class SeedRealtimeBackend:
                         break
         except InvalidStatus as exc:
             code = exc.response.status_code
+            if self._hosted_session and code in (401, 403):
+                raise ProviderError("请检查锐识账号登录和实时语音权限") from None
             if code in (401, 403):
                 raise ProviderError("Check your Doubao Voice API key and Seed-Realtime access") from None
             raise ProviderError(f"Seed-Realtime connection refused (HTTP {code})") from None
@@ -461,7 +490,7 @@ class SeedRealtimeBackend:
             raise ProviderError("Seed-Realtime connection timed out") from None
         except Exception:
             # Neither handshake failures nor server messages are safe to echo.
-            raise ProviderError("Could not connect to Seed-Realtime") from None
+            raise ProviderError(self.terminal_error or "Could not connect to Seed-Realtime") from None
         finally:
             if ws is not None and self._ws is not ws:
                 with suppress(Exception):

@@ -384,13 +384,13 @@ struct AgentIsland: View {
         Button {
             if state.live { session.toggleLive() }
         } label: {
-            Image(systemName: "mic.fill")
+            Image(systemName: state.hostedVoice ? "snowflake" : "mic.fill")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(isCompactPill ? P.signal : P.success)
         }
         .buttonStyle(SeedIconButton(size: 28))
-        .accessibilityLabel(tr("停止监听", "Stop Listening"))
-        .help(tr("停止监听并断开语音连接", "Stop listening and disconnect voice"))
+        .accessibilityLabel(state.hostedVoice ? tr("冻结监听", "Freeze listening") : tr("停止监听", "Stop Listening"))
+        .help(state.hostedVoice ? tr("冻结监听，关闭麦克风并停止新增监听费用", "Freeze listening to stop microphone streaming and further listening charges") : tr("停止监听并断开语音连接", "Stop listening and disconnect voice"))
     }
 
     private var reading: some View {

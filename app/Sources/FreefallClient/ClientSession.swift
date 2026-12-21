@@ -157,9 +157,9 @@ public final class ClientSession {
     private static let seedPCMBytesPerSecond = 24_000.0 * 2
     private var playbackEcho = PlaybackEcho()
     private var seedAudioUntil = 0.0
-    private var seedLive: Bool { live?.provider == LiveProviders.seedRealtime }
+    private var seedLive: Bool { LiveProviders.isSeedStream(live?.provider) }
     private var seedBlocked: Bool {
-        seedReply == .takingOver || seedReply == .interrupted || pendingDoubaoStops.contains(LiveProviders.seedRealtime)
+        seedReply == .takingOver || seedReply == .interrupted || pendingDoubaoStops.contains(where: { LiveProviders.isSeedStream($0) })
     }
     private var seedResponding: Bool {
         seedLive && overlay?.model.confirm == nil && (seedReply == .active || clock.now() < seedAudioUntil)
@@ -980,7 +980,7 @@ public final class ClientSession {
     /// Start Live. Send audio to the brain with `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil) {
         resumeInput()
-        if mayTalk, LiveProviders.isDoubao(provider) || provider == LiveProviders.seedRealtime {
+        if mayTalk, LiveProviders.isDoubao(provider) || LiveProviders.isSeedStream(provider) {
             requestedDoubaoProvider = provider
         }
         let speak = LiveProviders.isDoubao(provider) ? speaksDoubaoReplies : speakLive
@@ -1392,7 +1392,7 @@ public final class ClientSession {
                 if let requestedDoubaoProvider {
                     guard l.provider == requestedDoubaoProvider || (!l.on && l.provider == nil) else { return }
                     if !l.on { self.requestedDoubaoProvider = nil }
-                } else if l.on && l.provider == LiveProviders.seedRealtime {
+                } else if l.on && LiveProviders.isSeedStream(l.provider) {
                     return
                 }
                 if !l.on && LiveProviders.isDoubao(live?.provider) { stopSpeaking() }

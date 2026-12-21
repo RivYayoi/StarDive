@@ -142,6 +142,10 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-live-1"
     public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai"]
+    public static let raixisRealtime = "raixis-realtime:1.3.0.0"
+    public static func isSeedStream(_ spec: String?) -> Bool {
+        spec == seedRealtime || spec == raixisRealtime
+    }
     public static let seedRealtime = "seed-realtime:1.3.0.0"
     /// Selected separately, only when a matching Doubao Seed model or Ark endpoint is in use.
     public static let doubao = BrainLaunch.spec(provider: "Doubao", model: "")

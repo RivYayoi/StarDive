@@ -1242,3 +1242,53 @@ func continuousVoiceOverlayStopKeepsStream() throws {
     client.userStop()
     #expect(!state.live && mic.stops == 1)
 }
+
+@MainActor @Test
+func hostedVoiceConsentStopReconnectAndFreeze() {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = state.session!
+    state.provider = RaixisAccount.providerName
+    state.model = RaixisAccount.defaultModel
+    state.raixisStatus = .signedIn(.init(email: "", displayName: "", credits: 2))
+    state.consent.accept(state.recipients(includeLive: true))
+    #expect(state.selectedLiveProvider == state.providerSpec)
+    let profile = RaixisAccount.Profile.parse(Data(#"{"ok":true,"authenticated":true,"realtime_available":true,"credits":2}"#.utf8))!
+    state.raixisStatus = .signedIn(profile)
+    #expect(!state.consent.covers(state.recipients(includeLive: true)))
+    #expect(state.hostedVoice && !state.missingSeedVoiceKey && state.keyAccountsForBrain.isEmpty)
+    state.consent.accept(state.recipients(includeLive: true))
+    client.events.connected(SessionCreated(session: "local", provider: state.providerSpec,
+                                           decider: "local", stt: "off", voice_local: false))
+    var sent: [Envelope] = []
+    client.connection.sentTap = { sent.append($0) }
+    var retries: [DispatchWorkItem] = []
+    state.scheduleReconnect = { _, work in retries.append(work) }
+    island.send(.invoke)
+    let provider = LiveProviders.raixisRealtime
+    #expect(sent.last?.data["provider"]?.string == provider)
+    func ready() {
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": true, "provider": .string(provider)]))
+    }
+    func drop() {
+        client.handle(Envelope(type: EventType.liveState, ts: 2, data: [
+            "on": false, "provider": .string(provider), "error": "live session closed"]))
+    }
+    ready()
+    island.send(.stop)
+    #expect(state.liveReady && state.live && mic.stops == 0)
+    drop()
+    #expect(retries.count == 1 && !state.liveReady && state.live)
+    retries.first?.perform()
+    ready()
+    #expect(sent.filter { $0.type == EventType.liveStart }.count == 2)
+    drop()
+    island.toggleLive()
+    retries.last?.perform()
+    #expect(state.listeningPaused && !state.live && mic.stops == 1)
+    #expect(sent.filter { $0.type == EventType.liveStart }.count == 2)
+    island.toggleLive()
+    #expect(state.live && mic.starts == 2)
+    island.toggleLive()
+}

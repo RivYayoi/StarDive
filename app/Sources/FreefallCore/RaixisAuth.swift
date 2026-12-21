@@ -20,15 +20,17 @@ public enum RaixisAccount {
         public let creditDebt: Int
         public let rechargeURL: URL
         public let jevAvailable: Bool
+        public let realtimeAvailable: Bool
 
         public init(email: String, displayName: String, credits: Int, creditDebt: Int = 0,
-                    rechargeURL: URL = RaixisAccount.rechargeURL, jevAvailable: Bool = false) {
+                    rechargeURL: URL = RaixisAccount.rechargeURL, jevAvailable: Bool = false, realtimeAvailable: Bool = false) {
             self.email = email
             self.displayName = displayName
             self.credits = credits
             self.creditDebt = creditDebt
             self.rechargeURL = rechargeURL
             self.jevAvailable = jevAvailable
+            self.realtimeAvailable = realtimeAvailable
         }
 
         public var label: String {
@@ -64,6 +66,7 @@ public enum RaixisAccount {
             let credit_debt: IntLike?
             let recharge_url: String?
             let jev_available: Bool?
+            let realtime_available: Bool?
         }
 
         /// Parse JSON printed by `stardive whoami --json` or `stardive login --json`.
@@ -80,7 +83,7 @@ public enum RaixisAccount {
             let creditDebt = raw.credit_debt?.value ?? 0
             let url = RaixisAccount.validatedRechargeURL(raw.recharge_url)
             return Profile(email: email, displayName: displayName, credits: credits, creditDebt: creditDebt, rechargeURL: url,
-                           jevAvailable: raw.jev_available == true)
+                           jevAvailable: raw.jev_available == true, realtimeAvailable: raw.realtime_available == true)
         }
     }
 

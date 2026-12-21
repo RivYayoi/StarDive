@@ -349,6 +349,7 @@ final class AppState: ObservableObject {
         guard SeedLanguage.chinese else { return name }
         if name == "Raixis (Jev)" { return "锐识网关（Jev）" }
         if name == "Raixis (Doubao Seed)" { return "星图锐识（豆包 Seed）" }
+        if name == Disclosure.raixisRealtimeRecipient { return "星图锐识（豆包实时音视频）" }
         if name == Disclosure.seedRealtimeRecipient { return "豆包语音（Seed-Realtime）" }
         if name == "Volcengine Ark (Doubao)" { return "火山方舟（豆包）" }
         if name == "Alibaba Cloud" { return "阿里云（千问）" }
@@ -576,7 +577,11 @@ final class AppState: ObservableObject {
         willSet { if newValue != seedRealtime { endDoubaoLive() } }
         didSet { defaults.set(seedRealtime, forKey: "seedRealtime") }
     }
-    var usesSeedRealtime: Bool { usesArk && usesDoubaoLive && seedRealtime }
+    var hostedVoice: Bool {
+        guard usesRaixis, usesDoubaoLive, case .signedIn(let profile) = raixisStatus else { return false }
+        return profile.realtimeAvailable
+    }
+    var usesSeedRealtime: Bool { hostedVoice || (usesArk && usesDoubaoLive && seedRealtime) }
     var usesDoubaoLive: Bool { (usesRaixis || doubaoLive) && LiveProviders.isDoubao(providerSpec) }
     /// A pasted Live name in the desktop field disables Ark speech. Keep
     /// custom endpoints intact and require an explicit switch to streaming.
@@ -592,7 +597,7 @@ final class AppState: ObservableObject {
     var missingSeedVoiceKey: Bool {
         // An external service owns its credentials. A local service may
         // still be waiting on the Keychain lock while it starts.
-        usesSeedRealtime && autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil
+        usesArk && usesSeedRealtime && autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil
             && !startingLocalService && !keyIsSaved(Doubao.realtimeKey)
     }
 
@@ -611,6 +616,7 @@ final class AppState: ObservableObject {
 
     var selectedLiveProvider: String {
         if provider == Bailian.name { return Bailian.live }
+        if hostedVoice { return LiveProviders.raixisRealtime }
         if usesRaixis { return providerSpec }
         if usesSeedRealtime { return LiveProviders.seedRealtime }
         return usesDoubaoLive ? providerSpec : LiveProviders.forApp(liveProvider, edition: edition)
@@ -786,7 +792,14 @@ final class AppState: ObservableObject {
     /// "Use my ChatGPT plan": is the user's Codex CLI there and signed in (category only).
     @Published var chatgptSignIn: ChatGPTPlan.SignIn = .unchecked
     /// Raixis account status (`stardive whoami --json` / `login --json` / `logout --json`).
-    @Published var raixisStatus: RaixisAccount.Status = .unchecked
+    @Published var raixisStatus: RaixisAccount.Status = .unchecked {
+        willSet {
+            guard usesRaixis else { return }
+            let next: Bool
+            if case .signedIn(let profile) = newValue { next = profile.realtimeAvailable } else { next = false }
+            if next != hostedVoice { endDoubaoLive() }
+        }
+    }
     @Published var raixisSigningOut = false
     private var raixisSignInCancel: (() -> Void)?
     private var raixisRefreshCancel: (() -> Void)?
@@ -1133,6 +1146,10 @@ final class AppState: ObservableObject {
     }
 
     var disclosureText: String {
+        if hostedVoice && !voiceStaysLocal && shownRecipients.contains(Disclosure.raixisRealtimeRecipient) {
+            return seedRealtimeNote + tr("任务所需的控件文字、指令和操作结果也会经锐识转发。", " Raixis also relays control text, instructions and action results.")
+                + (companion.memoryEnabled ? tr("近期任务和偏好摘要会随规划请求发送。", " Planning includes recent tasks and preferences.") : "")
+        }
         if usesSeedRealtime && !voiceStaysLocal && shownRecipients.contains(Disclosure.seedRealtimeRecipient) {
             let tasks = tr("火山方舟接收桌面任务所需的画面、控件文字和指令。豆包语音按需接收控件名称、位置和操作结果。",
                            "Ark receives screen content, control text and task instructions. Doubao Voice can request control names, positions and action results.")
@@ -1270,7 +1287,7 @@ final class AppState: ObservableObject {
         usesSeedRealtime && autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil
             && defaults.bool(forKey: RaixisAccount.jevPreference)
     }
-    var usesJev: Bool { usesHostedJev || (!RaixisAccount.testGateway && usesSeedRealtime && keyIsSaved(BrainLaunch.jevKey)) }
+    var usesJev: Bool { usesHostedJev || (!usesRaixis && !RaixisAccount.testGateway && usesSeedRealtime && keyIsSaved(BrainLaunch.jevKey)) }
     private var jevRecipients: [String] {
         usesHostedJev ? ["raixis-jev:jev-latest", "jev:jev-latest"] : ["jev:jev-latest"]
     }
@@ -1560,7 +1577,7 @@ final class AppState: ObservableObject {
         cfg.linkedDisplays = captureMode == .screen ? linkedDisplays : nil
         cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
         cfg.confirmations = confirmRisky
-        cfg.seedDirect = true
+        cfg.seedDirect = !usesRaixis
         cfg.seedJev = usesJev
         cfg.confirmCountdown = confirmationWait
         cfg.captureEnabled = disclosureAccepted
@@ -2240,6 +2257,10 @@ final class AppState: ObservableObject {
     var seedRealtimeNote: String {
         let extra = usesJev ? tr("TypeSafe Jev 会按需接收插话转写、目标描述、控件或所选画面，用于判断插话、定位和核对结果。", "TypeSafe Jev may receive interruption transcripts, target descriptions, controls or the shared view to identify requests, locate targets and verify results. ") : ""
         let relay = usesHostedJev ? tr("锐识网关转发以下判断请求。", "Raixis relays Jev requests. ") : ""
+        if hostedVoice {
+            return relay + extra + tr("唤起小岛后，锐识会持续向豆包转发麦克风声音和所选画面，静默也可能计费。点雪花键「冻结监听」或连按两次 Esc 可停止传输和新增监听费用。停止任务仍会监听。",
+                                      "Raixis streams microphone audio and the shared view to Doubao, even during billable silence. Freeze listening or press Esc twice to stop streaming and further listening charges. Stopping a task keeps listening on.")
+        }
         return relay + extra + tr("唤起小岛后，即使不说话，也会持续向豆包语音发送所选画面和麦克风声音。点「停止监听」或连按两次 Esc 结束传输。停止任务后仍会监听。",
            "Summoning the island streams your selected screen and microphone audio to Doubao Voice even while silent. Use Stop Listening or press Esc twice to end streaming. Stopping a task keeps the microphone on.")
     }
@@ -2479,7 +2500,7 @@ final class AppState: ObservableObject {
     /// Recover only transport failures of an already authorized Seed call.
     /// A new live.start uses the existing desktop session and a fresh view.
     private func retrySeedStream(_ state: LiveState, client: ClientSession, wasReady: Bool) -> Bool {
-        guard usesSeedRealtime, state.provider == LiveProviders.seedRealtime,
+        guard usesSeedRealtime, state.provider == selectedLiveProvider,
               let reason = state.error, wasReady || voiceRetryCount > 0 else { return false }
         switch reason {
         case "live session closed", "ProviderError: Seed-Realtime connection timed out",
@@ -2508,7 +2529,7 @@ final class AppState: ObservableObject {
                 self.endLive(notify: false)
                 return
             }
-            client.startLive(provider: LiveProviders.seedRealtime)
+            client.startLive(provider: self.selectedLiveProvider)
         }
         voiceRetry = work
         scheduleReconnect(delay, work)

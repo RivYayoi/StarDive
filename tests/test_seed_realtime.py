@@ -619,3 +619,82 @@ def test_repeated_scheduler_jitter_does_not_accumulate_a_half_second_backlog(pee
         await b.close()
 
     asyncio.run(run())
+
+
+def test_hosted_voice_uses_only_raixis_bearer(peer, monkeypatch):
+    from freefall import raixis_auth
+    from freefall.live import make_backend
+
+    monkeypatch.setattr(raixis_auth, "api_base", lambda: "https://gateway.example")
+    monkeypatch.setattr(raixis_auth, "get_access_token", lambda: "local-bearer")
+
+    async def run():
+        b = make_backend("raixis-realtime:1.3.0.0", SimpleNamespace(), session_id="s_localvoice")
+        peer.push("session.created")
+        await b.connect("system", [])
+        args, kw = seed._Connect.await_args
+        assert args == ("wss://gateway.example/api/seeddive/v1/realtime",)
+        assert kw["additional_headers"] == {
+            "Authorization": "Bearer local-bearer",
+            "X-SeedDive-Session-Id": "s_localvoice",
+        }
+        assert b.name == "raixis-realtime:1.3.0.0"
+        peer.push("session.closed")
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_hosted_reconnect_rejects_replayed_replies():
+    b = seed.SeedRealtimeBackend(api_key=None, hosted_session="s_reconnect")
+    assert [e.kind for e in b._events({"type": "response.created", "response_id": "old"})] == ["unprompted"]
+
+
+@pytest.mark.parametrize("code,terminal", [(4401, False), (4402, True), (4503, False), (4403, True)])
+def test_hosted_expired_token_refreshes_on_next_start_but_quota_stops(peer, code, terminal):
+    from websockets.frames import Close
+
+    async def run():
+        b = seed.SeedRealtimeBackend(api_key=None, hosted_session="s_reconnect")
+        b._ws = peer
+        peer.recv = AsyncMock(side_effect=seed.ConnectionClosed(Close(code, ""), None))
+        with pytest.raises(seed.ConnectionClosed):
+            await b._receive(peer)
+        assert bool(b.terminal_error) is terminal
+
+    asyncio.run(run())
+
+
+def test_raixis_live_session_stays_on_hosted_transport(peer, monkeypatch):
+    from freefall import raixis_auth
+    from freefall.config import RAIXIS_REALTIME, RAIXIS_SEED, Config
+    from freefall.live.seed_agent import SeedRealtimeAgent
+    from freefall.server.session import Session
+
+    monkeypatch.setattr(raixis_auth, "get_access_token", lambda: "fixture")
+    monkeypatch.setattr(raixis_auth, "api_base", lambda: "https://gateway.example")
+
+    async def run():
+        emitted = []
+
+        async def send(raw):
+            emitted.append(json.loads(raw))
+
+        s = Session(
+            Config(provider=RAIXIS_SEED, live_provider=RAIXIS_REALTIME, stt="off", decider="fake"),
+            ws=SimpleNamespace(send=send),
+        )
+        try:
+            peer.push("session.created")
+            await s.live_start(RAIXIS_REALTIME)
+            assert isinstance(s.live, SeedRealtimeAgent)
+            assert s.live.backend.name == RAIXIS_REALTIME
+            assert seed._Connect.await_args.kwargs["additional_headers"]["X-SeedDive-Session-Id"] == s.id
+            assert any(e["type"] == "live.state" and e["data"]["on"] for e in emitted)
+            peer.push("session.closed")
+            await s.live_stop()
+            assert s.live is None and not s._closed
+        finally:
+            await s.close()
+
+    asyncio.run(run())

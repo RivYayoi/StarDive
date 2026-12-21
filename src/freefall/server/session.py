@@ -30,7 +30,7 @@ from ..brain import BrainConfig
 from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
 from ..commands import PIXELS
-from ..config import SEED_REALTIME, is_ark_live_spec, split_spec
+from ..config import RAIXIS_REALTIME, REALTIME_SPECS, is_ark_live_spec, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -1166,7 +1166,7 @@ class Session:
                 except LiveStartError:
                     if self.live is None and (
                         self.cfg.provider.startswith("bailian:")
-                        or (d.get("provider") or self.cfg.live_provider) == SEED_REALTIME
+                        or (d.get("provider") or self.cfg.live_provider) in REALTIME_SPECS
                     ):
                         self.drop_audio()
             case "live.stop":
@@ -2122,7 +2122,7 @@ class Session:
                 provider=spec,
                 error=f"{why}: Live mode would stream your voice to its model",
             )
-            if spec == SEED_REALTIME:
+            if spec in REALTIME_SPECS:
                 raise LiveStartError("Seed-Realtime is off while voice stays on this Mac")
             raise ValueError("live mode is off while voice stays on this Mac")
         # The chosen model first, then the same company's fallbacks (a model
@@ -2155,12 +2155,15 @@ class Session:
                         verified = True
                     agent = ArkConversation(self, candidate, speak=speak, verified_logged_in=verified)
                     break
-                if split_spec(candidate)[0] == "seed-realtime":
-                    if candidate != SEED_REALTIME or not is_ark_live_spec(cfg.provider):
+                if cand_vendor in ("seed-realtime", "raixis-realtime"):
+                    if candidate not in REALTIME_SPECS or not is_ark_live_spec(cfg.provider):
                         raise ValueError("Seed-Realtime requires a supported Ark desktop planner")
+                    if candidate == RAIXIS_REALTIME and split_spec(cfg.provider)[0] != "raixis":
+                        raise ValueError("Raixis realtime requires a Raixis planner")
                     if self.capture_mode == "app" and not self.target_app:
                         raise ValueError("Select an app to share before starting Seed-Realtime")
-                backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms)
+                options = {"session_id": self.id} if candidate == RAIXIS_REALTIME else {}
+                backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms, **options)
                 grounder = None
                 if cfg.grounder:
                     try:
@@ -2169,7 +2172,7 @@ class Session:
                         grounder = None
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
-                if candidate == SEED_REALTIME and self.owner and "seed.jev" in self.capabilities:
+                if candidate in REALTIME_SPECS and self.owner and "seed.jev" in self.capabilities:
                     from ..decide.jev import JevDecider, RaixisJevDecider
 
                     if os.environ.get("FREEFALL_JEV_GATEWAY") == "raixis":
@@ -2180,7 +2183,7 @@ class Session:
                         raise ValueError("Jev requires a Raixis session or TYPESAFE_API_KEY")
                 elements = self.elements if self.target_app and not self.local else None
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
-                agent_type = SeedRealtimeAgent if candidate == SEED_REALTIME else LiveAgent
+                agent_type = SeedRealtimeAgent if candidate in REALTIME_SPECS else LiveAgent
                 agent = agent_type(self, backend, resolver, decider, speak=speak)
                 await agent.start()
                 break
@@ -2232,7 +2235,8 @@ class Session:
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.
             if notify and self.live is None and self.live_starts == starts:
-                detail = {"error": "live session closed"} if disconnected else {}
+                reason = getattr(agent.backend, "terminal_error", None) or "live session closed"
+                detail = {"error": reason} if disconnected else {}
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
                 if isinstance(agent, ArkConversation) and not self.turn_busy() and self.status == "Thinking":
                     await self.label("Listening")
