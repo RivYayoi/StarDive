@@ -204,8 +204,39 @@ def next_step(exc: BaseException) -> str | None:
         if status in BLIP_STATUS:
             return "Try again in a minute or pick another model."
         if _network(e):
+            if _local_refusal(exc):
+                return (
+                    "Start your local model server (for Ollama: open the Ollama app or run `ollama serve`), "
+                    "then try again."
+                )
             return "Check your connection or proxy, then try again."
     return None
+
+
+def _local_refusal(exc: BaseException) -> bool:
+    import httpx
+
+    from ..config import _is_loopback
+
+    local = False
+    for e in _chain(exc):
+        if isinstance(e, httpx.ConnectError):
+            try:
+                if local or not _is_loopback(e.request.url.host):
+                    return False
+            except RuntimeError:  # No request to identify the server.
+                return False
+            if e.__cause__ is None:
+                return str(e) in ("All connection attempts failed", "Connection refused", "refused")
+            local = True
+        elif isinstance(e, httpx.RequestError) or _status(e) is not None:
+            return False
+        # Follow only explicit causes, not a previous request in __context__.
+        # AnyIO can group several failed addresses for one server.
+        if e.__cause__ is None:
+            reasons = e.exceptions if isinstance(e, BaseExceptionGroup) else (e,)
+            return local and all(isinstance(reason, ConnectionRefusedError) for reason in reasons)
+    return False
 
 
 def unreadable_reply(exc: BaseException) -> bool:
