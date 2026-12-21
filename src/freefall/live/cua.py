@@ -8,11 +8,21 @@ from ..types import ToolSpec
 from .agent import ACT_LINE_LIMIT
 
 RUN = "cua_run_code"
+
+
+def tool_description(allow_open: bool, platform: str | None) -> str:
+    key = {"macos": "cmd+f", "windows": "ctrl+f", "linux": "ctrl+f"}.get(platform, "tab")
+    launch = 'cua.open("应用名"), ' if allow_open else ""
+    return (
+        "先单独调用 inspect 取得 view。最多 12 条语句，用分号分隔，每句以 await cua. 开头。"
+        f'支持 {launch}cua.click("控件名"), cua.click(x,y), cua.double(x,y), cua.move(x,y), cua.drag(x,y,x2,y2), '
+        f'cua.scroll(x,y,dx,dy), cua.press("{key}"), cua.type("文字"), cua.wait(ms)。参数只用 JSON 字符串和整数。'
+    )
+
+
 SPEC = ToolSpec(
     RUN,
-    "先单独调用 inspect 取得 view。最多 12 条语句，用分号分隔，每句以 await cua. 开头。"
-    '支持 cua.open("应用名"), cua.click("控件名"), cua.click(x,y), cua.double(x,y), cua.move(x,y), cua.drag(x,y,x2,y2), '
-    'cua.scroll(x,y,dx,dy), cua.press("cmd+f"), cua.type("文字"), cua.wait(ms)。参数只用 JSON 字符串和整数。',
+    tool_description(False, None),
     {
         "type": "object",
         "properties": {

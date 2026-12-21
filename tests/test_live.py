@@ -1495,3 +1495,104 @@ def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, ca
     for text in (shown, log):
         assert "InvalidProxy" in text and "127.0.0.1:9" in text
         assert "Pr0xy" not in text and "S3cret" not in text, text
+
+
+@pytest.mark.parametrize(
+    "platform, mode, scope, target, local, opens",
+    [
+        ("macos", "drive", "screen", None, False, True),
+        ("macos", "background", "screen", None, False, True),
+        ("macos", "guide", "screen", None, False, False),
+        ("macos", "dry-run", "screen", None, False, False),
+        ("macos", "drive", "app", "Fixture", False, False),
+        ("macos", "background", "app", None, False, False),
+        ("macos", "drive", "screen", None, True, False),
+        ("windows", "drive", "screen", None, False, False),
+        ("linux", "background", "screen", None, False, False),
+    ],
+)
+def test_live_prompt_uses_the_clients_keyboard_and_scope(platform, mode, scope, target, local, opens):
+    async def run():
+        s = Session(Config(provider="fake", decider="local"), ws=None if local else AsyncMock())
+        s.mode, s.platform, s.capture_mode, s.target_app = mode, platform, scope, target
+        backend = FakeLiveBackend()
+        agent = LiveAgent(s, backend, None, None)
+        try:
+            await agent.start()
+            computer = {"macos": "Mac", "windows": "Windows", "linux": "Linux"}[platform]
+            key = "cmd" if platform == "macos" else "ctrl"
+            assert computer in backend.system and f"press {key}+a" in backend.system
+            assert ('open "Name"' in backend.system) == opens
+            assert ("Spotlight" in backend.system and "cmd+tab" in backend.system) == opens
+            assert set(backend.tools) == {"act", "find", "check", "say", "draw", "task"}
+            if opens:
+                line = 'open "Fixture"'
+                s.live_act = AsyncMock(return_value=[f"{line} (denied: not confirmed)"])
+                result = await agent.tool_act([line, "press enter"])
+                assert not result["ok"]
+                s.live_act.assert_awaited_once_with([line])
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "client, platform, key, opens",
+    [
+        ("StarDive.app/0.0", None, "cmd+a", True),
+        ("StarDive.app/0.0", "windows", "ctrl+a", False),
+        ("StarDive.app/0.0", "linux", "ctrl+a", False),
+        ("StarDive.app/0.0-extra", None, "tab", False),
+        ("StarDive.app/", None, "tab", False),
+        ("StarDive.app/0.0.12", None, "tab", False),
+        ("Freefall.app/0.0", None, "tab", False),
+        ("unrelated/0.0", None, "tab", False),
+        (None, None, "tab", False),
+    ],
+)
+def test_live_keyboard_hint_never_changes_session_authority(client, platform, key, opens):
+    async def run():
+        s = Session(Config(provider="fake", decider="local"), ws=AsyncMock())
+        s.emit = AsyncMock()
+        backend = FakeLiveBackend()
+        agent = LiveAgent(s, backend, None, None)
+        try:
+            data = {"mode": "background", "modes": ["background"], "capture": "screen"}
+            if client is not None:
+                data["client"] = client
+            if platform is not None:
+                data["platform"] = platform
+            await s.create(data)
+            await agent.start()
+            assert f"press {key}" in backend.system
+            assert ('open "Name"' in backend.system) == opens
+            assert s.platform == platform
+            assert s.confirmations and not s.owner and not s.consent and not s.pending
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("host, key", [("win32", "ctrl+a"), ("linux", "ctrl+a"), ("darwin", "cmd+a")])
+def test_local_live_session_keeps_its_own_keyboard_without_open(monkeypatch, host, key):
+    from types import SimpleNamespace
+
+    async def run():
+        monkeypatch.setattr("freefall.live.agent.sys", SimpleNamespace(platform=host))
+        s = Session(Config(provider="fake", decider="local"), ws=None)
+        s.mode = "background"
+        backend = FakeLiveBackend()
+        agent = LiveAgent(s, backend, None, None)
+        try:
+            await agent.start()
+            assert f"press {key}" in backend.system
+            assert 'open "Name"' not in backend.system
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())

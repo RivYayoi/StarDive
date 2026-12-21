@@ -31,18 +31,19 @@ from .. import draw
 from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
+from ..platforms import PLATFORM_NAMES
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Ambiguous, Found, Resolver
 
-LIVE_PROMPT = f"""You are StarDive, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+_LIVE_TEMPLATE = """You are StarDive, a voice and screen assistant on the user's {computer}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
 Once the request is clear, send ordered desktop commands through act. Group steps that share a stable target. Wait for a new view when the next step depends on a change. The client handles native input and fallback. Never replay an uncertain action. Keep spoken replies brief and never read out coordinates.
 
 Tools:
 - act(lines): run StarDive command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
-    type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
+    type "text"        press enter         press {key}       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); StarDive locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field, click @"the field", verify focus, then type "text". Check the draft before submitting if requested.
 - find(target): check whether an element exists and where; returns a ref like t1.
@@ -65,6 +66,35 @@ PLAYBACK_SLACK_S = 1.0
 NOT_PLAYING = float("-inf")
 BARGED_IN = "stopped: the user started talking over you"
 HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
+
+
+def live_platform(session) -> str | None:
+    """Only name an OS the client identified. This hint never affects dispatch."""
+    if platform := getattr(session, "platform", None):
+        return platform
+    if getattr(session, "local", False):
+        return {"darwin": "macos", "win32": "windows", "linux": "linux"}.get(sys.platform)
+    return "macos" if getattr(session, "live_mac_client", False) else None
+
+
+def live_prompt(platform: str | None = None) -> str:
+    if platform is None:
+        return _LIVE_TEMPLATE.format(computer="computer", key="tab")
+    computer = "Mac" if platform == "macos" else f"{PLATFORM_NAMES[platform]} computer"
+    return _LIVE_TEMPLATE.format(computer=computer, key="cmd+a" if platform == "macos" else "ctrl+a")
+
+
+def offers_open(session) -> bool:
+    return (
+        not getattr(session, "local", True)
+        and live_platform(session) == "macos"
+        and session.mode in ("background", "drive")
+        and session.capture_mode == "screen"
+        and not session.target_app
+    )
+
+
+LIVE_PROMPT = live_prompt()
 
 TOOLS = [
     ToolSpec(
@@ -342,7 +372,13 @@ class LiveAgent:
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        instructions = LIVE_PROMPT
+        instructions = live_prompt(live_platform(self.s))
+        if offers_open(self.s):
+            instructions += (
+                '\nTo launch or switch apps, use open "Name" in act(lines), for example open "Safari". '
+                "Avoid Spotlight (cmd+space) and cmd+tab. For a visible file or folder, use its row. "
+                "Check the result before reporting success. A background app may stay behind."
+            )
         live_context = getattr(self.s, "live_context", None)
         if callable(live_context) and (extra := live_context()):
             instructions = instructions + "\n\n" + extra
