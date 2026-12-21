@@ -425,21 +425,24 @@ class DisplayInbox:
                     # for more than the input and three individual views.
                     if len(views) > 3 or not await asyncio.to_thread(_same_for_reading, pairs):
                         return None
-                    # User stop, changes or another hold during decoding win.
-                    if (
-                        session._closed
-                        or session.stopping
-                        or session.guard_tripped()
-                        or session.display_inbox is not self
-                        or session._fresh_cutoff != cutoff
-                        or session.ring.newest() is not active
-                        or any(self.references.get(f.meta["display"]) is not f for f in refs)
-                        or not all(
-                            session._frame_ready(f, cutoff) and 0 <= self.age(f, session.clock.now()) <= TTL
-                            for f in [active, *refs]
-                        )
-                    ):
-                        return None
+                # A completed executor future can return without yielding.
+                # Let already queued holds and stops run before the final
+                # synchronous checks, even when all JPEGs matched exactly.
+                await asyncio.sleep(0)
+                if (
+                    session._closed
+                    or session.stopping
+                    or session.guard_tripped()
+                    or session.display_inbox is not self
+                    or session._fresh_cutoff != cutoff
+                    or session.ring.newest() is not active
+                    or any(self.references.get(f.meta["display"]) is not f for f in refs)
+                    or not all(
+                        session._frame_ready(f, cutoff) and 0 <= self.age(f, session.clock.now()) <= TTL
+                        for f in [active, *refs]
+                    )
+                ):
+                    return None
                 return active
         except TimeoutError:
             return None
