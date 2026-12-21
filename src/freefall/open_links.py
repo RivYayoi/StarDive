@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from urllib.parse import unquote, urlsplit
 
+import idna
+
 from .tlds import TLDS
 
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
@@ -27,8 +29,23 @@ def instant_link(name: str) -> str | None:
     local = domain.lower().startswith(("com.", "org.", "net.", "io.")) and domain.count(".") >= 2
     local |= domain.lower().endswith((".app", ".exe", ".txt", ".md", ".pdf", ".docx", ".xlsx"))
     real = domain.rpartition(".")[2].lower() in TLDS
-    if not local and real and _DOMAIN.fullmatch(domain) and (not port or port.isdecimal()):
-        return "https://" + name
+    if not local and real and (not port or port.isdecimal()):
+        ascii_domain = domain
+        if not domain.isascii():
+            # Keep previously local files whose extensions are also TLDs.
+            if domain.lower().endswith(
+                (".zip", ".mov", ".py", ".rs", ".java", ".sh", ".ai", ".so", ".ps", ".pl", ".pm", ".cc")
+            ):
+                return None
+            try:
+                ascii_domain = idna.encode(domain, uts46=True, transitional=False).decode("ascii")
+            except UnicodeError:
+                return None
+            if not any(label.startswith("xn--") for label in ascii_domain.split(".")):
+                return None
+        if _DOMAIN.fullmatch(ascii_domain):
+            # Preserve the exact suffix, including an empty port for link_error.
+            return "https://" + ascii_domain + name[len(domain) :]
     if SCHEME.match(name):
         return name
     return None
