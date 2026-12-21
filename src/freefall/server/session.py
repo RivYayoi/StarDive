@@ -238,6 +238,7 @@ def timed_out(text: str) -> bool:
 _COMMAND_STOP_HINTS = {
     "open_not_found": "check app or folder name",
     "off_target_app": "use the shared app",
+    "off_target_window": "check the target window",
     "no_target_app": "no target app",
     "background_focus": "cannot focus in Background",
 }
