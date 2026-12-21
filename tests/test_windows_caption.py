@@ -43,6 +43,23 @@ def test_caption_landmarks_require_neighbors_and_new_frame_evidence(dark):
     assert review(frame, cleared, points[0]) == "unverified"
 
 
+@pytest.mark.parametrize("group, expected", [(True, "unverified"), (False, "changed")])
+def test_caption_review_opens_the_new_capture_once(monkeypatch, group, expected):
+    pytest.importorskip("numpy")
+    before = caption()
+    after = caption(group=group, cross=False)
+    opened = []
+    original = Image.open
+
+    def record(stream):
+        opened.append("after" if stream.getvalue() == after.jpeg else "before")
+        return original(stream)
+
+    monkeypatch.setattr(Image, "open", record)
+    assert windows_caption.review(before, after, (280, 20)) == expected
+    assert sorted(opened) == ["after", "before"]
+
+
 def test_quiet_onset_guard_preserves_clear_short_speech_and_preroll():
     def feed(vad, *levels):
         pcm = [struct.pack("<h", level) * 960 for level in levels]
