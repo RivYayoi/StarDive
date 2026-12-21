@@ -24,7 +24,7 @@ from websockets.exceptions import ConnectionClosed
 from ..config import Config
 from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
-from .base import LiveEvent, resample_pcm16
+from .base import LiveEvent, MissingLiveKey, resample_pcm16
 from .openai import usage_from
 
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
@@ -94,7 +94,7 @@ class QwenOmniBackend:
         self.host = config.qwen_host()
         self._key = config.api_key("dashscope")
         if not self._key or not self._key.strip():
-            raise ProviderError("no Qwen API key (set DASHSCOPE_API_KEY)")
+            raise MissingLiveKey("Qwen", "DASHSCOPE_API_KEY")
         self.model = model or DEFAULT_MODEL
         self.name = f"qwen:{self.model}"
         self.silence_ms = max(200, min(silence_ms, 6000))
