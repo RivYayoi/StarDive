@@ -32,7 +32,8 @@ public sealed partial class Desktop {
         At<Grid>("Mark").ToolTip=i==1?"拖动到要提问的位置":"拖动小岛";
         for(int k=0;k<4;k++)SelectButton(Button("Mode"+k),k==i,true);
         if(i!=1)ClearMarks(false);
-        if(phase=="ready"||phase=="typing")SetPhase(phase);
+        if(phase=="chooseApp")SetPhase("typing");
+        else if(phase=="ready"||phase=="typing")SetPhase(phase);
     }
     void Page(int index,bool secondary=false){
         section=index;
@@ -90,6 +91,7 @@ public sealed partial class Desktop {
         onboarding=false;View.Title="StarDive 设置";
         View.Width=880;Page(0);View.Hide();ShowIsland();SetPhase("ready");
         if(persist)SavePrefs(true);
+        CheckIfDue();
     }
     void SavePrefs(bool onboarded){
         try{

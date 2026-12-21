@@ -8,7 +8,7 @@ import SwiftUI
 // StarDive hosts one on-demand desktop surface and secondary utility windows.
 //
 //   StarDive.app                      normal launch
-//   FreefallApp --shot popover|onboarding|settings|history [--theme light|dark] [--frame-file PATH]
+//   FreefallApp --shot island|popover|onboarding|settings|privacy|history [--theme light|dark] [--frame-file PATH]
 //                                     render one window with sample data for screenshots
 //                                     (no brain connection, no microphone, no prompts)
 //   StarDive --self-test DIR          onboarding to the Demo model and a dry run with the
@@ -61,7 +61,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        if AppInstallLifecycle.prepareLaunch() == .terminateNow { return }
+        if AppInstallLifecycle.prepareLaunch(onMoveFailed: { [weak self] in self?.finishLaunch() }) == .terminateNow { return }
+        finishLaunch()
+    }
+
+    private func finishLaunch() {
         // Apps a crashed or killed run asked for their accessibility tree go back first.
         try? FileManager.default.createDirectory(at: UpdateController.profile, withIntermediateDirectories: true)
         SecureFieldMask.manualStateFile = UpdateController.profile.appendingPathComponent("manual-accessibility.json")
@@ -98,6 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         state.releaseCommandFocus = { [weak self] in self?.islandPanel.finishEditing() }
+        state.dismissIsland = { [weak self] in self?.island.send(.dismiss) }
         state.showSettings = { [weak self] pane in
             self?.state.settingsPane = pane
             self?.show("settings")
@@ -111,6 +116,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // or without a key is offered the ChatGPT plan without opening Settings.
         // A provider the user never chose is the first model that works here
         // (ModelChoice.firstWorking); the slow checks finish before connecting.
+        if state.usesRaixis || state.usesHostedJev {
+            state.refreshRaixisAccount()
+        }
         if !state.onboarded {
             state.pickFirstModel {}
             show("onboarding")
@@ -209,6 +217,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ n: Notification) {
         state.session?.close()
         state.cancelChatGPTSignIn?()  // a `codex login` still waiting stops with the app
+        state.cancelRaixisSignIn()  // a `stardive login` still waiting stops with the app
+        state.cancelRaixisRefresh()  // an in-flight `stardive whoami` stops with the app
         HistoryStore.shared.flush()
         state.brain.stop()  // only stops a brain this app started
         SecureFieldMask.restoreManualAccessibility()  // Electron apps and browsers go back as they were
@@ -474,7 +484,7 @@ if let i = argv.firstIndex(of: "--render-catalog"), i + 1 < argv.count {
 } else if let i = argv.firstIndex(of: "--render-onboarding"), i + 1 < argv.count {
     exit(MainActor.assumeIsolated { OnboardingRender.run(to: argv[i + 1]) } ? 0 : 1)
 } else if let i = argv.firstIndex(of: "--shot"), i + 1 < argv.count {
-    Shots.run(name: argv[i + 1], argv: argv)
+    MainActor.assumeIsolated { Shots.run(name: argv[i + 1], argv: argv) }
 } else if let i = argv.firstIndex(of: "--self-test"), i + 1 < argv.count {
     SelfTest.run(outDir: argv[i + 1])
 } else {
