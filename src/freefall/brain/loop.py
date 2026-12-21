@@ -2724,6 +2724,10 @@ class Brain:
             try:
                 n, stopped = await turn_task
             except Exception as exc:
+                if self.killswitch.stopped and self._model_failed and isinstance(exc, ProviderError):
+                    # A stop can close the stream before its final marker arrives.
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    break
                 unreadable = self._model_failed and unreadable_reply(exc)
                 if unreadable and not reread and self._turn_commands == 0 and not self.killswitch.stopped:
                     # Public #1060: the model server could not read the

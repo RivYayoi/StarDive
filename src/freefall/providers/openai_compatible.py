@@ -94,12 +94,14 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
+        truncated = False
         self.timing = StreamTiming()
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
             payload=self.payload(messages, images, max_tokens),
             timing=self.timing,
+            finish="finish_reason",
             base_url=self.base_url,
             model_spec=self.name,
         ):
@@ -112,12 +114,13 @@ class OpenAICompatibleProvider:
                 if text:
                     self.timing.mark_token()
                     yield text
-                if choice.get("finish_reason") == "length":
-                    self.timing.truncated = True
+                if choice.get("finish_reason") in ("length", "max_tokens"):
+                    truncated = True
             usage = ev.get("usage")
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+        self.timing.truncated = truncated
         self.timing.mark_done()
 
 

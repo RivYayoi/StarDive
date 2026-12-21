@@ -484,6 +484,7 @@ class GeminiComputerUseProvider:
         retried = False
         while True:
             text_buffer: list[str] = []
+            truncated = False
             yielded = False
 
             # This attempt's buffer, bound here: each retry gets a new one.
@@ -502,6 +503,7 @@ class GeminiComputerUseProvider:
                     headers=headers,
                     payload=payload,
                     timing=self.timing,
+                    finish="finishReason",
                     base_url=self.base_url,
                     model_spec=self.name,
                 ):
@@ -517,6 +519,8 @@ class GeminiComputerUseProvider:
                             self.timing.output_tokens = usage.get("candidatesTokenCount")
 
                     for cand in event.get("candidates", ()):
+                        if cand.get("finishReason") == "MAX_TOKENS":
+                            truncated = True
                         parts = cand.get("content", {}).get("parts", ())
                         for part in parts:
                             if part.get("thought"):
@@ -556,7 +560,8 @@ class GeminiComputerUseProvider:
                     continue
                 raise
 
-            pending = flush_text_buffer()
+            self.timing.truncated = truncated
+            pending = None if truncated else flush_text_buffer()
             if pending is not None:
                 self.timing.mark_token()
                 yielded = True

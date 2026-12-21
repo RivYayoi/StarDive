@@ -122,6 +122,7 @@ class GeminiProvider:
         payload = build_payload(messages, images, max_tokens, self.thinking)
         retried = False
         while True:
+            truncated = False
             yielded = False
             try:
                 async for ev in sse_json(
@@ -129,6 +130,7 @@ class GeminiProvider:
                     headers=headers,
                     payload=payload,
                     timing=self.timing,
+                    finish="finishReason",
                     base_url=self.base_url,
                     model_spec=self.name,
                 ):
@@ -148,7 +150,7 @@ class GeminiProvider:
                                     yielded = not retried or not text.isspace()
                                 yield text
                         if cand.get("finishReason") == "MAX_TOKENS":
-                            self.timing.truncated = True
+                            truncated = True
                     usage = ev.get("usageMetadata")
                     if usage:
                         self.timing.input_tokens = usage.get("promptTokenCount")
@@ -159,6 +161,7 @@ class GeminiProvider:
                     self.timing = StreamTiming()
                     continue
                 raise
+            self.timing.truncated = truncated
             if retried and yielded:
                 self.thinking = None
             self.timing.mark_done()

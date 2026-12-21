@@ -6,7 +6,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 from urllib.request import getproxies
 
 import httpx
@@ -215,7 +215,37 @@ async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
         yield "".join(buffer)
 
 
-async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
+@dataclass
+class _StreamEnd:
+    """Completion applies to one request, even on a shared adapter."""
+
+    field: Literal["finish_reason", "finishReason"]
+    started: bool = False
+    finished: bool = False
+    done: bool = False
+
+    def observe(self, event: dict) -> None:
+        chat = self.field == "finish_reason"
+        for part in event.get("choices" if chat else "candidates") or ():
+            # We request one result. A different candidate cannot finish it.
+            if not isinstance(part, dict):
+                raise ProviderError(f"invalid candidate for {self.field}")
+            index = part.get("index", 0)
+            if type(index) is not int or index != 0:
+                raise ProviderError(f"unexpected candidate for {self.field}")
+            if self.finished and part.get("delta" if chat else "content"):
+                raise ProviderError(f"unexpected output after {self.field}")
+            self.started = True
+            reason = part.get(self.field)
+            if reason is None:
+                continue
+            valid = ("stop", "tool_calls", "function_call", "length", "max_tokens") if chat else ("STOP", "MAX_TOKENS")
+            if reason not in valid:
+                raise ProviderError(f"unexpected {self.field} in stream")
+            self.finished = True
+
+
+async def _sse_data(resp: httpx.Response, end: _StreamEnd | None = None) -> AsyncIterator[str | None]:
     """Mark event boundaries with None, including a missing final blank line."""
     saw_data = False
     async for line in _sse_lines(resp):
@@ -227,6 +257,8 @@ async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
                 continue
             saw_data = True
             if data == "[DONE]":
+                if end is not None and end.field == "finish_reason":
+                    end.done = True
                 break
             yield data
     if not saw_data:
@@ -254,6 +286,7 @@ async def sse_json(
     timing: StreamTiming | None = None,
     base_url: str = "",
     model_spec: str = "",
+    finish: Literal["finish_reason", "finishReason"] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
     `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
@@ -272,7 +305,8 @@ async def sse_json(
                 retry_after=parse_retry_after(resp.headers.get("retry-after")),
             )
         pending: list[str] = []
-        async for data in _sse_data(resp):
+        end = _StreamEnd(finish) if finish else None
+        async for data in _sse_data(resp, end):
             if data is None:
                 if not pending:
                     continue
@@ -290,9 +324,19 @@ async def sse_json(
                 # Only an incomplete first line can continue after a newline.
                 if data is not None and exc.pos == len(raw):
                     pending.append(data)
+                elif end is not None and end.started:
+                    # A lost delta can leave a valid but unintended last line.
+                    raise ProviderError(f"incomplete event before {end.field}") from None
                 continue
             if isinstance(event, dict):
+                if end is not None:
+                    end.observe(event)
                 yield event
+            elif end is not None and end.started:
+                raise ProviderError(f"invalid event before {end.field}")
+        if end is not None and not (end.done or end.finished):
+            suffix = " or [DONE]" if end.field == "finish_reason" else ""
+            raise ProviderError(f"stream ended without {end.field}{suffix}")
 
 
 async def post_json(

@@ -377,7 +377,8 @@ def test_computer_use_stream_refuses_bad_scroll_target_and_keeps_valid_scroll():
                         {"functionCall": {"name": "scroll_at", "args": {"x": 100, "direction": "down"}}},
                         {"functionCall": {"name": "scroll_at", "args": {"x": 100, "y": 200, "direction": "down"}}},
                     ]
-                }
+                },
+                "finishReason": "STOP",
             }
         ]
     }
@@ -436,7 +437,8 @@ def test_computer_use_stream_sse_and_request_shape():
                                         }
                                     },
                                 ]
-                            }
+                            },
+                            "finishReason": "STOP",
                         }
                     ],
                     "usageMetadata": {"promptTokenCount": 1200, "candidatesTokenCount": 45},
@@ -882,7 +884,10 @@ def test_computer_use_thinking_defaults_and_400_retry():
         async def __aiter__(self):
             ev = {
                 "candidates": [
-                    {"content": {"parts": [{"functionCall": {"name": "click", "args": {"x": 500, "y": 500}}}]}}
+                    {
+                        "content": {"parts": [{"functionCall": {"name": "click", "args": {"x": 500, "y": 500}}}]},
+                        "finishReason": "STOP",
+                    }
                 ]
             }
             yield f"data: {json.dumps(ev)}\n\n".encode("utf-8")
