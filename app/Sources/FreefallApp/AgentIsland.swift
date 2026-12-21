@@ -295,7 +295,7 @@ struct AgentIsland: View {
                         .font(T.title).lineLimit(1).minimumScaleFactor(0.82)
                     if state.live && state.liveReady && state.micBars != nil && state.menuBarMicWarning == nil {
                         Text(state.turnProgress == .done || state.turnProgress == .question
-                             ? signalDescription : tr("说完稍停，随时开口打断", "Speak to interrupt"))
+                             ? signalDescription : tr("随时开口打断", "Interrupt anytime"))
                             .font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
                     } else if !state.live && !session.transcript.isEmpty {
                         Text(session.transcript).font(T.caption).lineLimit(1)
