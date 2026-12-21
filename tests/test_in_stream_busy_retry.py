@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from functools import partial
 from unittest.mock import AsyncMock
 
 import httpx
@@ -12,6 +13,8 @@ from freefall.providers.anthropic import AnthropicProvider
 from freefall.providers.base import ProviderError, blip_delay
 from freefall.providers.gemini import GeminiProvider
 from freefall.providers.openai_compatible import OpenAICompatibleProvider
+from freefall.providers.openai_responses import OpenAIResponses
+from freefall.providers.vercel import VercelProvider
 from test_brain import _live
 
 URL = "https://model.example.invalid"
@@ -35,6 +38,10 @@ def run(monkeypatch, provider, messages, *, cancel=False):
         try:
             async with httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False) as client:
                 monkeypatch.setattr(_http, "client", lambda _base: client)
+                if isinstance(provider, OpenAIResponses):
+                    # Responses owns its own client, separate from the shared SSE helper.
+                    factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond), trust_env=False)
+                    monkeypatch.setattr(httpx, "AsyncClient", factory)
                 if cancel:
                     with pytest.raises(asyncio.CancelledError):
                         await brain.run("describe the page")
@@ -96,3 +103,33 @@ def test_desktop_deepseek_observes_busy_codes_only_before_output(monkeypatch):
     assert run(monkeypatch, provider, [CHAT_BUSY]) == (2, [1.0])
     partial = {"choices": [{"delta": {"content": "unfinished"}}]}
     assert run(monkeypatch, provider, [partial, CHAT_BUSY]) == (1, [])
+
+
+@pytest.mark.parametrize("responses", [True, False])
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"message": "Invalid choice. Earlier HTTP 503 from gateway."},
+        {"code": None, "message": "Earlier HTTP 429 from gateway."},
+        {"code": "server_error", "message": "Earlier HTTP 503 from gateway."},
+    ],
+)
+def test_error_event_does_not_retry_a_quoted_http_status(monkeypatch, responses, error):
+    if responses:
+        provider = OpenAIResponses("fixture", api_key="test", base_url=URL)
+        event = {"type": "response.failed", "response": {"error": error}}
+    else:
+        provider = VercelProvider("fixture", "test", URL)
+        event = {"error": error}
+    assert run(monkeypatch, provider, [event]) == (1, [])
+
+
+def test_partial_output_prevents_a_parser_retry(monkeypatch):
+    provider = VercelProvider("fixture", "test", URL)
+    tool = {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "fixture"}}]}}]}
+    assert run(monkeypatch, provider, [tool, {"error": {"message": "Tool call parsing failed"}}]) == (1, [])
+
+    responses = OpenAIResponses("fixture", api_key="test", base_url=URL)
+    text = {"type": "response.output_text.delta", "delta": "unfinished"}
+    error = {"type": "error", "error": {"message": "Tool call parsing failed"}}
+    assert run(monkeypatch, responses, [text, error]) == (1, [])

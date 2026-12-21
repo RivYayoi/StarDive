@@ -72,6 +72,7 @@ class OpenAIResponses:
                 # SSE is UTF-8 with one optional leading BOM, even when it spans chunks.
                 response.encoding = "utf-8-sig"
                 saw_event = False
+                received = False
                 async for line in _sse_lines(response):
                     if not line.startswith("data:"):
                         continue
@@ -89,6 +90,10 @@ class OpenAIResponses:
                         raise ProviderError(f"{host} sent a reply that is not valid JSON") from None
                     saw_event = True
                     kind = event.get("type") if isinstance(event, dict) else None
+                    if isinstance(kind, str) and kind.startswith(
+                        ("response.output_", "response.function_call_arguments.")
+                    ):
+                        received = True
                     if kind == "response.output_text.delta":
                         delta = event.get("delta")
                         if not isinstance(delta, str):
@@ -108,7 +113,10 @@ class OpenAIResponses:
                         "response.incomplete",
                         "response.refusal.done",
                     ):
-                        raise ProviderError(f"OpenAI Responses: {kind}" + _event_reason(event))
+                        # A Responses event can quote an earlier HTTP failure.
+                        raise ProviderError.from_stream(
+                            f"OpenAI Responses: {kind}" + _event_reason(event), None, received=received
+                        )
                 if not saw_event:
                     kind = response.headers.get("content-type", "").split(";")[0] or "no content type"
                     raise ProviderError(f"{host} sent no stream events (reply type {kind})")
