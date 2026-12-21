@@ -37,6 +37,7 @@ from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..live.ark import ArkConversation
+from ..live.local_wake import VoiceContext
 from ..live.seed_agent import SeedRealtimeAgent, current_action
 from ..providers import ProviderError, get_provider
 from ..providers.openrouter import OpenRouterProvider, ReasoningHint
@@ -327,6 +328,7 @@ class Session:
         self.local = ws is None
         self.cfg = cfg
         self.id = "s_" + uuid.uuid4().hex
+        self.voice_context = VoiceContext()
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
         self._validated_jpeg: tuple[bytes, int, int] | None = None

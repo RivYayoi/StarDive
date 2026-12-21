@@ -1744,7 +1744,9 @@ final class AppState: ObservableObject {
                 self.audioWatchLock.unlock()
             }
             if matched && self.usesSeedRealtime {
-                self.liveDetail = tr("豆包实时音视频传输中", "Streaming screen and audio to Doubao Voice")
+                self.liveDetail = self.hostedVoice
+                    ? tr("本地监听中，说话时自动连接锐识", "Listening locally. Speech connects to Raixis.")
+                    : tr("豆包实时音视频传输中", "Streaming screen and audio to Doubao Voice")
             } else if l.on && LiveProviders.isDoubao(l.provider) {
                 self.liveDetail = tr("锐识 Dive 正在按句听写", "Raixis Dive: speak, then pause")
             } else {
@@ -2258,8 +2260,8 @@ final class AppState: ObservableObject {
         let extra = usesJev ? tr("TypeSafe Jev 会按需接收插话转写、目标描述、控件或所选画面，用于判断插话、定位和核对结果。", "TypeSafe Jev may receive interruption transcripts, target descriptions, controls or the shared view to identify requests, locate targets and verify results. ") : ""
         let relay = usesHostedJev ? tr("锐识网关转发以下判断请求。", "Raixis relays Jev requests. ") : ""
         if hostedVoice {
-            return relay + extra + tr("唤起小岛后，锐识会持续向豆包转发麦克风声音和所选画面，静默也可能计费。点雪花键「冻结监听」或连按两次 Esc 可停止传输和新增监听费用。停止任务仍会监听。",
-                                      "Raixis streams microphone audio and the shared view to Doubao, even during billable silence. Freeze listening or press Esc twice to stop streaming and further listening charges. Stopping a task keeps listening on.")
+            return relay + extra + tr("本机检测到说话后，锐识会向豆包转发声音和所选画面，包括开口前最多半秒的声音。通话按时长计费，任务和回复结束后静默约 5 秒自动断开。点雪花键「冻结监听」或连按两次 Esc 可关麦并停止新增监听费用。停止任务仍会监听。",
+                                      "Speech detected locally starts a timed call via Raixis to Doubao with your shared view and up to half a second of preceding audio. Calls end after about 5 quiet seconds following tasks and replies. Freeze listening or press Esc twice to turn off the microphone and stop further listening charges. Stopping a task keeps listening on.")
         }
         return relay + extra + tr("唤起小岛后，即使不说话，也会持续向豆包语音发送所选画面和麦克风声音。点「停止监听」或连按两次 Esc 结束传输。停止任务后仍会监听。",
            "Summoning the island streams your selected screen and microphone audio to Doubao Voice even while silent. Use Stop Listening or press Esc twice to end streaming. Stopping a task keeps the microphone on.")

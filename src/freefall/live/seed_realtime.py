@@ -25,6 +25,7 @@ from ..config import SEED_REALTIME, ws_proxy
 from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage, resample_pcm16
+from .local_wake import VoiceContext
 
 _URL = "wss://openspeech.bytedance.com/api/v3/realtime"
 _MODEL = SEED_REALTIME.partition(":")[2]
@@ -336,6 +337,7 @@ class SeedRealtimeBackend:
         self.model = model
         self.name = f"raixis-realtime:{model}" if hosted_session else f"seed-realtime:{model}"
         self._hosted_session = hosted_session
+        self.voice_context: VoiceContext | None = None
         self.terminal_error = None
         self._key = (api_key or "").strip()
         self._ws: ClientConnection | None = None
@@ -352,6 +354,11 @@ class SeedRealtimeBackend:
         self.observe: Callable[[str], None] | None = None
         self._new_caption = True
         self.on_delivery: Callable[[str, str], None] | None = None
+
+    @property
+    def reply_pending(self) -> bool:
+        r = self._replies
+        return bool(r.phase is _Phase.ACTIVE or r.batches or r.classifying or r.asr_open or r.trigger)
 
     @property
     def waiting_for_input(self) -> bool:
@@ -465,13 +472,37 @@ class SeedRealtimeBackend:
                 ws = await _Connect(
                     url,
                     additional_headers=headers,
+                    subprotocols=["raixis.context.v1"] if self.voice_context else None,
                     ssl=ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss:") else None,
                     proxy=ws_proxy(url),
                     close_timeout=2,
                 )
+                resume_owner = None
+                if self.voice_context and getattr(ws, "subprotocol", None) == "raixis.context.v1":
+                    status = await self._receive(ws)
+                    if status["type"] != "raixis.context" or type(status.get("resuming")) is not bool:
+                        raise ValueError("Invalid voice context")
+                    payload["session"]["instructions"] += self.voice_context.restore(
+                        status["owner"], status["resuming"]
+                    )
+                    if status["resuming"]:
+                        resume_owner = status["owner"]
                 await ws.send(json.dumps(payload))
                 while True:
-                    kind = (await self._receive(ws))["type"]
+                    event = await self._receive(ws)
+                    kind = event["type"]
+                    if kind == "raixis.context":
+                        if (
+                            not resume_owner
+                            or not self.voice_context
+                            or event.get("owner") != resume_owner
+                            or event.get("resuming") is not False
+                        ):
+                            raise ValueError("Unexpected voice resume fallback")
+                        payload["session"]["instructions"] = system + self.voice_context.restore(resume_owner, False)
+                        resume_owner = None
+                        await ws.send(json.dumps(payload))
+                        continue
                     if kind == "session.created":
                         self._ws = ws
                         self._closed_ack = False
@@ -511,7 +542,7 @@ class SeedRealtimeBackend:
         except Exception:
             raise ProviderError("Seed-Realtime send failed") from None
 
-    async def send_audio(self, pcm: bytes, rate: int) -> None:
+    async def send_audio(self, pcm: bytes, rate: int, *, catching_up: bool = False) -> None:
         if rate != 24000:
             raise ProviderError("Seed-Realtime requires 24 kHz client PCM")
         # Packetize before resampling: even a split sample survives, and each
@@ -524,7 +555,8 @@ class SeedRealtimeBackend:
             # Keep the packet clock anchored across scheduler jitter. Allow
             # at most 10 ms of catch-up, never a burst after a long stall.
             now = time.monotonic()
-            self._next = now + 0.020 if now - self._next >= 0.020 else max(self._next + 0.020, now + 0.010)
+            interval = 0.010 if catching_up else 0.020
+            self._next = now + interval if now - self._next >= interval else max(self._next + interval, now + 0.010)
             if len(self._pcm) < _PACKET:
                 return  # takeover cleared the buffer during pacing
             pcm_packet = bytes(self._pcm[:_PACKET])
@@ -626,7 +658,7 @@ class SeedRealtimeBackend:
                 replies.require_input
                 and replies.asr_open
                 and replies.trigger != "speech"
-                and (kind == "response.created" or replies.early)
+                and (kind in ("response.created", "response.output_audio.started") or replies.early)
                 and not (kind == "response.canceled" and event.get("response_id") == replies.rid)
             ):
                 # Some streams start generation before the final transcript.
@@ -702,6 +734,23 @@ class SeedRealtimeBackend:
                     yield item
                 if event["type"] == _ASR + "completed" and self._replies.early:
                     early, self._replies.early = self._replies.early, []
+                    # Seed can send synthesized audio before response.created. Bind it only
+                    # to the matching question, after acceptance of the user's transcript.
+                    if early[0]["type"] == "response.output_audio.started":
+                        qid = early[0].get("question_id")
+                        for i, candidate in enumerate(early):
+                            if candidate["type"] == "response.created":
+                                if (
+                                    qid
+                                    and qid == candidate.get("question_id")
+                                    and all(e["type"].startswith("response.output_audio.") for e in early[:i])
+                                ):
+                                    early.insert(0, early.pop(i))
+                                else:
+                                    early = early[i:]
+                                break
+                        else:
+                            early = []
                     for deferred in early:
                         if self._replies.phase is _Phase.WAITING_FOR_INPUT:
                             break
