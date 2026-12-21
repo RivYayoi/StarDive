@@ -1065,6 +1065,24 @@ import Testing
         }
     }
 
+    @Test func anUnreadableBaselineCannotProveThatExistingTextWasInserted() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, poster: poster)
+        ex.axTypeSettleTimeout = 0
+        var writes: [String] = []
+        let field = Executor.AXTextField(
+            readValue: { writes.isEmpty ? nil : "10" },
+            isSettable: { $0 == kAXSelectedTextAttribute || $0 == kAXValueAttribute },
+            set: { attribute, _ in writes.append(attribute); return true }
+        )
+        let result = ex.typeIntoElement("0", pid: 42, mapping: nil, focus: { true },
+                                        axInsert: { ex.axType("0", field: field, planned: []) },
+                                        clickCenter: { Issue.record("unexpected click"); return Executor.axFocusFailed })
+        #expect(result.error == "insertion_unverified" && !result.ok)
+        #expect(result.via == "ax-insert" && result.observed["value"] == nil)
+        #expect(writes == [kAXSelectedTextAttribute] && poster.log.isEmpty)
+    }
+
     @Test func valueOnlyEditorKeepsTheCaretAndSelectionForKeyFallback() {
         let ex = Executor(mode: .background, poster: RecordingPoster())
         var field = Executor.AXTextField(readValue: { "前后" }, isSettable: { $0 == kAXValueAttribute },
@@ -1189,6 +1207,26 @@ import Testing
         )
         #expect(ex.axType("hello", field: noopField, planned: [])?.error == "insertion_unverified")
         #expect(noopSets == 1)
+    }
+
+    @Test func axTypeChecksTheWholeDraftButReportsOnlyItsSummary() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0
+        let draft = String(repeating: "文", count: 220)
+        for attribute in [kAXSelectedTextAttribute, kAXValueAttribute] {
+            var stored = draft
+            let field = Executor.AXTextField(
+                readValue: { stored },
+                isSettable: { $0 == attribute },
+                set: { name, value in
+                    stored = name == kAXSelectedTextAttribute ? stored + value : value
+                    return true
+                }
+            )
+            let out = ex.axType("追加", field: field, planned: [])
+            #expect(out?.ok == true && stored == draft + "追加")
+            #expect(out?.observed["value"] == String(draft.prefix(200)))
+        }
     }
 
     @Test func axTypeRequiresCountIncreaseWhenAppendingDuplicateTextViaAXValue() {
