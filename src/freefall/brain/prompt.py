@@ -152,6 +152,27 @@ BACKGROUND_HINT = (
     "check the result on the screenshot, and a Feedback line always comes before this advice."
 )
 
+NAVIGATION_CHECK = (
+    "Verify the user's requested outcome in the latest view. A dispatched command, attempt, selection or "
+    "claim of success alone is insufficient. For a folder, its title or path must now identify the requested "
+    "directory. An empty folder is valid. Check every requested step."
+)
+
+
+def folder_hint(row: int, shortcut: bool) -> str:
+    method = (
+        f"Select row #{row} and use the requested shortcut only once the intended row is selected."
+        if shortcut
+        else f"On the first turn double the center of row #{row} using its current @ coordinates (double X Y)."
+    )
+    return (
+        f"The visible list has one matching folder row. {method} "
+        "The name may look like a file extension or a button label. Confirm its kind in the same row. "
+        "When clear, emit the action directly without drawing, labeling or a preliminary wait. "
+        "End the turn after the open action. The client checks the resulting view. " + NAVIGATION_CHECK
+    )
+
+
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
 
 POINT_PROMPT = """
