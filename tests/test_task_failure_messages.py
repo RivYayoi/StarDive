@@ -140,3 +140,45 @@ def test_timeout_is_logged(capsys):
     errors, notes, _ = finish(raises=TimeoutError())
     assert errors == [{"code": "timeout", "message": "Task exceeded its time limit"}]
     assert "timeout: Task exceeded its time limit" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "code, hint",
+    [
+        ("open_not_found", "check app or folder name"),
+        ("off_target_app", "use the shared app"),
+        ("background_focus", "cannot focus in Background"),
+        ("no_target_app", "no target app"),
+        (None, "step not approved"),
+        ("unknown", "command failed or denied"),
+    ],
+)
+def test_only_the_final_refusal_supplies_a_fixed_stop_hint(code, hint, capsys):
+    from freefall.clock import ActionTiming
+
+    generic = "command failed or denied"
+    previous = ActionTiming(1, 1, 'open "Private title"', extra={"cmd_id": "c1", "error": "open_not_found"})
+    extra = {"cmd_id": "c2", "verdict": "deny" if code is None else "allow"}
+    last = ActionTiming(2, 1, 'type "Private text"', extra=extra)
+    if code:
+        last.extra["error"] = code + ": Private name\nPrivate path"
+    result = RunResult("stopped", summary=generic, turns=2, timings=[previous, last])
+    errors, notes, state = finish(result)
+    expected = "Task stopped: " + hint
+    assert state == "stopped" and result.summary == generic
+    assert errors == [{"code": "stopped", "message": expected}]
+    assert notes == [expected] and len(expected) <= 40
+    assert "Private" not in capsys.readouterr().err
+
+    result.summary = "Esc pressed twice"
+    assert failure_message(result) == "Task stopped: Esc pressed twice"
+
+
+def test_stop_message_ignores_old_skipped_and_cleanup_steps():
+    from freefall.clock import ActionTiming
+
+    result = RunResult("stopped", summary="command failed or denied", turns=2)
+    for turn, flags in [(0, {}), (1, {}), (2, {"skipped": "stopped"}), (2, {"repeat_skipped": True})]:
+        extra = {"cmd_id": "c1", "error": "open_not_found", **flags}
+        result.timings = [ActionTiming(turn, 1, "previous", extra=extra)]
+        assert failure_message(result) == "Task stopped: command failed or denied"
