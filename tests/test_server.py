@@ -479,8 +479,16 @@ def test_desktop_step_matches_the_dispatched_pointer(arrival):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("moved", [False, True])
-def test_desktop_approval_checks_the_full_mapping_before_reporting_a_step(monkeypatch, moved):
+@pytest.mark.parametrize(
+    ("moved", "approved", "floor", "error"),
+    [
+        (False, True, None, None),
+        (True, True, None, "approval_stale"),
+        (True, False, 17, "stale_target"),
+        (True, False, 18, "no_frame_mapping"),
+    ],
+)
+def test_desktop_mapping_checks_precede_the_step(monkeypatch, moved, approved, floor, error):
     from freefall.server import windows_ui
 
     as_brain_host(monkeypatch, "windows")
@@ -490,7 +498,8 @@ def test_desktop_approval_checks_the_full_mapping_before_reporting_a_step(monkey
         s.modes.add("drive")
         s.platform, s.mode = "windows", "drive"
         s.owner = s.consent = True
-        s.cmd_id = "approved"
+        s.cmd_id = "test"
+        s.mapping_floor = floor
         s.request = AsyncMock(return_value={"ok": True})
         events = []
         s.desktop = SimpleNamespace(send=lambda name, **data: events.append((name, data)), surface=windows_ui.surface)
@@ -499,7 +508,9 @@ def test_desktop_approval_checks_the_full_mapping_before_reporting_a_step(monkey
             s.media(frame(17))
             old = s.ring.newest()
             old.meta.update(display=7, region=[300, 0, 128, 96], scale=1)
-            s.desktop_approval = (s.cmd_id, old)
+            s.desktop_approval = (s.cmd_id, old) if approved else None
+            if not approved:
+                old.meta["meta_received"] = True
 
             async def during_label(value):
                 assert value == "Working"
@@ -514,12 +525,16 @@ def test_desktop_approval_checks_the_full_mapping_before_reporting_a_step(monkey
             result = await WireSink(s).execute(parse_line("click 5 5"), old)
             s.wait_for_frame_meta.assert_not_awaited()
             assert s.desktop_approval is None
-            if moved:
-                assert result.error == "approval_stale"
+            assert result.error == error
+            if error:
                 s.request.assert_not_awaited()
-                assert events == [("approval_stale", {"cause": "geometry"})]
+                if error == "approval_stale":
+                    assert events == [("approval_stale", {"cause": "geometry"})]
+                elif error == "no_frame_mapping":
+                    assert events == [("frame_refresh", {"same": False}), ("input_refused", {"reason": error})]
+                else:
+                    assert events == []
             else:
-                assert result.error is None
                 s.request.assert_awaited_once()
                 (sent,) = s.request.await_args.kwargs["cmds"]
                 (name, step), ack = events

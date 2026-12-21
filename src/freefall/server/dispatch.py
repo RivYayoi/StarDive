@@ -690,6 +690,7 @@ class WireSink(Executor):
             and (not s.display_inbox or not s.display_inbox.still_current(self.display_versions, s.clock.now()))
         ):
             return ExecResult(cmd, error="stale_target: reread the changed or missing reference screen")
+        mapping_available = True
         if check_approval:
             # A click refers to the model's source image. Keys refer to the
             # focused view at approval, which may already contain typed text.
@@ -704,12 +705,14 @@ class WireSink(Executor):
             and cmd.verb in MUTATING
             and cmd.verb != "open"
             and cmd.verb not in ELEMENT_REF_VERBS
-            and not _refresh_windows_mapping(s, frame, item)
         ):
+            mapping_available = _refresh_windows_mapping(s, frame, item)
+        # A discarded Windows mapping has its own refusal and recovery hint.
+        if outdated and mapping_available:
+            return ExecResult(cmd, error="stale_target")
+        if not mapping_available:
             s.desktop.send("input_refused", reason="no_frame_mapping")
             return ExecResult(cmd, error="no_frame_mapping")
-        if outdated:
-            return ExecResult(cmd, error="stale_target")
         s.sent_cmd_id = s.cmd_id
         if desktop:
             # Record only dispatched steps, with the checked target and no typed content.
