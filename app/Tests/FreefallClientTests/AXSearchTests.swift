@@ -98,6 +98,12 @@ import Testing
         #expect(a?.bundleIdentifier != "com.apple.finder")
     }
 
+    @Test(arguments: [pid_t(-1), pid_t(0)])
+    func missingPIDsDoNotEstablishTheFrontmostApp(_ pid: pid_t) {
+        #expect(ClientSession.reportedFrontmost(name: "Fixture", pid: pid, hasTarget: true, targetPID: pid) == nil)
+        #expect(ClientSession.reportedBundle("fixture.app", frontPID: pid, keysPID: pid) == nil)
+    }
+
     @Test func stateReportsNoOtherFrontmostAppWhileATargetIsSet() {
         #expect(ClientSession.reportedFrontmost(name: "Mail", pid: 10, hasTarget: true, targetPID: 20) == nil)
         #expect(ClientSession.reportedFrontmost(name: "Mail", pid: 10, hasTarget: true, targetPID: nil) == nil)

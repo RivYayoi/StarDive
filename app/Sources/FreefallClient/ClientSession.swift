@@ -960,7 +960,7 @@ public final class ClientSession {
 
     func targetFrontmost() -> Bool {
         if let check = targetFrontmostCheck { return check() }
-        guard let t = config.targetApp, let pid = Apps.find(t)?.processIdentifier else { return false }
+        guard let t = config.targetApp, let pid = Apps.find(t)?.processIdentifier, pid > 0 else { return false }
         return Apps.frontmost?.processIdentifier == pid
     }
 
@@ -1176,7 +1176,7 @@ public final class ClientSession {
     /// app's; on the whole screen, whichever app is in front.
     static func reportedFrontmost(name: String?, pid: pid_t?, hasTarget: Bool, targetPID: pid_t?) -> String? {
         guard hasTarget else { return name }
-        guard let pid, let targetPID, pid == targetPID else { return nil }
+        guard let pid, pid > 0, let targetPID, pid == targetPID else { return nil }
         return name
     }
 
@@ -1186,7 +1186,7 @@ public final class ClientSession {
     /// in front: a Return for a chat window behind must not borrow the
     /// exemption of the editor in front. Unknown or over 255 characters: nil.
     static func reportedBundle(_ bundle: String?, frontPID: pid_t?, keysPID: pid_t?) -> String? {
-        guard let bundle, bundle.count <= 255, let frontPID, let keysPID, frontPID == keysPID else { return nil }
+        guard let bundle, bundle.count <= 255, let frontPID, frontPID > 0, let keysPID, frontPID == keysPID else { return nil }
         return bundle
     }
 

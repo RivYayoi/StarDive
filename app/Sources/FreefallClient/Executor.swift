@@ -267,19 +267,25 @@ public final class Executor {
 
     public func targetPID(at point: CGPoint?) -> pid_t? {
         if let name = targetApp {
-            return Apps.find(name)?.processIdentifier
+            guard let app = Apps.find(name), !app.isTerminated else { return nil }
+            let pid = app.processIdentifier
+            return pid > 0 ? pid : nil
         }
-        if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
+        if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid > 0 ? pid : nil }
         if let path = launchingPath {
             // A Background `open` of an app still launching: its keys wait for
             // it, and never go to the app used before or the one in front.
             guard let pid = waitRunning(path) else { return nil }
             launchingPath = nil
             lastPID = pid
-            return pid
+            return pid > 0 ? pid : nil
         }
-        if let last = lastPID { return last }
-        if let f = Apps.frontmost?.processIdentifier, f != ownPID { return f }
+        // A present but invalid PID must not fall through to the app in front.
+        if let last = lastPID { return last > 0 ? last : nil }
+        if let app = Apps.frontmost, !app.isTerminated {
+            let pid = app.processIdentifier
+            if pid > 0, pid != ownPID { return pid }
+        }
         return nil
     }
 
