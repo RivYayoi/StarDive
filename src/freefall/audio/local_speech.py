@@ -352,10 +352,12 @@ def downloaded(exclude: str = "") -> str | None:
 
 def _candidate_sources(target: Path, model: LocalModel, remote: str, copies: Iterable[Path]) -> list[Path]:
     folders = (model.folder, *model.copy_folders)
-    out = [target]
+    out = []
     for root in copies:
         for folder in folders:
-            out.append(root / folder / remote)
+            candidate = root / folder / remote
+            if candidate != target:
+                out.append(candidate)
     return out
 
 
@@ -385,6 +387,13 @@ def install(
     try:
         for name, (remote, size, sha) in model.files.items():
             target = folder / name
+            if target.is_file() and target.stat().st_size == size:
+                with target.open("rb") as current:
+                    verified = hashlib.file_digest(current, "sha256").hexdigest() == sha
+                if verified:
+                    done += size
+                    progress(done / total)
+                    continue
 
             # The helper runs within this iteration with these file values.
             def save(chunks: Iterable[bytes], target=target, size=size, sha=sha, done=done) -> bool:
