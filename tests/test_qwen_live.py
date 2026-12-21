@@ -271,6 +271,53 @@ def test_bad_function_arguments_never_execute(socket, arguments):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_closing_qwen_live_publishes_its_cancelled_delegate(socket, monkeypatch, failure):
+    from freefall.providers.fake import FakeProvider
+
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script="wait 100\n"))
+
+    async def run():
+        handshake(socket)
+        s = Session(config(provider="fake:fixture"), ws=AsyncMock())
+        sent = asyncio.Event()
+        states, commands = [], []
+
+        async def emit(kind, **data):
+            if kind == "computer.commands":
+                commands.extend(cmd["line"] for cmd in data["cmds"])
+                sent.set()  # Leave this one command waiting for its acknowledgement.
+            if kind == "task.updated":
+                states.append(data["state"])
+
+        s.emit = emit
+        try:
+            s.ring.push(frame())
+            await s.live_start()
+            old = s.live
+            socket.push(
+                "response.function_call_arguments.done",
+                name="task",
+                call_id="one",
+                arguments=json.dumps({"op": "delegate", "text": "draft notes"}),
+            )
+            socket.push("response.done", response={"status": "completed"})
+            await sent.wait()
+            assert s.status == "Working" and states == ["active"]
+            if failure:
+                socket.push("error", error={"code": "quota_exceeded"})
+                await old.loops[0]
+            else:
+                await s.live_stop()
+            assert s.job.cancelled() and s.live is None and not s.turn_busy() and not s.pending
+            assert commands == ["wait 100"]
+            assert s.status == "Listening" and states == ["active", "stopped"]
+        finally:
+            await s.close()
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
 @pytest.mark.parametrize("outcome", ["completed", "needs_input", "stopped", None])
 def test_delegate_reports_actual_task_result_without_unsolicited_user_text(socket, outcome):
     async def run():

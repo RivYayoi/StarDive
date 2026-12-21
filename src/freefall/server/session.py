@@ -2280,6 +2280,7 @@ class Session:
                 agent.end_reason = "disconnected"
             self._last_seed_metrics = agent.diagnostics()
         starts = self.live_starts
+        delegated = getattr(agent, "_delegated_job", None)
         try:
             await agent.close()
         finally:
@@ -2291,6 +2292,20 @@ class Session:
             if notify and self.live is None and self.live_starts == starts:
                 detail = {"error": "live session closed"} if disconnected else {}
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
+                if (
+                    delegated is not None
+                    and self.job is delegated
+                    and delegated.cancelled()
+                    and self.live_starts == starts
+                    and not self._closed
+                    and not self.turn_busy()
+                    and self.status in ("Thinking", "Working")
+                ):
+                    # A synchronous delegate was stopped silently by LiveAgent.close.
+                    # Restore its final status only if nothing else took over the turn.
+                    await self.label("Listening")
+                    if not self._closed:
+                        await self.publish_tasks()
                 if isinstance(agent, ArkConversation) and not self.turn_busy() and self.status == "Thinking":
                     await self.label("Listening")
 
