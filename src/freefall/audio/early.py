@@ -97,6 +97,7 @@ class EarlyTranscriber:
     _valid: bool = False  # only quiet audio arrived after the snapshot
     _task: asyncio.Task | None = None
     _rest: bytes = b""  # an incomplete window carried to the next chunk
+    _covered_rest: int = 0  # prefix of _rest already in the early snapshot
 
     @property
     def _window_bytes(self) -> int:
@@ -123,9 +124,12 @@ class EarlyTranscriber:
         whole = len(data) - len(data) % step
         self._rest = data[whole:]
         for i in range(0, whole, step):
-            level = self._level(data[i : i + step])
+            # Preserve the 30 ms grid, but judge only sound after the snapshot.
+            window = data[i + self._covered_rest : i + step]
+            self._covered_rest = 0
+            level = self._level(window)
             if level == "quiet" or (level == "sound" and not self._heard):
-                self._silent += step // 2
+                self._silent += len(window) // 2
                 continue
             if level == "voice":
                 self._heard = True
@@ -145,10 +149,12 @@ class EarlyTranscriber:
 
     def flush(self) -> None:
         """Check for resumed speech in the last, incomplete window before take()."""
-        if self._valid and self._rest and self._level(self._rest) != "quiet":
+        tail = self._rest[self._covered_rest :]
+        if self._valid and tail and self._level(tail) != "quiet":
             self._valid = False
             self.stats.discarded += 1
         self._rest = b""
+        self._covered_rest = 0
 
     def _start(self, pcm: bytes) -> None:
         try:
@@ -156,6 +162,7 @@ class EarlyTranscriber:
         except RuntimeError:
             return  # no event loop: the caller transcribes at the end as before
         self._snap_len = len(pcm)
+        self._covered_rest = len(self._rest)
         self._valid = True
         self.stats.started += 1
         self._task = loop.create_task(self.stt.transcribe(pcm, self.rate))
@@ -165,6 +172,7 @@ class EarlyTranscriber:
 
         None also when the early run failed: the caller then transcribes the
         whole recording, which reports any error the usual way."""
+        self.flush()
         task, valid = self._task, self._valid
         self._task, self._valid, self._snap_len = None, False, None
         if task is None:
