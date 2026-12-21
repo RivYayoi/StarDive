@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from freefall.decide.base import Question
-from freefall.decide.jev import JevDecider
+from freefall.decide.jev import JevDecider, RaixisJevDecider
 from freefall.decide.nemotron import NemotronDecider
 from freefall.decide.openai_decisions import OpenAIDecisions
 from freefall.decide.structured import StructuredDecider
@@ -86,6 +86,24 @@ class AdapterTests(IsolatedAsyncioTestCase):
             result = await JevDecider(api_key="test").decide(QUESTIONS[:1], images=[FRAME])
         self.assertEqual(result[0].probability, 0.9)
 
+    async def test_jev_boxes_use_the_original_image(self):
+        box = {"left": 0.6, "top": 0.2, "right": 0.8, "bottom": 0.4}
+        answer = {"type": "box", "confidence": 0.95, "box": box}
+
+        def handle(request):
+            self.assertEqual(str(request.url), "https://api.typesafe.ai/v1/systemone")
+            self.assertEqual(request.headers.get("typesafe-danger-zone-images"), "true")
+            self.assertEqual(json.loads(request.content)["questions"]["target"]["type"], "box")
+            return httpx.Response(200, json={"answers": {"target": answer}})
+
+        jev = JevDecider(api_key="test")
+        frame = Frame(b"abc", 1000, 600, 0)
+        for confidence, right, expected in [(0.95, 0.8, (700, 180)), (0.2, 0.8, None), (1, 1.1, None), (1, 0.1, None)]:
+            answer["confidence"] = confidence
+            box["right"] = right
+            with mock_http(handle):
+                self.assertEqual(await jev.locate("search", frame), expected)
+
     async def test_nemotron(self):
         def handle(request):
             self.assertEqual(str(request.url), "http://127.0.0.1:8000/v1/systemone")
@@ -139,6 +157,63 @@ class AdapterTests(IsolatedAsyncioTestCase):
         with mock_http(handle):
             result = await JevDecider(api_key="test").decide(QUESTIONS[:1], text="hi")
         self.assertEqual(result[0].probability, 0.4)
+
+    async def test_jev_gateway_uses_only_raixis_session(self):
+        def handle(request):
+            self.assertEqual(str(request.url), "https://api.raixis.com/api/seeddive/v1/systemone")
+            self.assertEqual(request.headers["authorization"], "Bearer account")
+            self.assertNotIn("typesafe-danger-zone-images", request.headers)
+            self.assertIn("assets", json.loads(request.content))
+            return httpx.Response(200, json={"answers": {"done": {"type": "noul", "noul": 0.8}}})
+
+        with (
+            patch.dict("os.environ", {"TYPESAFE_API_KEY": "unused", "RAIXIS_ACCESS_TOKEN": "unused"}),
+            patch("freefall.raixis_auth.get_access_token", return_value="account") as token,
+            mock_http(handle),
+        ):
+            result = await RaixisJevDecider().decide(QUESTIONS[:1], images=[FRAME])
+            token.assert_called_once_with(use_env_token=False)
+            self.assertEqual(result[0].probability, 0.8)
+
+    async def test_jev_gateway_does_not_fall_back_to_vendor_on_signout(self):
+        with (
+            patch("freefall.raixis_auth.get_access_token", return_value=None),
+            patch("httpx.AsyncClient") as client,
+            self.assertRaisesRegex(ValueError, "login required"),
+        ):
+            await RaixisJevDecider().decide(QUESTIONS[:1], text="test")
+        client.assert_not_called()
+
+    async def test_jev_reuses_pooled_client_and_caches_raixis_token_with_401_retry(self):
+        jev = JevDecider(api_key="test")
+        c1, eph1 = jev._borrow_client(timeout=30)
+        c2, eph2 = jev._borrow_client(timeout=30)
+        self.assertFalse(eph1)
+        self.assertFalse(eph2)
+        self.assertIs(c1, c2)
+        await jev.aclose()
+        self.assertTrue(c1.is_closed)
+
+        calls = []
+
+        def handle(request):
+            calls.append(request.headers["authorization"])
+            if len(calls) == 2:
+                return httpx.Response(401, json={"error": "expired"})
+            return httpx.Response(200, json={"answers": {"done": {"type": "noul", "noul": 0.9}}})
+
+        decider = RaixisJevDecider()
+        tokens = iter(["tok-1", "tok-2"])
+        with patch("freefall.raixis_auth.get_access_token", side_effect=lambda **_: next(tokens)) as get_tok:
+            with mock_http(handle):
+                r1 = await decider.decide(QUESTIONS[:1], text="first")
+            with mock_http(handle):
+                r2 = await decider.decide(QUESTIONS[:1], text="second")
+        self.assertEqual(r1[0].probability, 0.9)
+        self.assertEqual(r2[0].probability, 0.9)
+        # First call loads tok-1; second call hits cached tok-1 -> 401 -> refreshes tok-2 and retries.
+        self.assertEqual(calls, ["Bearer tok-1", "Bearer tok-1", "Bearer tok-2"])
+        self.assertEqual(get_tok.call_count, 2)
 
     async def test_jev_openrouter(self):
         def handle(request):

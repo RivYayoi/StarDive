@@ -121,10 +121,25 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
     app = os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
     spec = app_spec if app and app_spec else cfg.provider
     vendor = split_spec(spec)[0]
+    if vendor == "deepseek" and app and os.environ.get("STARDIVE_DESKTOP_UI") == "1":
+        # The Windows task dialog authorizes only this visual planner.
+        cfg.provider = spec
+        cfg.provider_note = ""
+        cfg.confirmations = True
+        cfg.pointer = cfg.live_provider = ""
+        cfg.grounder = spec
+        cfg.decider = "local"
+        cfg.stt = "off"
+        cfg.allowed_providers = []
+        cfg.allowed_deciders = []
+        cfg.key_envs["deepseek"] = ["DEEPSEEK_API_KEY"]
+        return
     if vendor not in ("ark", "raixis", "bailian"):
         return
     seed = vendor in ("ark", "raixis")
     if app:
+        if seed and "seed_trace" not in cfg.named:
+            cfg.seed_trace = True
         cfg.provider = spec
         cfg.provider_note = ""
         cfg.pointer = ""
@@ -663,15 +678,16 @@ def _model_fixes(
         fixes.append(f"The configured model {cfg.provider} needs a Raixis login. Run `stardive login` to sign in.")
     elif not usable and sys.platform == "win32":
         fixes.append(
-            "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. "
-            "For an offline demo run stardive run --provider fake:demo --text hi"
+            "No model is reachable. Run `stardive login` (Raixis account), set $env:OPENROUTER_API_KEY in PowerShell, "
+            "or start Ollama. For an offline demo run stardive run --provider fake:demo --text hi"
         )
     elif not usable:
         fixes.append(
-            "No model is reachable: no API key in the environment and no local server running. Pick one: "
+            "No model is reachable: no Raixis login, no API key in the environment, and no local server running. "
+            "Pick one: run `stardive login` (Raixis account, then --provider raixis:doubao-seed-2-2-turbo), "
             "export OPENROUTER_API_KEY=... (one key, many models), start Ollama (ollama serve), or "
             "use your ChatGPT plan: install the Codex CLI, run codex login, then --provider chatgpt:. "
-            "Using the app instead? Paste the key in StarDive.app > Settings > Models; the app hands it "
+            "Using the app instead? Sign in or paste a key in StarDive.app > Settings > Models; the app hands it "
             "only to the brain it starts, not to this terminal. To try it with no model at all: "
             "stardive run --provider fake:demo --text hi"
         )
