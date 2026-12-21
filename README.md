@@ -1,16 +1,15 @@
-<h1 align="center"><img src="assets/stardive-mark.png" alt="" width="42" align="absmiddle"> StarDive · 豆包桌面助手</h1>
+<h1 align="center"><img src="assets/stardive-og.jpg" width="100%" alt="StarDive · 豆包桌面助手"></h1>
 
-<p align="center">用语音或文字告诉它你想做什么。先看指引，再决定是否让它操作。</p>
+<p align="center">用中文语音操作 Mac。先让它指给你看，再决定哪一步交给它。</p>
 <p align="center"><a href="README.en.md">English</a>　·　<a href="DOUBAO.zh-CN.md">首次设置</a>　·　<a href="docs/design/README.md">设计规范</a>　·　<a href="MCP-CLIENTS.md">MCP 接入</a>　·　<a href="NOTICE.md">许可与致谢</a></p>
 
-<p align="center"><picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/seeddive-desktop-dark.png">
-  <img src="assets/seeddive-desktop-light.png" width="980" alt="StarDive 的豆包指令浮窗、单应用共享、操作模式和实时任务状态。使用模拟任务渲染。">
-</picture></p>
+<p align="center"><img width="348" src="assets/stardive-island-zh.png" alt="Agent Island 正在听，可随时开口打断"></p>
 
-**StarDive 0.0.10 源码版**由 [Starixs](https://github.com/starixs/StarDive) 维护。macOS 客户端支持中文按住说话、连续语音、屏幕指引和经授权的桌面操作。Windows 与 Linux 提供命令行预览。上图是旧版浮窗的模拟画面，新版将指令、语音状态和审批集中在 Agent Island。
+**StarDive 0.0.10 源码版**由 [Starixs](https://github.com/starixs/StarDive) 维护。macOS 客户端支持中文按住说话、连续语音、屏幕指引和经授权的桌面操作。Windows 与 Linux 提供命令行预览。
 
-比如，你想知道搜索框在哪里。选「指导」，说「指出搜索框，先别点」。找到后，可以自己输入，也可以选「后台」，说「输入苹果并搜索」。出现确认条时，请检查动作和对象，超时会拒绝。**本机豆包实时音视频会直接执行，连按两次 Esc 可以紧急停止。**
+在「指导」模式下，等 Agent Island 显示「正在听」，试着说 **「搜索框在哪儿？指给我看。」** StarDive 会在共享画面上标出位置。它回答时，你可以直接插话，追问「那筛选按钮呢？」
+
+**本机豆包实时音视频在后台和前台模式下会直接执行操作。点「停止」或连按两次 Esc 可以紧急停止。**
 
 <a id="install"></a>
 
@@ -30,8 +29,6 @@ make open
 - **限定范围**　用 `open -g app/build/FixtureApp.app` 打开测试窗口，选择「仅一个应用」并指定 FixtureApp。确认接收方和内容后再继续。全屏共享可能包括所有可见窗口。
 - **开始说话**　在设置的「语音」页打开「唤起小岛时自动开启连续语音」后，按 Shift + Command + 空格唤出 Agent Island 即可。看到「正在听」后直接说，停顿后自动处理，回复时可以插话。单句提问仍可按住 Control + 空格，松开提交。快捷键冲突时可在设置的「快捷键」页更改。
 
-<p align="center"><img width="312" src="assets/stardive-island-zh.png" alt="Agent Island 正在听，可随时开口打断"></p>
-
 本项目原名 SeedDive。从旧版 SeedDive、0.5.x 或 `base` 升级时，应用名称、钥匙串服务和存储目录均已更换（`com.starixs.StarDive`）。请重新授权并配置密钥。新版不会自动复制旧密钥、同意记录或历史。先退出占用同一端口的旧版服务。
 
 ## 选一种工作方式
@@ -43,9 +40,7 @@ make open
 | 后台 | 「在搜索框输入苹果，然后搜索。」 | 通过目标应用的控件实际执行，取决于其辅助功能支持。 |
 | 前台 | 「只点击一次搜索。」 | 需要单独允许前台控制并选中该模式，使用真实键盘和鼠标。 |
 
-选择「方舟按句」后，豆包会在停顿时收到录音片段。识别为请求后，再使用当前画面和控件文字规划。直接说话可以打断，单独说「停一下」可取消当前任务。**要关麦，请点「停止」或连按两次 Esc。** 已经执行的操作不会自动撤销。使用外接服务、其他模型或语音引擎时，重新核对共享对象。[了解数据去向](SECURITY.md)
-
-豆包连续语音交办的任务，只有审批卡给出口令时才能单独说「允许本次」或「拒绝」。每次只决定当前一步。语音识别无法核验说话人，请留意周围人声和外放。
+选择「方舟按句」后，豆包会在停顿时收到录音片段。识别为请求后，再使用当前画面和控件文字规划。直接说话可以打断，单独说「停一下」可取消当前任务。**要关麦，请点「停止」或连按两次 Esc。** 已经执行的操作不会自动撤销。语音识别无法核验说话人，请留意周围人声和外放。使用外接服务、其他模型或语音引擎时，重新核对共享对象。[了解数据去向](SECURITY.md)
 
 任务记录可按标题、结果或应用搜索，支持复制结果、查看步骤和核对已批准的操作。旧记录缺失的应用或审批不会补写。下次保存历史时，旧步骤中的键入原文会替换为操作类别。
 
