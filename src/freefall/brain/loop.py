@@ -1796,6 +1796,10 @@ class Brain:
             or (self.frame_ready and frame is not None and not self.frame_ready(frame))
         )
 
+    async def _frame_hints(self, frame: Frame) -> list[str]:
+        """Optional local landmarks, valid only for this exact planner image."""
+        return []
+
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         frames = self.ring.latest(self.cfg.frames_per_turn)
@@ -1871,6 +1875,9 @@ class Brain:
                 "If the target is on another screen, ask the user to select it for input. "
                 "If more than one screen matches, ask which. Screens may have different capture times."
             )
+        landmarks = await self._frame_hints(frame)
+        if landmarks and (self.killswitch.stopped or (self.frame_ready and not self.frame_ready(frame))):
+            return 0, False
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         parts = dict(
@@ -1885,7 +1892,7 @@ class Brain:
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
             transcript=self.transcript,
             cursor_px=cursor_px,
-            hints=self.hints,
+            hints=[*self.hints, *landmarks],
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=table.lines(self.space) if table else None,
