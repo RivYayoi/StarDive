@@ -47,7 +47,7 @@ _NUMBERS = frozenset("stream view latest serial age_ms elapsed_ms count candidat
 _FLAGS = frozenset(
     """
     direct jev ax context memory app_only had_click playing waiting stop speak text_present send_claim_hint audio
-    continuation contact return_key clarify found described targeted needs_replan
+    continuation contact return_key clarify found described targeted needs_replan output_suppressed
 """.split()
 )
 _VALUES = {

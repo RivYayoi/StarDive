@@ -90,6 +90,61 @@ def test_instant_pointer_keeps_its_frame_mapping(phase, change):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("same", None),
+        ("changed", "no_frame_mapping"),
+        ("approval_changed", "approval_stale"),
+        ("approval_late_crop", "approval_stale"),
+        ("late_crop", "stale_target"),
+    ],
+)
+def test_instant_pointer_preserves_windows_approval_and_mapping_checks(case, expected):
+    from unittest.mock import Mock
+
+    from freefall.server.dispatch import WireSink
+
+    async def run():
+        s = Session(Config(provider="fake", decider="fake", grounder=""), ws=AsyncMock())
+        try:
+            s.desktop = Mock()
+            s.owner, s.platform, s.mode = True, "windows", "drive"
+            s.modes, s.consent, s.cmd_id = ["drive"], True, "c_1"
+            s.request = AsyncMock(return_value={"ok": True})
+            s.media(frame(17))
+            original = s.ring.newest()
+            original.meta.update(display=7, scale=2)
+            sink = WireSink(s)
+            sink.instant_mapping = sink.pointer_mapping(original)
+            approved = case.startswith("approval_")
+            s.desktop_approval = (s.cmd_id, original) if approved else None
+            if case.endswith("late_crop"):
+                # Metadata can arrive on the same frame after the pointer was mapped.
+                original.meta["region"] = [100, 50, 64, 48]
+                seq = 17
+            else:
+                s.mapping_floor = 18
+                s.media(frame(18, "white" if case == "same" else "red"))
+                s.ring.newest().meta.update(display=7, scale=2)
+                seq = 18
+            result = await sink.execute(parse_line("click 20 20"), original)
+            assert result.error == expected
+            assert s.desktop_approval is None
+            if expected is None:
+                s.request.assert_awaited_once()
+                item = s.request.await_args.kwargs["cmds"][0]
+                assert (item["seq"], item["frame_seq"], item["line"]) == (seq, seq, "click 20 20")
+            else:
+                s.request.assert_not_awaited()
+                if approved:
+                    s.desktop.send.assert_any_call("approval_stale", cause="geometry" if seq == 17 else "pixels")
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 async def send(ws, kind, **data):
     await ws.send(json.dumps(dict(type=kind, data=data)))
 

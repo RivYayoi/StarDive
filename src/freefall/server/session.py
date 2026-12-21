@@ -478,12 +478,16 @@ class Session:
 
     async def emit(self, kind, **data):
         if self.desktop:
+            if kind in ("live.state", "live.transcript", "live.activity") and os.environ.get("STARDIVE_LIVE") == "1":
+                self.desktop.send("live", kind=kind.split(".")[1], **data)
             if kind == "say":
                 self.desktop.send("say", text=data["text"])
             elif kind == "computer.label.updated":
                 self.desktop.send("status", label=data["label"])
             elif kind == "error":
-                self.desktop.send("problem", text=data.get("message", ""))
+                self.desktop.send("problem", code=data.get("code"), text=data.get("message", ""))
+            elif kind == "task.updated" and data.get("origin") == "user":
+                self.desktop.send("task", state=data.get("state"), needs_input=data.get("needs_input", False))
         if kind == "say" and isinstance(self.live, ArkConversation):
             self.live.spoken(data["text"])
         if self.ws is not None:
@@ -502,6 +506,12 @@ class Session:
 
     async def emit_media(self, kind, payload):
         """Binary frame to the client (kind 3 = agent voice, PCM16 24 kHz)."""
+        if kind == 3 and self.desktop and os.environ.get("STARDIVE_LIVE") == "1":
+            import base64
+
+            for offset in range(0, len(payload), 24000):
+                self.desktop.send("live", kind="audio", pcm=base64.b64encode(payload[offset : offset + 24000]).decode())
+            return
         if self.ws is not None and payload:
             self.media_seq += 1
             await self.ws.send(HEADER.pack(kind, self.clock.now(), self.media_seq) + payload)
@@ -607,6 +617,8 @@ class Session:
             if windows_ui.attach(self):
                 self.desktop = windows_ui
                 self.capabilities.add("draw")
+                if os.environ.get("STARDIVE_LIVE") == "1" and self.cfg.provider.startswith("ark:"):
+                    self.capabilities.add("seed.direct")
         if data.get("app_notes") is False:
             self.app_notes = False
         await self.emit(
@@ -1036,6 +1048,9 @@ class Session:
                             f.meta["captured"] = float(cap)
                         # The JPEG comes first: until this arrives, _settle
                         # cannot tell whether the frame says when it was captured.
+                        if self.desktop and f is self.ring.newest() and not self.private_capture:
+                            floor = d.get("mapping_floor")
+                            self.mapping_floor = floor if type(floor) is int and 0 <= floor <= f.seq else None
                         f.meta["meta_received"] = True
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
@@ -1334,7 +1349,12 @@ class Session:
             gate=WireGate(
                 self,
                 decision,
-                direct=bool(self.owner and "seed.direct" in self.capabilities and current_action.get() is not None),
+                direct=bool(
+                    self.owner
+                    and self.platform != "windows"
+                    and "seed.direct" in self.capabilities
+                    and current_action.get() is not None
+                ),
             ),
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
@@ -1905,6 +1925,19 @@ class Session:
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
+                # The gateway may return only a done summary. Forward the outcome
+                # of this voice turn, never notes from a model-created task.
+                if (
+                    self.desktop
+                    and isinstance(self.live, ArkConversation)
+                    and self.live.job is asyncio.current_task()
+                    and self.cfg.provider.startswith("raixis:")
+                    and not self.stopping
+                ):
+                    answer = (result.summary or "").strip()
+                    if not b.said and answer and answer not in ("done", "answered", "asked"):
+                        await self.emit("say", text=answer[:400])
+                    self.desktop.send("live", kind="turn", state=result.status)
                 self.tasks.note(result.summary or result.status, t.id)
                 if result.status == "asked":
                     self.asked.add(t.id)
@@ -2187,6 +2220,8 @@ class Session:
                             )
                         verified = True
                     agent = ArkConversation(self, candidate, speak=speak, verified_logged_in=verified)
+                    if cand_vendor == "raixis" and self.desktop and os.environ.get("STARDIVE_LIVE") == "1":
+                        agent.vad.guard_quiet_onsets = True
                     break
                 if split_spec(candidate)[0] == "seed-realtime":
                     if candidate != SEED_REALTIME or not is_ark_live_spec(cfg.provider):
