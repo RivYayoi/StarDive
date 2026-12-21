@@ -543,6 +543,10 @@ class SeedRealtimeAgent(LiveAgent):
                 if not pcm or self._pending_bytes > MAX_PENDING_PCM:
                     return  # A backlog must never play out as a delayed instruction.
                 self._pending_bytes -= len(pcm)
+                # WebView audio clocks and Windows scheduling drift during long calls.
+                # Shed only digital silence, never a spoken packet or an overdue queue.
+                if getattr(self.s, "platform", "") == "windows" and self._pending_bytes > 4800 and not any(pcm):
+                    continue
                 await self.backend.send_audio(pcm, 24_000)
                 self.metrics.audio_s += len(pcm) / 48_000
 
@@ -1012,6 +1016,15 @@ class SeedRealtimeAgent(LiveAgent):
                 await self._reply(ev, _STALE)
                 return
         if ev.kind == "transcript_in":
+            # Some Seed sessions send cumulative ASR hypotheses as delta.
+            if (
+                not ev.final
+                and not ev.replace
+                and self.user_text
+                and len(ev.text) >= len(self.user_text)
+                and re.sub(r"\W", "", ev.text).startswith(re.sub(r"\W", "", self.user_text))
+            ):
+                ev = replace(ev, replace=True)
             text = ev.text if ev.final or ev.replace else self.user_text + ev.text
             if inbox := getattr(self.s, "display_inbox", None):
                 inbox.live_request = inbox.route(text)
@@ -1069,6 +1082,12 @@ class SeedRealtimeAgent(LiveAgent):
             verbs = [line.split(maxsplit=1)[0] for line in lines]
             event["requested"] = [v if v in _TRACE_VERBS else "other" for v in verbs]
         self._recent_tools.append(event)
+        # Forward the upstream outcome to the island. Never decide freshness here.
+        if getattr(self.s, "platform", "") == "windows" and getattr(self.s, "desktop", None):
+            if result.get("error") == "stale_view":
+                self.s.desktop.send("live", kind="view", status="stale")
+            elif ev.name == "inspect" and result.get("ok"):
+                self.s.desktop.send("live", kind="view", status="ready")
         effect = result.get("effect")
         self._record(
             "result",
