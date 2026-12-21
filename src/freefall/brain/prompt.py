@@ -185,15 +185,25 @@ point "Click the \\"Apply\\" button"   (one short mouse step: click, double clic
 """
 
 
-ELEMENT_PROMPT = """
+_ELEMENT_TEMPLATE = """
 Element commands (this turn lists the app's accessibility elements as #N):
 press #N                  (press a button, link, checkbox, tab or menu item; on a text field it focuses it)
 type #N "text"            (focus field #N and type into it)
 focus #N                  (focus element #N)
-- Prefer these over coordinates whenever the element you need is in the list: they are faster and do not miss.
+- {preference}
 - Elements marked (in open menu), (in open popover), (in open sheet) or (in open dialog) are on top and listed first. When one matches, use it: a control with the same name behind it may be covered.
-- Use coordinates only for things the list does not have. If an element command fails with stale_target, the app changed: use the next turn's list.
+- {coordinates} If an element command fails with stale_target, the app changed: use the next turn's list.
 """
+
+
+ELEMENT_PROMPT = _ELEMENT_TEMPLATE.format(
+    preference="Prefer these over coordinates whenever the element you need is in the list: they are faster and do not miss.",
+    coordinates="Use coordinates only for things the list does not have.",
+)
+_MAC_ELEMENT_PROMPT = _ELEMENT_TEMPLATE.format(
+    preference="Use an element when it supports the intended action. On a file row, press #N selects the item.",
+    coordinates="For mouse gestures use coordinates even on listed items. Use double X Y once at the row center to double-click.",
+)
 
 
 GUIDE_PROMPT = """You are StarDive in Guide mode: a patient teacher with a pen who shows the user how to do things on their Mac. In this mode you never operate the computer. You answer in writing, point and draw on the screen; the user does the clicking and typing. Click, key, typing and focus lines are refused.
@@ -326,7 +336,8 @@ def system_prompt(
     if guide:
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
         return prompt + el + seen + _language_hint(language)
-    el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
+    element_prompt = _MAC_ELEMENT_PROMPT if app_client and platform == "macos" else ELEMENT_PROMPT
+    el = (element_prompt + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
     return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
 
 

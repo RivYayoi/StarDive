@@ -289,3 +289,17 @@ def test_folder_gesture_uses_the_same_coordinates_as_the_list(space, point):
     assert "@" + point.replace(" ", ",") in context
     assert f"double {point}" in context
     assert "press cmd+o" not in context
+
+
+def test_mac_element_guidance_allows_list_gestures_without_changing_other_clients():
+    from freefall.brain.prompt import system_prompt
+
+    mac = system_prompt(platform="macos", app_client=True, elements=True)
+    assert "Use coordinates only for things the list does not have" not in mac
+    assert "they are faster and do not miss" not in mac
+    assert "double X Y" in mac and "press #N selects" in mac
+    assert "stale_target" in mac
+    for platform, app_client in [("macos", False), ("windows", True), ("linux", True)]:
+        other = system_prompt(platform=platform, app_client=app_client, elements=True)
+        assert "Use coordinates only for things the list does not have" in other
+        assert "press #N selects" not in other
