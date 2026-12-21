@@ -44,12 +44,18 @@ class _SpeechOnset:
     def feed(self, packet: bytes, protect: bool) -> bytes:
         if not protect and not self.pending:
             return packet
-        if not protect and not self.speaking and not any(packet) and not any(map(any, self.pending)):
+        if not protect and not self.speaking and self.vad._voiced_samples == 0:
+            # Protection ended with no active or pending speech onset; drop
+            # trailing/ambient silence immediately so idle audio has 0 ms lag.
             self.pending.clear()
             self.vad.clear_utterance()
             return packet
         for event in self.vad.feed(packet, emit_speech=False):
             self.speaking = event.kind == "start"
+        if not protect and not self.speaking and self.vad._voiced_samples == 0:
+            self.pending.clear()
+            self.vad.clear_utterance()
+            return packet
         self.pending.append(packet)
         if len(self.pending) <= 5:
             return bytes(_PACKET)
@@ -94,6 +100,7 @@ class _Phase(Enum):
 
 
 _MAX_PENDING = 64
+_MAX_EARLY_EVENTS = 1024
 _MAX_IDS = 16384
 
 
@@ -334,6 +341,11 @@ class SeedRealtimeBackend:
         self.classify_interruption: Callable[[str], Awaitable[str]] | None = None
         self.observe: Callable[[str], None] | None = None
         self._new_caption = True
+        self.on_delivery: Callable[[str, str], None] | None = None
+
+    @property
+    def waiting_for_input(self) -> bool:
+        return self._replies.phase is _Phase.WAITING_FOR_INPUT
 
     @property
     def response_id(self) -> str:
@@ -512,6 +524,8 @@ class SeedRealtimeBackend:
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
         batch = self._replies.batches.get(call_id)
         if batch is None or batch[call_id] is not None:
+            if self.on_delivery:
+                self.on_delivery(call_id, "skipped")
             return  # canceled or already answered
         batch[call_id] = {
             "type": "message",
@@ -522,7 +536,14 @@ class SeedRealtimeBackend:
         if None not in batch.values():
             for cid in batch:
                 del self._replies.batches[cid]
-            await self._send({"type": "conversation.item.create", "items": list(batch.values())})
+            state = "send_unknown"
+            try:
+                await self._send({"type": "conversation.item.create", "items": list(batch.values())})
+                state = "sent"
+            finally:
+                if self.on_delivery:
+                    for cid in batch:
+                        self.on_delivery(cid, state)
             if self.response_id and not self._replies.trigger:
                 self._replies.trigger = "tool"
 
@@ -574,7 +595,7 @@ class SeedRealtimeBackend:
             ):
                 # Some streams start generation before the final transcript.
                 # Never play or dispatch this reply until that utterance is accepted.
-                if len(replies.early) >= _MAX_PENDING:
+                if len(replies.early) >= _MAX_EARLY_EVENTS:
                     raise ValueError("too many responses before transcription")
                 replies.early.append(event)
                 return []
