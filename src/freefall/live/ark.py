@@ -319,6 +319,8 @@ class ArkConversation:
         if self.turn and not self.turn.done():
             self.turn.cancel()
         self._cancel_job()
+        if own_job and self.job.cancelling() and getattr(s, "desktop", None):
+            s.desktop.send("speech_cancelled_job")
         self.ready = self._spawn(self._interrupt(self.generation, self.job, self.task_id))
 
     def _cancel_job(self):

@@ -37,6 +37,7 @@ fn company(vendor: &str) -> Option<&'static str> {
         "deepseek" => "DeepSeek",
         "bailian" | "dashscope" | "qwen" | "qwen-omni" => "Alibaba Cloud",
         "ark" => "Volcengine Ark (Doubao)",
+        "raixis" => "Raixis (Doubao Seed)",
         "vercel" => "Vercel",
         "groq" => "Groq",
         "jev" | "typesafe" => "TypeSafe",
@@ -216,6 +217,7 @@ mod tests {
         SessionCreated {
             session: "s".into(),
             brain: "freefall/0.2".into(),
+            display_segments: None,
             provider: Some(provider.into()),
             decider: Some(decider.into()),
             stt: Some(stt.into()),

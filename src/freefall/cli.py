@@ -121,10 +121,25 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
     app = os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
     spec = app_spec if app and app_spec else cfg.provider
     vendor = split_spec(spec)[0]
+    if vendor == "deepseek" and app and os.environ.get("STARDIVE_DESKTOP_UI") == "1":
+        # The Windows task dialog authorizes only this visual planner.
+        cfg.provider = spec
+        cfg.provider_note = ""
+        cfg.confirmations = True
+        cfg.pointer = cfg.live_provider = ""
+        cfg.grounder = spec
+        cfg.decider = "local"
+        cfg.stt = "off"
+        cfg.allowed_providers = []
+        cfg.allowed_deciders = []
+        cfg.key_envs["deepseek"] = ["DEEPSEEK_API_KEY"]
+        return
     if vendor not in ("ark", "raixis", "bailian"):
         return
     seed = vendor in ("ark", "raixis")
     if app:
+        if seed and "seed_trace" not in cfg.named:
+            cfg.seed_trace = True
         cfg.provider = spec
         cfg.provider_note = ""
         cfg.pointer = ""
