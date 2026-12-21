@@ -1843,6 +1843,7 @@ class Session:
                 self.planning = b
                 try:
                     if routine is None:
+                        b.completion_trace = lambda line: log(f"completion task={t.id} {line}")
                         result = await b.run(t.title)
                     else:
                         result = await routines.replay(b, routine)
