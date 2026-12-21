@@ -1899,9 +1899,8 @@ class Brain:
             if goal:
                 row = goal.row_id(table)
                 shortcut = bool(re.match(r"(?:选中|选择|select\s+)", self.task.strip(), re.I))
-                context = build_context(
-                    **{**parts, "hints": [*self.hints, folder_hint(row, shortcut)]}, guide_points=points
-                )
+                hint = folder_hint(row, shortcut, table.center(row, self.space))
+                context = build_context(**{**parts, "hints": [*self.hints, hint]}, guide_points=points)
                 self._progress(hint="shortcut" if shortcut else "folder", row=row)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(

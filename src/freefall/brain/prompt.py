@@ -128,8 +128,9 @@ SYSTEM_PROMPT = _platform_prompt()
 # With the StarDive app as the client, `open "Name"` opens and switches apps in
 # every mode. The terminal runner has no such command and keeps Spotlight.
 _MAC_SPOTLIGHT_LINE = """- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps."""
-_MAC_OPEN_LINES = """- To open an app or a folder, or to switch to an app, write open "Name" (open "Safari", open "TextEdit", open "Downloads"). Never use Spotlight (cmd+space) or cmd+tab for that: system-wide shortcuts do not reach the app you are working in.
-- Prefer keyboard shortcuts inside an app: cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+n a new window or document."""
+_MAC_OPEN_LINES = """- To launch or switch apps or open a known location outside the current list, write open "Name" (open "Safari", open "TextEdit", open "Downloads"). Never use Spotlight (cmd+space) or cmd+tab for that: system-wide shortcuts do not reach the app you are working in.
+- Use a known in-app shortcut for a clear app command (cmd+l for a browser address bar, cmd+t for a new tab) when the intended window has focus. For a visible button or checkbox, press its element or click it once. Use mouse gestures for a precise spot, hover, drag or an explicit double-click.
+- For an item in a visible file list, use its row and kind even if its name sounds like an app or action. A single click selects it. For an open request, selection alone is insufficient. Follow the current row hint when present, otherwise double-click the unique matching item. Never stack two opening methods. Check the resulting view."""
 OPEN_COMMAND_LINE = (
     'open "https://example.com" or open "mailto:user@example.com" (draft only, never sends; encode spaces as %20)\n'
     'open "Name"               (open an app or folder, or switch to an app: open "Safari")\n'
@@ -159,11 +160,13 @@ NAVIGATION_CHECK = (
 )
 
 
-def folder_hint(row: int, shortcut: bool) -> str:
+def folder_hint(row: int, shortcut: bool, point: tuple[int, int]) -> str:
     method = (
-        f"Select row #{row} and use the requested shortcut only once the intended row is selected."
+        "Select the row and open it using two separate command lines in this turn. "
+        f"Write press #{row} on the first line and press cmd+o on the second. "
+        "The client checks the selection and focus before sending the shortcut."
         if shortcut
-        else f"On the first turn double the center of row #{row} using its current @ coordinates (double X Y)."
+        else f"On the first turn double the center of row #{row} using double {point[0]} {point[1]} once. Skip any preliminary click or shortcut."
     )
     return (
         f"The visible list has one matching folder row. {method} "
