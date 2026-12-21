@@ -140,6 +140,35 @@ def test_selection_and_open_shortcut_require_actual_navigation():
     assert result.status == "unverified"
 
 
+def test_real_planner_context_names_current_row_and_success_condition_only_for_single_goal():
+    from freefall.elements import ElementStore
+
+    for task, guided in [
+        ("打开Archive", True),
+        ("双击Archive文件夹", True),
+        ("打开Archive然后找合同", False),
+        ("选中Archive文件夹，然后按 Command+O", False),
+    ]:
+        brain, provider, *_ = navigation(['say "clarify"\n'])
+        brain.elements = ElementStore()
+        brain.elements.put(listing(brain.ring.seq, "Home", ["Archive", "Archive.txt"]))
+        asyncio.run(brain.run(task))
+        context = provider.calls[0]["messages"][1].content
+        assert task in context
+        assert ("double the center of row #4" in context) == guided
+        if guided:
+            assert "empty folder" in context and "title" in context
+            assert "wait" in context and "selection" in context
+
+
+def test_verifier_keeps_requested_outcome_when_planner_only_claims_attempt():
+    brain, _, _, decider = navigation(['done "attempted"\n'], max_turns=1)
+    asyncio.run(brain.run("打开Archive文件夹"))
+    prompt = next(c["text"] for c in decider.calls if "step_done" in c["questions"])
+    assert "打开Archive文件夹" in prompt and "requested outcome" in prompt and "attempted" in prompt
+    assert "regardless of the opening method" in prompt
+
+
 @pytest.mark.parametrize(
     "task,command,overlap_read",
     [
@@ -178,3 +207,15 @@ def test_last_frame_proves_folder_result_independent_of_opening_method(task, com
     result = asyncio.run(brain.run(task))
     assert result.status == "done"
     assert len(provider.calls) == 1
+
+
+def test_planner_and_verifier_agree_on_explicit_shortcut_with_whitespace():
+    from freefall.elements import ElementStore
+
+    brain, provider, *_ = navigation(['say "clarify"\n'])
+    brain.elements = ElementStore()
+    brain.elements.put(listing(brain.ring.seq, "Home", ["Archive"]))
+    asyncio.run(brain.run("Select\tArchive then press Command+O"))
+    context = provider.calls[0]["messages"][1].content
+    assert "requested shortcut" in context
+    assert "double the center" not in context

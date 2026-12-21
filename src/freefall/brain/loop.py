@@ -38,6 +38,7 @@ from ..commands import (
     coordinate_space,
     element_name,
     element_describe,
+    element_role,
     parse_line,
     quote,
 )
@@ -62,7 +63,7 @@ from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
 from .completion import FolderGoal, navigation_target
-from .prompt import build_context, system_prompt
+from .prompt import NAVIGATION_CHECK, build_context, folder_hint, system_prompt
 from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
@@ -1884,6 +1885,19 @@ class Brain:
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )
         context = build_context(**parts, guide_points=points)
+        if self._navigation and table and table.frame_seq >= frame.seq and not self._actions_run:
+            goal = FolderGoal.from_table(self.task, table)
+            if goal:
+                row = next(
+                    n
+                    for n, el in table.elements.items()
+                    if element_role(el) == "textfield" and el.get("value") == goal.name
+                )
+                shortcut = bool(re.match(r"(?:选中|选择|select\s+)", self.task.strip(), re.I))
+                context = build_context(
+                    **{**parts, "hints": [*self.hints, folder_hint(row, shortcut)]}, guide_points=points
+                )
+                self._progress(hint="shortcut" if shortcut else "folder", row=row)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
             **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
@@ -2531,6 +2545,7 @@ class Brain:
         answers = await self._decide(
             [dq.step_done()],
             text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
+            + ("\n" + NAVIGATION_CHECK if self._navigation else "")
             + await self._app_state(frame),
             images=[frame],
         )
@@ -2556,7 +2571,12 @@ class Brain:
             return None
         answers = await self._decide(
             [dq.step_done()],
-            text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
+            text=(
+                f"Task: {self.task}\n{NAVIGATION_CHECK}\nUnverified planner report: {quote(summary)}"
+                if self._navigation
+                else f"Task: {self.task}\nExpected effect: {summary}"
+            )
+            + await self._app_state(frame),
             images=[frame],
         )
         if not answers or answers[0].probability is None:
