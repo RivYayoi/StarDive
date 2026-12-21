@@ -392,6 +392,9 @@ class SeedRealtimeAgent(LiveAgent):
                 "在切换界面、输入或提交等需要核实结果的批次填写 description 描述预期画面。"
                 "effect=unknown 时看新画面，needs_replan=true 时根据新状态重新规划。严禁自动重发。"
             )
+        live_context = getattr(self.s, "live_context", None)
+        if callable(live_context) and (extra := live_context()):
+            instructions += "\n\n" + extra
         await self.backend.connect(instructions, tools)
         if self.s.mode != self._mode or self.s._closed or self.s.guard_tripped():
             raise ValueError("Desktop session changed while starting Seed-Realtime")
