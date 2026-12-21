@@ -70,6 +70,20 @@ import Testing
         #expect(next == repeatItem.id)
     }
 
+    @Test func anExplicitKeepUsesTheNormalReadingCardReplacement() throws {
+        let store = DrawingStore()
+        let place = DrawPlacement(rect: CGRect(x: 120, y: 80, width: 0, height: 0))
+        let spec = DrawSpec(shape: .answer, text: "Green", keep: true)
+        let first = DrawItem(spec: spec, place: place, start: 1)
+        let next = DrawItem(spec: spec, place: place, start: 2)
+        try store.add(first)
+        store.cardFrames[first.id] = CGRect(x: 10, y: 10, width: 200, height: 80)
+        let id = try store.showAnswer(next, previous: first.id) { _ in true }
+        #expect(id == next.id)
+        #expect(store.items == [next])
+        #expect(store.cardFrames[first.id] == nil)
+    }
+
     @Test func aNewOrUnseenReplyStillGetsItsOwnCard() throws {
         let place = DrawPlacement(rect: CGRect(x: 120, y: 80, width: 0, height: 0))
         let spec = DrawSpec(shape: .answer, text: "Green")
