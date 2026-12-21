@@ -501,11 +501,15 @@ class WireSink(Executor):
                 action.agent.timing.sample("action_ack", s.clock.now() - sent_at)
             phase = "no_ack" if not reply else "ack" if reply.get("ok") is True else "failed"
             action.trace_command(phase, cmd, serial, reply=reply)
+        at = (reply or {}).get("at")
+        client_t = (
+            float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
+        )
         if not reply or reply.get("ok") is not True:
             error = (reply or {}).get("error") or "no acknowledgement"
             if typed_table and item.get("ax_only") and isinstance(error, str) and error.startswith(AX_FOCUS_FAILED):
                 self._type_retry = (s.target_app, frame.seq, typed_table)
-            return ExecResult(cmd, error=error)
+            return ExecResult(cmd, error=error, posted_client_t=client_t)
         if linked and cmd.verb == "say":
             # Do not expose even the first line before the desktop receipt.
             if self.stopping() or s.stopping or s._closed:
@@ -543,10 +547,6 @@ class WireSink(Executor):
             await s.emit("say", text=CLIPBOARD_NOTICE)
         if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
             s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
-        at = reply.get("at")
-        client_t = (
-            float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
-        )
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
             result.opened_kind = observed["open"]
@@ -812,6 +812,10 @@ class SessionBrain(Brain):
             # many on screen, drawing paused), or an inspect the client failed:
             # the model gets the feedback line, nothing was acted on, the run
             # goes on. Interrupting here dropped the turn's `done` (public #938).
+            return
+        if timing.extra.get("verify_only"):
+            # The queue is closed. A negative receipt is retained for diagnostics,
+            # but this request may still have opened the intended directory.
             return
         if error or timing.extra.get("verdict") == "deny":
             self._done_summary = None

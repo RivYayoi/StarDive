@@ -561,6 +561,10 @@ public final class Executor {
         var textTarget: ClickedField?
 
         switch cmd {
+        case .double where preferAX && held.isEmpty && !directPixels && targetApp != nil:
+            if let point = cursor, let capture,
+               let outcome = openDirectory(at: point, target: capture, planned: planned) { return outcome }
+            if let capture, boundTarget() != capture { return fail("stale_target") }
         case .click(_, _, .left, 1) where preferAX && held.isEmpty:
             guard let p = cursor else { return fail("no_frame_mapping") }
             if directPixels, let capture {
