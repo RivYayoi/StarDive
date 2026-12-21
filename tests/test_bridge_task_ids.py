@@ -15,10 +15,15 @@ input or model.
 """
 
 import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from mcp.shared.memory import create_connected_server_and_client_session
 
 import freefall.mcp as mcp
+from freefall.brain import RunResult
 from freefall.config import Config
 from test_task_ids_across_sessions import app_session, hub
 from ws_test_server import socket_dir
@@ -180,3 +185,205 @@ def test_two_bridges_in_one_process_hand_out_different_ids(bridge_to):
 
     a, b = asyncio.run(run())
     assert a != b
+
+
+@pytest.fixture
+def local_plan(monkeypatch):
+    """Hold an actual dry run inside its planner without starting screen capture."""
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def plan(_):
+        started.set()
+        await release.wait()
+        return RunResult("done", summary="draft ready", turns=1)
+
+    def capture(session):
+        session.capture = Mock()
+
+    monkeypatch.setattr(mcp.Session, "_start_local_capture", capture)
+    monkeypatch.setattr(
+        mcp.Session, "brain", Mock(return_value=SimpleNamespace(run=plan, cfg=SimpleNamespace(guide=False), said=[]))
+    )
+    return started, release
+
+
+@pytest.mark.parametrize("op", ["tasks", "local", "app", "app-at-finish", "status", "wait"])
+def test_app_queries_preserve_the_running_local_task(bridge_to, local_plan, op):
+    async def run():
+        h = hub()
+        b = bridge_to(h)
+        started, release = local_plan
+        app = mcp.Session(Config(provider="fake", decider="fake"), task_ids=h.task_ids)
+        try:
+            async with create_connected_server_and_client_session(mcp.build(b)) as client:
+                task = await b.call("run_task", text="Prepare a draft")
+                await started.wait()
+                key = task["task_id"]
+                local = b.local
+                capturer = local.capture
+                h.sessions.add(app)
+                if op == "tasks":
+                    assert [t["task_id"] for t in await b.call("tasks")] == [key]
+                elif op == "local":
+                    assert (await b.call("task_status", id=key))["state"] == "active"
+                elif op == "status":
+                    assert not (await b.call("status"))["busy"]  # the app is idle
+                elif op == "wait":
+                    release.set()
+                    await local.job
+                    result = await client.call_tool("freefall_wait_task", {"id": key})
+                    assert not result.isError and json.loads(result.content[0].text)["outcome"] == "completed"
+                else:
+                    other = app.tasks.add("app task", activate=True)
+                    if op == "app-at-finish":
+                        call = app.call
+
+                        async def reply(op, **args):
+                            release.set()
+                            await local.job
+                            return await call(op, **args)
+
+                        app.call = reply
+                    assert (await b.call("task_status", id=other.id))["task_id"] == other.id
+                assert b.local is local
+                release.set()
+                await local.job
+                assert (await b.call("task_status", id=key))["outcome"] == "completed"
+                assert await b.call("tasks") == await app.call("tasks")
+                assert b.local is None
+                capturer.stop.assert_called_once()
+        finally:
+            await b.close()
+            await app.close()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_a_delayed_app_reply_cannot_retire_a_newer_local_job(bridge_to, local_plan, monkeypatch, existing):
+    async def run():
+        h = hub()
+        b = bridge_to(h)
+        started, release = local_plan
+        if existing:
+            assert await b.call("tasks") == []  # same local session, currently idle
+        app = mcp.Session(Config(provider="fake", decider="fake"), task_ids=h.task_ids)
+        h.sessions.add(app)
+        ready, deliver = asyncio.Event(), asyncio.Event()
+        drain = _Port.drain
+
+        async def delay(port):
+            await drain(port)
+            if not ready.is_set():
+                ready.set()
+                await deliver.wait()
+
+        monkeypatch.setattr(_Port, "drain", delay)
+        pending = asyncio.create_task(b.call("tasks"))
+        try:
+            await ready.wait()
+            h.sessions.remove(app)
+            task = await b.call("run_task", text="Prepare a draft")
+            await started.wait()
+            release.set()
+            await b.local.job
+            deliver.set()
+            assert await pending == []
+            assert (await b.call("task_status", id=task["task_id"]))["outcome"] == "completed"
+        finally:
+            deliver.set()
+            await asyncio.gather(pending, return_exceptions=True)
+            await b.close()
+            await app.close()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+@pytest.mark.parametrize("overlap", ["connect", "tasks", "status", "app"])
+def test_a_waiting_caller_can_read_the_outcome_before_idle_cleanup(bridge_to, local_plan, monkeypatch, overlap):
+    async def run():
+        h = hub()
+        b = bridge_to(h)
+        started, release = local_plan
+        app = mcp.Session(Config(provider="fake", decider="fake"), task_ids=h.task_ids)
+        polled, resume = asyncio.Event(), asyncio.Event()
+        try:
+            async with create_connected_server_and_client_session(mcp.build(b)) as client:
+                key = (await b.call("run_task", text="Prepare a draft"))["task_id"]
+                await started.wait()
+                local = b.local
+                call = local.call
+
+                async def pause(op, **args):
+                    result = await call(op, **args)
+                    if op == "task_status" and result["state"] == "active":
+                        polled.set()
+                        await resume.wait()
+                    return result
+
+                monkeypatch.setattr(local, "call", pause)
+                monkeypatch.setattr(mcp, "WAIT_POLL_S", 0.01)
+                waiting = asyncio.create_task(client.call_tool("freefall_wait_task", {"id": key}))
+                try:
+                    await polled.wait()
+                    h.sessions.add(app)
+                    release.set()
+                    await local.job
+                    if overlap == "app":
+                        other = app.tasks.add("app task", activate=True)
+                        assert (await b.call("task_status", id=other.id))["task_id"] == other.id
+                    elif overlap == "tasks":
+                        assert await b.call("tasks") == []
+                    elif overlap == "status":
+                        assert not (await b.call("status"))["busy"]
+                    resume.set()
+                    result = await waiting
+                    assert not result.isError
+                    status = json.loads(result.content[0].text)
+                    assert status["task_id"] == key and status["outcome"] == "completed" and not status["timed_out"]
+                    assert await b.call("tasks") == await app.call("tasks")
+                    assert b.local is None
+                finally:
+                    resume.set()
+                    waiting.cancel()
+                    await asyncio.gather(waiting, return_exceptions=True)
+        finally:
+            await b.close()
+            await app.close()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_app_status_during_local_start_does_not_close_the_session(bridge_to, local_plan, monkeypatch):
+    async def run():
+        h = hub()
+        b = bridge_to(h)
+        _, release = local_plan
+        app = mcp.Session(Config(provider="fake", decider="fake"), task_ids=h.task_ids)
+        preparing, resume = asyncio.Event(), asyncio.Event()
+
+        async def prepare(session, spec):
+            preparing.set()
+            await resume.wait()
+
+        monkeypatch.setattr(mcp.Session, "_require_key_async", prepare)
+        starting = asyncio.create_task(b.call("run_task", text="Prepare a draft"))
+        try:
+            await preparing.wait()
+            local = b.local
+            assert local.job is None
+            h.sessions.add(app)
+            assert not (await b.call("status"))["busy"]
+            assert b.local is local
+            resume.set()
+            task = await starting
+            release.set()
+            await local.job
+            assert (await b.call("task_status", id=task["task_id"]))["outcome"] == "completed"
+        finally:
+            starting.cancel()
+            await asyncio.gather(starting, return_exceptions=True)
+            await b.close()
+            await app.close()
+
+    asyncio.run(asyncio.wait_for(run(), 5))

@@ -18,6 +18,12 @@ The **0.7.0** server exposes 11 tools. The executable is `stardive`. Existing to
 
 Start with `freefall_status`. Before observing or acting, verify the app, mode and recipient. A stopped desktop service and a second standalone MCP session do not share task history. An empty task list alone cannot identify a session. Never resubmit an action simply because a wait timed out.
 
+If the app connects during a local dry run, `freefall_tasks` lists the busy local session.
+Use `freefall_task_status` or `freefall_wait_task` with the original ID for the outcome.
+`freefall_status` describes the connected app. Once local work and its waiters have finished,
+a successful app status, list or other app task lookup can close the idle local session.
+Read the outcome before switching tasks. A stop or disconnect can still end the session.
+
 ## Local transports
 
 Use `make venv` and `source .venv/bin/activate` from a checkout. Prefer stdio. Replace `/absolute/path/to/stardive` with the output of `command -v stardive`. For the Linux AppImage, supply `mcp` as a separate argument. Windows source installs use the executable in `.venv\Scripts`.

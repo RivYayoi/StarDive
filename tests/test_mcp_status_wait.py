@@ -104,7 +104,12 @@ class LocalSession:
     """Stand-in for the MCP server's local fallback Session. Each one numbers
     its tasks from 1 (#1159), so task 1 in the second one is another task."""
 
+    # This legacy backend reports "active" without running a local planner.
+    job = None
     made = []
+
+    def _capture_active(self):
+        return False
 
     def __init__(self, cfg, *, task_ids):
         assert callable(task_ids)  # Deliberately simulate a legacy backend reusing IDs.
