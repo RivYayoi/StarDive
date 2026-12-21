@@ -146,8 +146,8 @@ public final class BuddyModel: ObservableObject {
         if confirm != nil || bubble != nil || !ink.isEmpty || burstStart != nil { return false }
         if errorStart != nil || stateReset != nil || rawLevel > 0.002 || micLevel > 0.002 { return false }
         if state != .idle { return false }
-        if visible && !Theme.Motion.reduce {
-            // When visible and idle with motion enabled, pointer spring must be settled.
+        if showsPointer && !islandMode && !Theme.Motion.reduce {
+            // When the companion pointer is shown and idle with motion enabled, its spring must be settled.
             return abs(velocity.x) < 0.5 && abs(velocity.y) < 0.5
         }
         return true
@@ -317,6 +317,7 @@ public final class BuddyModel: ObservableObject {
     // MARK: - Frame step
 
     public func advance(pointer: CGPoint, now t: Double = BuddyModel.now) {
+        let wasShowingPointer = showsPointer
         let dt = lastAdvance == 0 ? 1.0 / 60 : min(0.05, t - lastAdvance)
         lastAdvance = t
         var p = pose
@@ -329,7 +330,7 @@ public final class BuddyModel: ObservableObject {
         if let h = holdUntil, t >= h {
             holdUntil = nil
             if followPointer { p.tip = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height) }
-        } else if followPointer && !previewing && holdUntil == nil && state != .working && state != .waiting {
+        } else if showsPointer && !islandMode && followPointer && !previewing && holdUntil == nil && state != .working && state != .waiting {
             // Critically-damped-ish spring toward pointer + rest offset.
             let target = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
             let k = 120.0, damp = 2 * sqrt(k) * 0.72
@@ -338,8 +339,8 @@ public final class BuddyModel: ObservableObject {
             velocity = CGPoint(x: velocity.x + ax * dt, y: velocity.y + ay * dt)
             p.tip = CGPoint(x: p.tip.x + velocity.x * dt, y: p.tip.y + velocity.y * dt)
         }
-        // idle breathing 2 s after the last state change
-        if !Theme.Motion.reduce, t - lastStateChange > 2 {
+        // idle breathing 2 s after the last state change (only when the classic guide pointer is visible)
+        if showsPointer && !islandMode && !Theme.Motion.reduce, t - lastStateChange > 2 {
             p.breath = (1 - cos(2 * .pi * (t - lastStateChange - 2) / Theme.Buddy.breathPeriod)) / 2
         } else {
             p.breath = 0
@@ -357,11 +358,11 @@ public final class BuddyModel: ObservableObject {
         let timeDriven = confirm != nil || bubble != nil
             || !ink.isEmpty || burstStart != nil || errorStart != nil
             || stateReset != nil || micLevel > 0.002 || rawLevel > 0.002
-            || (visible && state != .idle)
+            || (showsPointer && !islandMode && state != .idle)
         let moved = abs(p.tip.x - pose.tip.x) > 0.05 || abs(p.tip.y - pose.tip.y) > 0.05
             || abs(p.shake - pose.shake) > 0.05
-        let breathChanged = visible && abs(p.breath - pose.breath) > 0.01
-        if timeDriven || moved || breathChanged || pose.time == 0 {
+        let breathChanged = showsPointer && !islandMode && abs(p.breath - pose.breath) > 0.01
+        if timeDriven || moved || breathChanged || wasShowingPointer != showsPointer || pose.time == 0 {
             pose = p
         }
         // A timeout can dismiss a preview and update the pose.
