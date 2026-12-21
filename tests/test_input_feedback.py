@@ -109,6 +109,7 @@ def test_uncertain_folder_receipt_stops_queue_and_checks_only_new_evidence(monke
         ("double 170 150", "ax-value", []),
         ("click 170 118\npress cmd+o", "pid-events", ["click 170 118"]),
         ("press #4\npress cmd+o", "ax-focus", ["press #4"]),
+        ("press #4\npress cmd+o", "unverified_value", ["press #4"]),
         ("click 170 118\npress cmd+o", "ax-value", ["click 170 118", "press cmd+o"]),
     ],
 )
@@ -136,7 +137,9 @@ def test_folder_shortcut_requires_confirmed_target(monkeypatch, script, channel,
                 if actions[-1] == "press cmd+o":
                     f = s.ring.push(Frame(b"opened", 1280, 831, s.clock.now()))
                     s.elements.put(listing(f.seq, "Archive", []))
-                return dict(ok=True, observed={"via": channel})
+                if channel == "unverified_value":
+                    return dict(ok=True, observed={"via": "ax-value"})
+                return dict(ok=True, observed={"via": channel, "ax_result": "selected"})
 
             s.request = request
             result = await brain.run("选中Archive文件夹，然后按 Command+O")
@@ -148,7 +151,7 @@ def test_folder_shortcut_requires_confirmed_target(monkeypatch, script, channel,
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("change", ["parent", "row", "missing", "dialog"])
+@pytest.mark.parametrize("change", ["parent", "row", "missing", "dialog", "moved_after_selection"])
 def test_shortcut_does_not_use_a_replaced_list(monkeypatch, change):
     from brain_host import as_brain_host
     from freefall.types import Frame
@@ -172,13 +175,15 @@ def test_shortcut_does_not_use_a_replaced_list(monkeypatch, change):
                 changed = listing(newer.seq, "Other" if change == "parent" else "Home", ["Archive"])
                 if change == "row":
                     changed.elements[4]["value"] = "Archive old"
+                if change == "moved_after_selection":
+                    changed.elements[4]["y"] += 4
                 if change == "dialog":
                     changed.elements[1]["layer"] = "dialog"
                 if change == "missing":
                     s.elements.clear()
                 else:
                     s.elements.put(changed)
-                return dict(ok=True, observed={"via": "ax-value"})
+                return dict(ok=True, observed={"via": "ax-value", "ax_result": "selected"})
 
             s.request = request
             trace = []
@@ -190,6 +195,7 @@ def test_shortcut_does_not_use_a_replaced_list(monkeypatch, change):
                 "row": "target_missing",
                 "missing": "table_missing",
                 "dialog": "overlay",
+                "moved_after_selection": "row_changed",
             }[change]
             assert f"stage=preflight reason={reason}" in log
             assert "sent=0" in log and "verb=press" in log
@@ -237,7 +243,7 @@ def test_numbered_folder_survives_unrelated_table_refresh_only(monkeypatch, move
                 if actions[-1] == "press cmd+o":
                     fresh = s.ring.push(Frame(b"opened", 1280, 831, s.clock.now()))
                     s.elements.put(listing(fresh.seq, "Archive", []))
-                return dict(ok=True, observed={"via": "ax-value"})
+                return dict(ok=True, observed={"via": "ax-value", "ax_result": "selected"})
 
             s.label = refresh
             s.request = request

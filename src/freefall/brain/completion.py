@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from ..commands import element_name, element_role
@@ -57,6 +58,13 @@ def _row(elements: list[dict], name: str) -> list[dict]:
     return [el for el in elements if element_role(el) == "textfield" and el.get("value") == name]
 
 
+def _spoken_name(name: str) -> str:
+    # Preserve word boundaries and extensions. Speech transcripts can insert a
+    # space at the boundary between Han characters and a Latin product name.
+    name = unicodedata.normalize("NFC", name).lower()
+    return re.sub(r"(?<=[一-鿿]) +(?=[a-z])|(?<=[a-z]) +(?=[一-鿿])", "", name)
+
+
 def _header(elements: list[dict]) -> dict | None:
     labels = [el for el in elements if element_role(el) == "statictext" and el.get("value")]
     if not labels:
@@ -86,8 +94,10 @@ class FolderGoal:
             name = name.removesuffix("文件夹").removesuffix("的").strip()
         name = name.removeprefix("名为")
         name = re.sub(r"^folder\s+(?:named\s+)?", "", name, flags=re.I)
+        quoted = False
         for left, right in (("「", "」"), ("“", "”"), ('"', '"')):
             if name.startswith(left) and name.endswith(right):
+                quoted = True
                 name = name[1:-1]
                 break
         elements = _listing(table)
@@ -95,9 +105,22 @@ class FolderGoal:
         if not header or not name or header["value"] == name or (raw != name and _row(elements, raw)):
             return None
         rows = _row(elements, name)
+        if not rows and not quoted:
+            key = _spoken_name(name)
+            rows = [
+                el
+                for el in elements
+                if element_role(el) == "textfield"
+                and isinstance(el.get("value"), str)
+                and _spoken_name(el["value"]) == key
+            ]
         if len(rows) != 1:
             return None
         row = rows[0]
+        # All later checks use the exact spelling from the current list.
+        name = row["value"]
+        if name == header["value"] or row.get("enabled") is False:
+            return None
         if not any(
             element_role(el) == "statictext"
             and el.get("value") in ("文件夹", "Folder", "檔案夾")

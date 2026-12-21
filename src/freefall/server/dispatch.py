@@ -542,15 +542,15 @@ class WireSink(Executor):
                 if goal != FolderGoal.from_table(task, latest):
                     trace_guard(goal.changed_reason(latest))
                     return ExecResult(cmd, error="folder_target_changed")
+                if not goal.same_row(source, latest):
+                    trace_guard("row_changed")
+                    return ExecResult(cmd, error="folder_target_mismatch")
                 if opening:
                     if selected != (goal, frame.seq):
                         trace_guard("no_selection_proof" if selected is None else "selection_expired")
                         return ExecResult(cmd, error="selection_unverified")
                 elif not goal.contains(source, cmd.args):
                     trace_guard("wrong_element" if "el" in cmd.args else "outside_row")
-                    return ExecResult(cmd, error="folder_target_mismatch")
-                elif not goal.same_row(source, latest):
-                    trace_guard("row_changed")
                     return ExecResult(cmd, error="folder_target_mismatch")
                 trace_guard("passed")
         s.sent_cmd_id = s.cmd_id
@@ -592,7 +592,13 @@ class WireSink(Executor):
                 return ExecResult(cmd, error="display_answer_changed")
             await s.emit("say", text=cmd.args["text"])
         observed = reply.get("observed")
-        if goal and selecting and isinstance(observed, dict) and observed.get("via") == "ax-value":
+        if (
+            goal
+            and selecting
+            and isinstance(observed, dict)
+            and observed.get("via") == "ax-value"
+            and observed.get("ax_result") == "selected"
+        ):
             self._selected_folder = (goal, frame.seq)
         if _wrong_typed_field(cmd, typed_table, observed):
             # Text may already have landed elsewhere. Never retry as a stale target.

@@ -219,3 +219,24 @@ def test_planner_and_verifier_agree_on_explicit_shortcut_with_whitespace():
     context = provider.calls[0]["messages"][1].content
     assert "requested shortcut" in context
     assert "double the center" not in context
+
+
+def test_unquoted_unique_folder_uses_exact_visible_spelling_for_verification():
+    from freefall.brain.completion import FolderGoal
+
+    table = listing(1, "Home", ["样本pdf.txt", "样本pdf"])
+    goal = FolderGoal.from_table("打开样本 PDF", table)
+    assert goal and goal.name == "样本pdf" and goal.row_id(table) == 6
+    assert goal.matches(listing(2, "样本pdf", []))
+    assert not goal.matches(listing(2, "样本 PDF", []))
+    assert FolderGoal.from_table("打开「样本 PDF」", table) is None
+    assert FolderGoal.from_table("打开样本 PDF", listing(1, "Home", ["样本pdf.txt"])) is None
+    assert FolderGoal.from_table("打开样本 PDF", listing(1, "Home", ["样本pdf", "样本PDF"])) is None
+    assert FolderGoal.from_table("打开样本 PDF", listing(1, "样本pdf", ["样本pdf"])) is None
+    assert FolderGoal.from_table("打开A B", listing(1, "Home", ["AB"])) is None
+    mixed = listing(1, "Home", ["样本 PDF", "样本pdf"])
+    mixed.elements[5]["value"] = "Plain text"
+    assert FolderGoal.from_table("打开样本 PDF", mixed) is None
+    assert FolderGoal.from_table("打开样本 pDf", mixed) is None
+    mixed.elements[5]["value"] = "Folder"
+    assert FolderGoal.from_table("打开样本 PDF", mixed).row_id(mixed) == 4
