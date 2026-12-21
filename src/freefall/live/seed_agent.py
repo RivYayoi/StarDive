@@ -495,13 +495,17 @@ class SeedRealtimeAgent(LiveAgent):
 
     async def _audio(self) -> None:
         while not self.closed:
+            # The client owns the microphone watchdog. A gap in capture
+            # is not a failed network write. Close cancels this waiter.
+            pcm = await self.audio_q.get()
+            if not pcm or self._pending_bytes > MAX_PENDING_PCM:
+                self._record("stream_error", stage="audio")
+                self.metrics.errors.append("_audio: backlog")
+                return  # Recreate the stream without replaying stale commands.
+            self._pending_bytes -= len(pcm)
             async with asyncio.timeout(3):
-                pcm = await self.audio_q.get()
-                if not pcm or self._pending_bytes > MAX_PENDING_PCM:
-                    return  # A backlog must never play out as a delayed instruction.
-                self._pending_bytes -= len(pcm)
                 await self.backend.send_audio(pcm, 24_000)
-                self.metrics.audio_s += len(pcm) / 48_000
+            self.metrics.audio_s += len(pcm) / 48_000
 
     def _frame_allowed(self, frame) -> bool:
         return (

@@ -486,9 +486,10 @@ class SeedRealtimeBackend:
             delay = self._next - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
-            # Absorb scheduler jitter but never catch up after a stall.
+            # Keep the packet clock anchored across scheduler jitter. Allow
+            # at most 10 ms of catch-up, never a burst after a long stall.
             now = time.monotonic()
-            self._next = (now if now - self._next > 0.005 else self._next) + 0.020
+            self._next = now + 0.020 if now - self._next >= 0.020 else max(self._next + 0.020, now + 0.010)
             if len(self._pcm) < _PACKET:
                 return  # takeover cleared the buffer during pacing
             pcm_packet = bytes(self._pcm[:_PACKET])

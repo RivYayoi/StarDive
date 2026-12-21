@@ -596,3 +596,26 @@ def test_early_audio_deltas_above_64_do_not_crash_before_asr_completed(peer):
         assert sum(e.kind == "audio_out" for e in events) == 80
 
     asyncio.run(run())
+
+
+def test_repeated_scheduler_jitter_does_not_accumulate_a_half_second_backlog(peer, monkeypatch):
+    async def run():
+        b = backend()
+        peer.push("session.created")
+        await b.connect("", [])
+        clock = SimpleNamespace(now=10.0, sleeps=0)
+        monkeypatch.setattr(seed, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+        async def sleep(delay):
+            clock.sleeps += 1
+            clock.now += delay + (0.008 if clock.sleeps % 10 == 0 else 0)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(seed, "asyncio", SimpleNamespace(sleep=sleep))
+            for _ in range(1001):
+                await b.send_audio(bytes(960), 24000)
+            assert clock.now == pytest.approx(30, abs=0.012)
+        peer.push("session.closed")
+        await b.close()
+
+    asyncio.run(run())
