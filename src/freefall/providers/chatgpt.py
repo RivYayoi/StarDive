@@ -48,7 +48,7 @@ from typing import Any, AsyncIterator, Callable, Sequence
 
 from .. import __version__
 from ..platforms import resolve_platform
-from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec, label_views
 
 TOOL_NAME = "freefall_commands"
 MAX_LINES_PER_CALL = 24
@@ -754,6 +754,7 @@ def build_input(messages: Sequence[Message], images: Sequence[Frame]) -> tuple[s
     else:
         text = "\n\n".join(f"[{m.role}]\n{m.content}" for m in convo)
     items: list[dict] = [{"type": "image", "url": f.data_url()} for f in images]
+    items = label_views(images, items, type="text", text_elements=[])
     items.append(
         {"type": "text", "text": text or "Look at the screen and choose the next commands.", "text_elements": []}
     )
