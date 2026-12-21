@@ -399,6 +399,7 @@ public final class ClientSession {
             self?.events.confirmationAnswered(id, ok)
             self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok))
         }
+        overlay?.drawing.store.hasDrawingTask = { [weak self] in self?.activeTaskID != nil }
         overlay?.drawing.store.onEvent = { [weak self] e in
             guard let self, !self.stopped else { return }
             self.send(EventType.drawEvent, e)
@@ -2008,6 +2009,7 @@ public final class ClientSession {
         decisionAudio.removeAll()
         let interruptPlan = scope == .userInput && config.interruptsOnInput && (planning || seedResponding) && !takeoverPending
         planning = false
+        if scope == nil { overlay?.drawing.store.endDrawingRun() }
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop
         let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
         queue.removeAll()
