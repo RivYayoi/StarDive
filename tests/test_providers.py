@@ -116,6 +116,42 @@ def test_openrouter_and_compatible(mock, monkeypatch):
     assert "authorization" not in seen[1].headers
 
 
+@pytest.mark.parametrize(
+    "configured, expected",
+    [
+        ("/v1/", "/v1/chat/completions"),
+        ("/proxy/v1/chat/completions/", "/proxy/v1/chat/completions"),
+        ("/chat/completions/v1", "/chat/completions/v1/chat/completions"),
+        ("/v1/?version=2", "/v1/chat/completions?version=2"),
+        ("/v1/chat/completions?version=2", "/v1/chat/completions?version=2"),
+        ("/v1?prefix=/demo/", "/v1/chat/completions?prefix=/demo/"),
+    ],
+)
+def test_compatible_chat_route_from_config(mock, monkeypatch, tmp_path, configured, expected):
+    monkeypatch.delenv("FREEFALL_OPENAI_COMPATIBLE_BASE_URL", raising=False)
+    monkeypatch.delenv("FREEFALL_PROVIDER", raising=False)
+    origin = "http://127.0.0.1:8080"
+    path = tmp_path / "planner.toml"
+    path.write_text(
+        f'provider = "openai-compatible:vision"\n[base_urls]\nopenai-compatible = "{origin}{configured}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(path)
+    seen = mock(lambda _: sse([{"choices": [{"delta": {"content": "ok"}}]}]))
+    assert collect(get_provider(cfg.provider, cfg)) == ["ok"]
+    assert len(seen) == 1 and str(seen[0].url) == origin + expected
+    assert json.loads(seen[0].content)["model"] == "vision"
+
+
+@pytest.mark.parametrize("vendor", ["openai-compatible", "ollama", "lmstudio", "vllm"])
+def test_chat_endpoint_from_environment_preserves_query_value(mock, monkeypatch, vendor):
+    url = "http://127.0.0.1:8080/proxy/v1/chat/completions?prefix=/demo/"
+    monkeypatch.setenv(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL", url)
+    seen = mock(lambda _: sse([{"choices": [{"delta": {"content": "ok"}}]}]))
+    assert collect(get_provider(f"{vendor}:vision", Config())) == ["ok"]
+    assert len(seen) == 1 and str(seen[0].url) == url
+
+
 def test_ollama_uses_ollama_api_key_when_set(mock, monkeypatch):
     # public #1276, #1283.
     seen = mock(lambda r: sse([{"choices": [{"delta": {"content": "wait 1\n"}}]}]))
