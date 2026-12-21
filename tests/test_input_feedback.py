@@ -248,3 +248,14 @@ def test_numbered_folder_survives_unrelated_table_refresh_only(monkeypatch, move
             await s.close()
 
     asyncio.run(run())
+
+
+def test_native_diagnostics_only_include_allowed_fields():
+    from freefall.server.dispatch import input_diagnostics
+
+    assert input_diagnostics(
+        {"front": "0", "posted": "5", "ax_result": "cannot_complete", "value": "private title", "detail": "secret"}
+    ) == {"front": 0, "posted": 5, "ax_result": "cannot_complete"}
+    for value in ("secret", -1, "300000", True, [], None, {}):
+        assert input_diagnostics({"front": value, "posted": value, "ax_result": value}) == {}
+    assert input_diagnostics(None) == {}

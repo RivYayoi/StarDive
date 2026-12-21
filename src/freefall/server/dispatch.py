@@ -36,6 +36,31 @@ from ..tasks.routines import Recording
 from .display_stream import AnswerView
 
 
+def input_diagnostics(observed: object) -> dict:
+    """Closed vocabulary only. Never log AX labels, coordinates or PIDs."""
+    if not isinstance(observed, dict):
+        return {}
+    result = {}
+    for key, maximum in (("front", 1), ("posted", 4096)):
+        raw = observed.get(key)
+        if isinstance(raw, str) and 1 <= len(raw) <= 4 and raw.isascii() and raw.isdecimal() and int(raw) <= maximum:
+            result[key] = int(raw)
+    reason = observed.get("ax_result")
+    if reason in (
+        "selected",
+        "selection_unverified",
+        "success",
+        "cannot_complete",
+        "unsupported",
+        "invalid_element",
+        "api_disabled",
+        "failure",
+        "other",
+    ):
+        result["ax_result"] = reason
+    return result
+
+
 def requires_display_target(cmd: Command) -> bool:
     # A plain written answer uses the client's answer card without pointing
     # at any pixels. Positioned answers and element anchors still need a target.
@@ -543,6 +568,7 @@ class WireSink(Executor):
                 via=via if isinstance(via, str) and via in CHANNELS else "unknown",
                 verb=cmd.verb,
                 serial=s.serial,
+                **input_diagnostics(observed),
             )
         if action:
             if reply:
