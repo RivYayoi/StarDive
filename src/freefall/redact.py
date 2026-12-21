@@ -107,6 +107,23 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), MARK),
     # JWTs: three base64url segments, the first carrying the {"alg"... header (eyJ...)
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), MARK),
+    # Match distinctive service credentials in one pass over each message.
+    (
+        re.compile(
+            r"\b(?:"
+            r"gh[pousr]_[A-Za-z0-9]{36}\b"  # GitHub classic
+            r"|github_pat_[A-Za-z0-9]{20,40}_[A-Za-z0-9]{40,90}\b"  # GitHub fine-grained
+            r"|glpat-[A-Za-z0-9_-]{20,}"  # GitLab
+            r"|(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b"  # AWS access key IDs
+            r"|hf_[A-Za-z0-9]{34}\b"  # Hugging Face
+            r"|npm_[A-Za-z0-9]{36}\b"  # npm
+            r"|[sr]k_(?:live|test)_[A-Za-z0-9]{24,}\b"  # Stripe
+            r"|SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b"  # SendGrid
+            r"|SK[0-9a-f]{32}\b"  # Twilio
+            r")"
+        ),
+        MARK,
+    ),
 ]
 
 
