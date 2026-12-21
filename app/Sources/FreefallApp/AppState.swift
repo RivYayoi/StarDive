@@ -1365,8 +1365,8 @@ final class AppState: ObservableObject {
             if needsTarget || needsRaixisSignIn { status = .off; return }
         }
         guard let url = BrainLaunch.sessionURL(brainURL) else {
-            let why = tr("请在「设置 → 运行服务」填写有效的地址：本机支持 ws://，远程服务必须使用加密的 wss://。",
-                         "Enter a valid ws:// (local) or wss:// (remote) address in Settings > Brain.")
+            let why = tr("请在「\(BrainLaunch.serviceSettingsPath)」填写有效的连接地址。本机支持 ws://，远程服务必须使用加密的 wss://。",
+                         "Enter a valid ws:// (local) or wss:// (remote) address in \(BrainLaunch.serviceSettingsPath).")
             status = .unreachable(why)
             brainNote = why
             failPending(why)
@@ -1376,7 +1376,8 @@ final class AppState: ObservableObject {
         if firstLook, !OnboardingFlow.firstLookAllowed(autoStartBrain: autoStartBrain, brainURL: url.absoluteString,
                                                        sessionOpen: false) {
             status = .off
-            failPending("The first look needs StarDive to start its own brain on this Mac (Settings > Brain).")
+            failPending(tr("首次演示需要由 StarDive 在本机启动运行服务。请检查「\(BrainLaunch.serviceSettingsPath)」中的设置。",
+                           "The first look needs StarDive to start its own service on this Mac (\(BrainLaunch.serviceSettingsPath))."))
             return
         }
         status = .connecting
@@ -1398,7 +1399,7 @@ final class AppState: ObservableObject {
                 // Something this app did not start holds the brain's port: it
                 // could be another user's process or a sandboxed app, so it
                 // gets no session. A brain the user runs
-                // on purpose works with "Start the brain automatically" off.
+                // on purpose works with "Start the local service automatically" off.
                 let why = BrainLaunch.foreignListenerNote(url: url.absoluteString)
                 self.brainNote = why
                 self.status = .unreachable(why)

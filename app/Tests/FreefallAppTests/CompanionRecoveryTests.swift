@@ -51,9 +51,9 @@ struct CompanionRecoveryTests {
         #expect(state.reconnectAttempt == 0)
         // The companion says it plainly and within its limit; the card has the reason.
         #expect(state.overlay.model.state == .error)
-        #expect(state.overlay.model.labelText == "Can't reach the brain")
+        #expect(state.overlay.model.labelText == tr("无法连接运行服务", "Can't reach the desktop service"))
         #expect(state.answerIsProblem)
-        #expect(state.answer?.contains("after 5 tries") == true)
+        #expect(state.answer?.contains(tr("尝试 5 次后", "after 5 tries")) == true)
         #expect(state.answer?.contains("The brain could not start.") == true)
     }
 

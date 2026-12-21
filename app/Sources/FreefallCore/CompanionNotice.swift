@@ -121,9 +121,11 @@ public struct CompanionNotice: Equatable, Sendable {
     public static func gaveUp(reason: String, tries: Int) -> CompanionNotice {
         let why = reason.trimmingCharacters(in: .whitespacesAndNewlines)
         return CompanionNotice(
-            short: "Can't reach the brain",
-            full: "StarDive could not reach the brain after \(tries) tries" + (why.isEmpty ? "" : " (\(why))")
-                + ". Check Settings > Brain, or ask again to try once more.")
+            short: tr("无法连接运行服务", "Can't reach the desktop service"),
+            full: tr("StarDive 尝试 \(tries) 次后仍无法连接运行服务" + (why.isEmpty ? "" : "（\(why)）")
+                         + "。请检查「\(BrainLaunch.serviceSettingsPath)」中的设置，或重新发起请求。",
+                     "StarDive could not reach the desktop service after \(tries) tries" + (why.isEmpty ? "" : " (\(why))")
+                         + ". Check \(BrainLaunch.serviceSettingsPath), or ask again to try once more."))
     }
 
     // MARK: - Live

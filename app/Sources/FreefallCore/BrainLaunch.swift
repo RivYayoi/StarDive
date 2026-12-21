@@ -194,26 +194,36 @@ public enum BrainLaunch {
         return mac.map { String(format: "%02x", $0) }.joined()
     }
 
+    public static let serviceSettingsPath = tr("设置 → 高级与关于 → 运行服务", "Settings > Advanced & About > Desktop service")
+
     /// What the app says when another program holds the port of the brain it
     /// would start. That program gets no session.
     public static func foreignListenerNote(url: String) -> String {
-        let place = localEndpoint(url).map { "port \($0.port)" } ?? "the brain's port"
-        return "A StarDive brain this app did not start is using \(place), so StarDive did not connect to it. "
-            + "Quit that brain, or to use a brain you started yourself, turn off Start the brain automatically "
-            + "in Settings > Brain."
+        let place = localEndpoint(url).map { tr("端口 \($0.port)", "port \($0.port)") } ?? tr("服务端口", "the service port")
+        return tr(
+            "另一个程序启动的 StarDive 服务正在使用\(place)，本应用未连接。请退出该服务。"
+                + "若要使用自己启动的服务，请在「\(serviceSettingsPath)」关闭「自动启动本机服务」。",
+            "Another program started the StarDive service on \(place), so StarDive did not connect. "
+                + "Quit that service. To use a service you started yourself, turn off “Start the local service automatically” "
+                + "in \(serviceSettingsPath).")
     }
 
     /// The brain URL's port and the next `count` are all held by other programs.
     public static func portsTakenMessage(port: Int, count: Int) -> String {
-        "Port \(port) and the next \(count) are used by other programs (not a StarDive brain), so StarDive's brain "
-            + "could not start. Quit one of them (to see which: lsof -nP -iTCP:\(port) -sTCP:LISTEN), "
-            + "or set another port in Settings > Brain."
+        let command = "lsof -nP -iTCP:\(port) -sTCP:LISTEN"
+        return tr(
+            "端口 \(port) 和之后的 \(count) 个端口正被其他程序占用，StarDive 无法启动运行服务。"
+                + "请用 \(command) 查看占用情况并退出其中一个程序，或在「\(serviceSettingsPath)」更改端口。",
+            "Port \(port) and the next \(count) are used by other programs, so StarDive's desktop service could not start. "
+                + "Run \(command) to see which program to quit, or set another port in \(serviceSettingsPath).")
     }
 
     /// What the app says when auto-start is on but the brain it started is
     /// not there to prove itself; it opens no session then.
-    public static let ownBrainMissingNote = "The brain StarDive started is not running, so StarDive did not connect. Retry, "
-        + "or to use a brain you started yourself, turn off Start the brain automatically in Settings > Brain."
+    public static let ownBrainMissingNote = tr(
+        "StarDive 启动的服务已停止，应用未连接。请重试。若要使用自己启动的服务，请在「\(serviceSettingsPath)」关闭「自动启动本机服务」。",
+        "The service StarDive started is not running, so StarDive did not connect. Retry, "
+            + "or to use a service you started yourself, turn off “Start the local service automatically” in \(serviceSettingsPath).")
 
     /// Constant-time comparison of two proofs.
     public static func proofsMatch(_ a: String, _ b: String) -> Bool {
