@@ -417,7 +417,6 @@ class Brain:
         self._observing = False
         self._last_check_seq = -1
         self._folder_goal: FolderGoal | None = None
-        self._folder_verb: str | None = None
         self.provider = provider
         # (reason, brain time the hold was reported) while the client holds
         # screen frames, else None (server/session.py). No turn plans on, and
@@ -1554,7 +1553,6 @@ class Brain:
                     else None
                 )
                 if self._observing:
-                    self._folder_verb = cmd.verb
                     self._progress(folder_candidate=int(self._folder_goal is not None))
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
@@ -2469,10 +2467,6 @@ class Brain:
             return False
         if self._stopping() or self._frames_held_now() or self._refused_turn:
             return False
-        if goal.required_verb and goal.required_verb != self._folder_verb:
-            self._progress(check="folder_method_mismatch")
-            result.status, result.error = "unverified", "The input did not match the requested opening method."
-            return True
         frame = self.ring.newest()
         if not frame or frame.seq <= self._seq_at_mutation or not self._navigation_changed():
             result.status = "unverified"

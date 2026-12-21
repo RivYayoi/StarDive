@@ -141,14 +141,14 @@ def test_selection_and_open_shortcut_require_actual_navigation():
 
 
 @pytest.mark.parametrize(
-    "task,command,expected",
+    "task,command,overlap_read",
     [
-        ("打开Archive", "double 170 118", "done"),
-        ("双击Archive文件夹", "press cmd+o", "unverified"),
-        ("选中Archive文件夹，然后按 Command+O", "double 170 118", "unverified"),
+        ("打开Archive", "double 170 118", True),
+        ("双击Archive文件夹", "press cmd+o", False),
+        ("选中Archive文件夹，然后按 Command+O", "double 170 118", False),
     ],
 )
-def test_check_last_frame_when_ax_read_overlaps_navigation_and_respect_method(task, command, expected):
+def test_last_frame_proves_folder_result_independent_of_opening_method(task, command, overlap_read):
     from freefall.elements import ElementStore
     from freefall.types import Frame
 
@@ -169,12 +169,12 @@ def test_check_last_frame_when_ax_read_overlaps_navigation_and_respect_method(ta
         if seq == 2:
             last = brain.ring.push(Frame(b"opened", 1280, 831, brain.clock.now()))
             brain.elements.put(listing(last.seq, "Archive", []))
-            if expected == "unverified":
+            if not overlap_read:
                 return brain.elements.latest
         return table
 
     brain.executor.execute = navigate
     brain.elements.wait_for = overlap
     result = asyncio.run(brain.run(task))
-    assert result.status == expected
+    assert result.status == "done"
     assert len(provider.calls) == 1
