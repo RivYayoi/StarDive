@@ -219,6 +219,8 @@ pub struct FrameMeta {
     /// showing it, even when the frame arrives before the acknowledgement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub captured: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapping_floor: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -334,6 +336,9 @@ pub struct AxResult {
 pub struct SessionCreated {
     pub session: String,
     pub brain: String,
+    /// Owner-only opt-in for segmented views. Absent for single-display clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_segments: Option<bool>,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]

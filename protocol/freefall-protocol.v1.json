@@ -17,15 +17,17 @@
     "kinds": {
       "1": {"name": "screen_frame", "direction": "client-to-brain", "payload": "JPEG"},
       "2": {"name": "audio_in", "direction": "client-to-brain", "payload": "PCM16 24 kHz mono"},
-      "3": {"name": "voice_out", "direction": "brain-to-client", "payload": "PCM16 24 kHz mono"}
+      "3": {"name": "voice_out", "direction": "brain-to-client", "payload": "PCM16 24 kHz mono"},
+      "4": {"name": "display_segment", "direction": "client-to-brain", "payload": "Negotiated screen.segments.v1 only. After >BdI, >IIIBI = display, offset, length, priority (2 foreground, 3 reference, 4 preview), source_seq. The per-source capture counter detects missing images separately from the global wire seq. Offset 0 includes a 32-byte SHA-256 of the entire body. Each packet then holds 1..8192 bytes of the body. Body = >H metadata length, FrameMeta JSON (<=2048 bytes), masked JPEG. One seq per image. See x-display-segments."}
     },
     "frame_meta_event": "media.frame.meta"
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "live.shared-displays", "voice.out", "draw", "draw.visible", "routines", "seed.direct", "seed.jev"],
-  "x-shared-displays": "Optional for Seed-Realtime. Only an owner client in screen mode whose user has selected multiple displays for sharing may advertise live.shared-displays. Send one privacy-filtered JPEG with media.frame.meta per shared display, distinct increasing seq and the same client ts for the group. The first session display is the active one. Always send it last in a group. Previous group members are read-only context, never input targets. Send changed displays and the active one for later groups. A list of display geometries alone does not enable this behavior.",
-  "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
+  "x-capabilities": ["ax.query", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "routines", "seed.direct", "seed.jev"],
+  "x-display-segments": "Owner-only extension of live.shared-displays in screen mode. Requires both capabilities and session.created.display_segments=true. session.create lists ONLY explicitly selected logical sources (2..64), foreground first. That selection is immutable for the connection. Use kind 4 instead of kind 1 and separate media.frame.meta. Audio remains one ordinary kind 2 stream and can interrupt at every segment. Globally unique increasing sequence numbers on enqueue, delivery ordered within each display only. source_seq starts at one per display and advances before coalescing. Never skip a discontinuity in the foreground evidence. Max body 4 MiB, incomplete messages expire at 1.5 s. Only complete, validated foreground images enter the command history. Reference images are read-only and separately scheduled, never targets. Clear on hold/stop. Close and renegotiate when the sharing scope or layout changes.",
+  "x-shared-displays": "Without screen.segments.v1, the legacy grouping below is optional for Seed-Realtime. Only an owner client in screen mode whose user has selected multiple displays for sharing may advertise live.shared-displays. Send one privacy-filtered JPEG with media.frame.meta per shared display, distinct increasing seq and the same client ts for the group. The first session display is the active one. Always send it last in a group. Previous group members are read-only context, never input targets. Send changed displays and the active one for later groups. A list of display geometries alone does not enable this behavior.",
+  "x-client-errors": ["stale_target", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
     "description": "Drawing on the user's screen: shapes, ink and the written answer card, sent as ordinary computer.commands lines (acknowledged with observed.via overlay, never posting input) in every mode, Guide included. The brain sends the lines below only to clients whose session.create capabilities include draw; without it only point and the four v1 lines (circle X Y R, arrow X1 Y1 X2 Y2, highlight X Y W H, clear) go out. draw.visible: the client lets its drawing layer into the frames it sends, so the model sees its own marks. Coordinates are frame pixels; #N is an element of the named table (WireCommand.element) and the drawing follows that element. The macOS client implements all of it.",
@@ -269,7 +271,10 @@
       "x-events": ["computer.command.results"], "x-direction": "client-to-brain", "x-swift": "CommandResults",
       "type": "object", "required": ["results"], "additionalProperties": false,
       "properties": {"results": {"type": "array", "items": {"$ref": "#/$defs/CommandResult"}}},
-      "examples": [{"results": [{"cmd_id": "0001", "ok": true, "at": 1.25, "observed": {"via": "dry-run", "planned": ["mouse_move 640 360"]}}]}]
+      "examples": [
+        {"results": [{"cmd_id": "0001", "ok": true, "at": 1.25, "observed": {"via": "dry-run", "planned": ["mouse_move 640 360"]}}]},
+        {"results": [{"cmd_id": "0003", "ok": true, "at": 3.25, "observed": {"via": "hid-events", "screen_x": "-21.5", "screen_y": "82.0"}}]}
+      ]
     },
     "CommandResult": {
       "x-swift": "CommandResult", "x-direction": "client-to-brain",
@@ -279,7 +284,10 @@
         "ok": {"type": "boolean"},
         "at": {"type": "number", "description": "Client clock (the session ts clock) when the OS event was posted."},
         "error": {"type": "string"},
-        "observed": {"type": "object"}
+        "observed": {
+          "type": "object",
+          "description": "Optional client evidence. For Seed live macOS drive clicks, screen_x and screen_y are signed decimal strings in global Quartz points of the posted mouseDown."
+        }
       },
       "examples": [{"cmd_id": "0002", "ok": false, "at": 2.5, "error": "stale_target"}]
     },
@@ -336,9 +344,10 @@
         "changed_rect": {"type": "array", "items": {"type": "integer"}, "maxItems": 4},
         "region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
         "windows": {"type": "integer", "minimum": 0},
+        "mapping_floor": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Oldest frame sequence with a retained client input mapping after this capture. Optional on Windows full-screen live capture. Does not grant input authority or refresh stale pixels."},
         "captured": {"type": "number", "description": "When the frame's pixels were captured, on the same client clock as the frame's ts and a command result's at (never later than ts). The brain counts a frame captured after an input's at as showing that input, even when it arrives before the acknowledgement, and never one captured before. Without it the brain counts frames that arrive after the acknowledgement."}
       },
-      "examples": [{"seq": 17, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": []}, {"seq": 18, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": [], "captured": 12.483}]
+      "examples": [{"seq": 17, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": []}, {"seq": 18, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": [], "captured": 12.483, "mapping_floor": 3}]
     },
     "LiveStart": {
       "x-events": ["live.start"], "x-direction": "client-to-brain", "x-swift": "LiveStart",
@@ -410,11 +419,13 @@
         "stt": {"type": ["string", "null"], "description": "speech-to-text spec; the app names its company in the disclosure unless voice_local"},
         "routines": {"type": "boolean", "description": "The brain accepts routines.set from this client."},
         "discard_audio": {"type": "boolean", "description": "Supports discard on input.audio.end."},
+        "display_segments": {"type": "boolean", "description": "Accepts kind 4 for the selected display set after mutual owner verification."},
         "guide_points": {"type": "boolean", "description": "Accepts guide_points on Guide audio end and ordinary typed questions."},
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"},
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"freefall owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."}
       },
-      "examples": [{"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false}]
+      "examples": [{"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false},
+                   {"session": "s_2", "brain": "freefall/0.2", "display_segments": true}]
     },
     "LabelUpdated": {
       "x-events": ["computer.label.updated"], "x-direction": "brain-to-client", "x-swift": "LabelUpdated",

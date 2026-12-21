@@ -16,7 +16,7 @@ public struct ExecOutcome: Sendable {
     public var observed: [String: String]
     /// The OS events this command maps to (always filled, also in dry-run).
     public var planned: [OSEvent]
-    /// Global point the companion should fly to, if any.
+    /// Global target point, when the command has one.
     public var cursor: CGPoint?
     /// For the user only (client log, pill), never sent to the brain: may
     /// name other apps, e.g. "Blocked by Slack".
@@ -55,6 +55,22 @@ public struct ExecOutcome: Sendable {
 /// Every posted event carries `StarDive.eventTag`.
 public final class Executor {
     public var mode: InputMode
+    var linkedDisplay: DisplayGeometry?
+    var focusedBounds: (pid_t) -> CGRect? = { pid in
+        let root = AXNode.application(pid: pid)
+        AXUIElementSetMessagingTimeout(root.element, 0.1)
+        guard let focused = root.focused, focused.pid == pid else { return nil }
+        return focused.frame ?? root.node(kAXFocusedWindowAttribute)?.frame
+    }
+
+    /// Frame coordinates cannot constrain a keystroke. Check its actual
+    /// destination on each chunk, including two windows of the same app.
+    func acceptsLinkedKey(_ pid: pid_t?) -> Bool {
+        guard let display = linkedDisplay else { return true }
+        guard let pid, pid != ownPID, let rect = focusedBounds(pid),
+              !rect.isEmpty, !rect.isInfinite, !rect.isNull else { return false }
+        return CGRect(x: display.x, y: display.y, width: display.widthPt, height: display.heightPt).contains(rect)
+    }
     /// App name or bundle id to aim background input at; nil = the app under the point.
     public var targetApp: String?
     public let poster: EventPoster
@@ -293,6 +309,13 @@ public final class Executor {
         // to the shared app, no system shortcut either. Text typed while cmd or
         // control is held would be shortcuts too.
         if mode != .dryRun && mode != .guide {
+            if case .holdMouse = cmd, let display = linkedDisplay {
+                let current = pointerLocation()
+                let p = mode == .drive ? CGPoint(x: current.x, y: current.y) : lastPoint
+                guard let p, display.contains(p.x, p.y) else {
+                    return ExecOutcome(ok: false, error: "off_target_window", via: "none")
+                }
+            }
             if case .press(let keys) = cmd, let why = Self.refusedChord(held.keys + keys, appOnly: keysStayInApp) {
                 return ExecOutcome(ok: false, error: why, via: "none")
             }
@@ -303,7 +326,7 @@ public final class Executor {
         if let afterClick {
             guard case .type(let text) = cmd, mode == .background, preferAX, held.isEmpty,
                   let binding, binding.id == afterClick, binding.target.pid == lastPID,
-                  targetAlive(binding.target), clock.ms(since: binding.time) <= 5000,
+                  targetAlive(binding.target), acceptsLinkedKey(binding.target.pid), clock.ms(since: binding.time) <= 5000,
                   targetApp == nil || (restrictClicksToTarget ? boundTarget() : keyTarget()) == binding.target,
                   let outcome = binding.insert(self, text) else {
                 return ExecOutcome(ok: false, error: "focus_unverified", via: "none")
@@ -399,7 +422,12 @@ public final class Executor {
             // Keys posted to the shared app's process are not HID events.
             let via = planned.isEmpty ? "noop"
                 : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
-            return ExecOutcome(ok: true, via: via, postedAt: t, planned: planned, cursor: cursor)
+            var observed: [String: String] = [:]
+            if commandID != nil, cmd.verb == "click" || cmd.verb == "double",
+               let down = planned.first(where: { $0.kind == .mouseDown }), let x = down.x, let y = down.y {
+                observed = ["screen_x": String(x), "screen_y": String(y)]
+            }
+            return ExecOutcome(ok: true, via: via, postedAt: t, observed: observed, planned: planned, cursor: cursor)
         case .background:
             return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection,
                               directPixels: directPixels && cursor != nil, commandID: commandID)
@@ -414,6 +442,14 @@ public final class Executor {
         do {
             for e in evs {
                 if cancelled { throw CancellationError() }
+                if linkedDisplay != nil, e.kind == .keyDown || e.kind == .unicode {
+                    let pid: pid_t?
+                    switch keysTo ?? target {
+                    case .system: pid = frontmostPID()
+                    case .process(let id): pid = id
+                    }
+                    guard acceptsLinkedKey(pid) else { throw TargetLeftFront() }
+                }
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
                 // Lock, log out and Force Quit chords reach loginwindow even when
                 // posted to one process: never, in any acting mode, however the
@@ -513,6 +549,11 @@ public final class Executor {
         }
         lastPID = pid
         launchingPath = nil  // a click on another app names where keys go now
+        if linkedDisplay != nil, planned.contains(where: { $0.kind == .keyDown || $0.kind == .unicode }),
+           !acceptsLinkedKey(pid) {
+            releaseAll()
+            return fail("off_target_window")
+        }
         if let selection, case .type(let text) = cmd {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
         }
@@ -629,35 +670,65 @@ public final class Executor {
                            planned: planned, cursor: point)
     }
 
-    /// Press a button-like element, or focus a text element.
+    /// Passive leaf content inside a button/link/menu item whose hit may safely
+    /// resolve to its enclosing pressable control when its bounds match `cursor`.
+    static let passiveLeafRoles: Set<String> = ["AXStaticText", "AXImage"]
+
+    struct AXClickCandidate {
+        let pid: pid_t
+        let role: String
+        let frame: () -> CGRect?
+        let enabled: () -> Bool
+        let canPress: () -> Bool
+        let summary: () -> [String: String]
+        let press: () -> AXError
+    }
+
+    /// Press a button-like element only when the hit itself (or the immediate
+    /// pressable parent of a passive text/image leaf) contains `cursor`. Never
+    /// replace a coordinate click with `AXFocus` on a text field or walk past
+    /// containers to an unrelated ancestor: caret placement, click-triggered
+    /// search popovers, and canvas clicks fall through to exact coordinate events.
     func axClick(_ hit: AXNode, planned: [OSEvent], cursor: CGPoint) -> ExecOutcome? {
+        var chain: [AXClickCandidate] = []
         var node: AXNode? = hit
-        for _ in 0..<4 {
+        for _ in 0..<3 {
             guard let n = node else { break }
+            let pid = n.pid
+            if pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
+            let role = n.role
+            chain.append(AXClickCandidate(
+                pid: pid,
+                role: role,
+                frame: { n.frame },
+                enabled: { n.enabled },
+                canPress: { n.actions.contains(kAXPressAction) },
+                summary: { n.summary },
+                press: { AXUIElementPerformAction(n.element, kAXPressAction as CFString) }
+            ))
+            guard Self.passiveLeafRoles.contains(role) else { break }
+            node = n.parent
+        }
+        return resolveAXClick(chain, planned: planned, cursor: cursor)
+    }
+
+    func resolveAXClick(_ chain: [AXClickCandidate], planned: [OSEvent], cursor: CGPoint) -> ExecOutcome? {
+        for n in chain {
             if n.pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
             guard n.pid == lastPID, !cancelled else {
                 return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: cursor)
             }
-            if n.isText {
-                guard n.enabled else { return ExecOutcome(ok: false, error: "element_disabled", via: "none") }
+            if AXNode.pressRoles.contains(n.role), n.canPress() {
+                guard n.frame()?.contains(cursor) == true else { return nil }
+                guard n.enabled() else { return ExecOutcome(ok: false, error: "element_disabled", via: "none") }
                 let t = clock.now()
-                guard n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return nil }
-                guard let focus = AXNode.application(pid: n.pid).focused, CFEqual(focus.element, n.element) else {
-                    return ExecOutcome(ok: false, error: "focus_unverified", via: "ax-focus", postedAt: t, planned: planned, cursor: cursor)
-                }
-                var obs = n.summary
-                obs["focused"] = "true"
-                return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: obs, planned: planned, cursor: cursor)
+                let result = n.press()
+                if result == .actionUnsupported { return nil }
+                return ExecOutcome(ok: result == .success, error: result == .success ? nil : "press_unverified",
+                                   via: "ax-press", postedAt: t, observed: n.summary(),
+                                   planned: planned, cursor: cursor)
             }
-            if AXNode.pressRoles.contains(n.role), n.actions.contains(kAXPressAction) {
-                guard n.enabled else { return ExecOutcome(ok: false, error: "element_disabled", via: "none") }
-                let t = clock.now()
-                guard n.perform(kAXPressAction) else {
-                    return ExecOutcome(ok: false, error: "press_unverified", via: "ax-press", postedAt: t, planned: planned, cursor: cursor)
-                }
-                return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: n.summary, planned: planned, cursor: cursor)
-            }
-            node = n.parent
+            guard Self.passiveLeafRoles.contains(n.role) else { break }
         }
         return nil
     }

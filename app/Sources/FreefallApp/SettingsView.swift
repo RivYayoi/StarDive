@@ -76,6 +76,8 @@ struct SettingsView: View {
     @ViewState var launchAtLogin = false
     @ViewState var launchNote: String?
     @ViewState var memoryContents = MemoryStore.Contents()
+    @ViewState var memoryPreferenceDraft = ""
+    @ViewState var memoryDraftError: String?
     @ViewState var pendingLanguage: SeedLanguage.Choice?
     @ViewState var hover: Pane?
     @ViewState var apps: [String] = []
@@ -268,12 +270,7 @@ struct SettingsView: View {
                               "Applies at next launch. Your spoken language and model settings stay as they are."))
         }
         PreferenceGroup(tr("桌面指示器", "Desktop pointer"), icon: "scope") {
-            Toggle(tr("操作时显示落点光标", "Show target pointer while acting"), isOn: $state.showBuddy)
-            PreferenceRow(tr("移动速度", "Pointer speed")) {
-                SetupSegments(label: tr("移动速度", "Pointer speed"),
-                              options: [(Theme.Buddy.Speed.slow, tr("慢", "Slow")), (.normal, tr("标准", "Normal")), (.fast, tr("快", "Fast"))],
-                              selection: $state.cursorSpeed).frame(width: 246)
-            }
+            Toggle(tr("指导和预览时显示指针", "Show pointer for guidance and previews"), isOn: $state.showBuddy)
         }
         PreferenceGroup(tr("屏幕标注", "Screen annotations"), icon: "pencil.tip") {
             PreferenceSwitch(tr("允许屏幕标注", "Draw on screen"),
