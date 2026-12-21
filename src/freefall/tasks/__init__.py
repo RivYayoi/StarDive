@@ -59,6 +59,8 @@ class TaskStore:
         if in_memory:
             # Sessions publish notes for every task. The rowid already orders each task's notes by id.
             self.db.execute("CREATE INDEX notes_by_task ON notes(task_id)")
+            # Observe reads all open tasks and walks finished IDs backwards.
+            self.db.execute("CREATE INDEX tasks_by_status ON tasks(status)")
 
     def close(self) -> None:
         self.db.close()
@@ -126,6 +128,26 @@ class TaskStore:
         else:
             rows = self.db.execute("SELECT id, title, status FROM tasks ORDER BY id")
         return [self._row(r) for r in rows]
+
+    def for_observe(self, finished_kept: int) -> tuple[list[Task], int]:
+        """Return open tasks and the highest finished IDs, in normal list order."""
+        # OFFSET takes a signed 64-bit integer. A larger count keeps every task.
+        limit = min(2**63 - 1, max(0, finished_kept))
+        cutoff = self.db.execute(
+            "SELECT id FROM tasks WHERE status='done' ORDER BY id DESC LIMIT 1 OFFSET ?", (limit,)
+        ).fetchone()
+        if cutoff is None:
+            return self.list(), 0
+        # The cutoff is the newest omitted finish. Include every task after it
+        # and only active or queued tasks before it, using two indexed ranges.
+        rows = self.db.execute(
+            "SELECT id, title, status FROM tasks WHERE status IN ('active', 'queued') AND id<?"
+            " UNION ALL SELECT id, title, status FROM tasks WHERE id>? ORDER BY id",
+            (cutoff[0], cutoff[0]),
+        )
+        visible = [self._row(row) for row in rows]
+        total = self.db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+        return visible, total - len(visible)
 
     def recent(self, limit: int) -> list[Task]:
         """The last tasks, in the same order as list()."""
