@@ -1,17 +1,17 @@
 import Foundation
 
-/// Pure logic and data types for Raixis account authentication (`raixis:*` provider)
-/// and the compile-time `STARDIVE_OFFICIAL_RAIXIS_ONLY` packaging switch.
+/// Pure logic and data types for Raixis account authentication (`raixis:*` provider).
+/// Official and self-built packages are unified and always support both Raixis
+/// accounts and every open-source provider side by side.
 public enum RaixisAccount {
     public static let providerName = "Raixis"
+    public static let testGateway = Bundle.main.object(forInfoDictionaryKey: "StarDiveTestGateway") as? Bool == true
+    public static let jevPreference = testGateway ? "raixisTestJevAvailable" : "raixisJevAvailable"
     public static let defaultModel = "doubao-seed-2-2-turbo"
     public static let rechargeURL = URL(string: "https://www.raixis.com/recharge?tab=credits&from=stardive")!
 
-    #if STARDIVE_OFFICIAL_RAIXIS_ONLY || SEEDDIVE_OFFICIAL_RAIXIS_ONLY
-    public static let officialRaixisOnly = true
-    #else
+    /// Official and self-built packages are unified; builds never lock the UI to Raixis-only.
     public static let officialRaixisOnly = false
-    #endif
 
     public struct Profile: Equatable, Sendable {
         public let email: String
@@ -19,14 +19,16 @@ public enum RaixisAccount {
         public let credits: Int
         public let creditDebt: Int
         public let rechargeURL: URL
+        public let jevAvailable: Bool
 
         public init(email: String, displayName: String, credits: Int, creditDebt: Int = 0,
-                    rechargeURL: URL = RaixisAccount.rechargeURL) {
+                    rechargeURL: URL = RaixisAccount.rechargeURL, jevAvailable: Bool = false) {
             self.email = email
             self.displayName = displayName
             self.credits = credits
             self.creditDebt = creditDebt
             self.rechargeURL = rechargeURL
+            self.jevAvailable = jevAvailable
         }
 
         public var label: String {
@@ -61,6 +63,7 @@ public enum RaixisAccount {
             let credits: IntLike?
             let credit_debt: IntLike?
             let recharge_url: String?
+            let jev_available: Bool?
         }
 
         /// Parse JSON printed by `stardive whoami --json` or `stardive login --json`.
@@ -76,7 +79,8 @@ public enum RaixisAccount {
             let credits = raw.credits?.value ?? 0
             let creditDebt = raw.credit_debt?.value ?? 0
             let url = RaixisAccount.validatedRechargeURL(raw.recharge_url)
-            return Profile(email: email, displayName: displayName, credits: credits, creditDebt: creditDebt, rechargeURL: url)
+            return Profile(email: email, displayName: displayName, credits: credits, creditDebt: creditDebt, rechargeURL: url,
+                           jevAvailable: raw.jev_available == true)
         }
     }
 
@@ -179,18 +183,14 @@ public enum RaixisAccount {
         return lower.contains("not signed in") || lower.contains("signed out") || lower.contains("session expired")
     }
 
-    /// Providers shown in the app UI. Official packaged builds expose only Raixis;
-    /// open-source builds put Raixis first while keeping all other providers available.
-    public static func visibleProviders(officialOnly: Bool = officialRaixisOnly,
-                                        edition: AppEdition = .openSource) -> [BrainLaunch.Provider] {
+    /// Providers shown in the app UI: Raixis alongside all open-source providers.
+    public static func visibleProviders(edition: AppEdition = .openSource) -> [BrainLaunch.Provider] {
         let raixis = BrainLaunch.provider(named: providerName, edition: edition)
-        if officialOnly { return [raixis] }
         return [raixis] + BrainLaunch.providers(for: edition).filter { $0.name != providerName }
     }
 
-    /// In official Raixis-only builds, always normalize persisted provider selection to Raixis
-    /// so users never get stranded on a third-party provider without an API key.
-    public static func officialForcedProvider(current: String, officialOnly: Bool = officialRaixisOnly) -> String {
-        officialOnly ? providerName : current
+    /// Open-source providers shown in the "Own key / Open-source" mode (excludes Raixis).
+    public static func openSourceProviders(edition: AppEdition = .openSource) -> [BrainLaunch.Provider] {
+        BrainLaunch.providers(for: edition).filter { $0.name != providerName }
     }
 }
