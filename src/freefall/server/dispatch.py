@@ -27,6 +27,7 @@ from ..commands import (
     parse_line,
 )
 from ..elements import MAX_TEXT, ElementTable, _clean_text
+from ..live.seed_trace import CHANNELS, error_code
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import AX_FOCUS_FAILED, MODIFIER_KEYS, SafetyGate, _unside
@@ -341,6 +342,7 @@ class WireSink(Executor):
         self.s = session
         # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
+        self.trace_receipt = None
         self.clipboard_said = False
         self._type_retry: tuple[str, int, ElementTable] | None = None
         # The brain's stop check (SessionBrain sets it): asked again after the
@@ -484,6 +486,16 @@ class WireSink(Executor):
             serial = s.serial
             action.trace_command("dispatch", cmd, serial)
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        if self.trace_receipt is not None:
+            observed = (reply or {}).get("observed")
+            via = observed.get("via") if isinstance(observed, dict) else None
+            receipt = "no_ack" if not reply else "ack" if reply.get("ok") is True else error_code(reply.get("error"))
+            self.trace_receipt(
+                receipt=receipt,
+                via=via if isinstance(via, str) and via in CHANNELS else "unknown",
+                verb=cmd.verb,
+                serial=s.serial,
+            )
         if action:
             if reply:
                 action.agent.timing.sample("action_ack", s.clock.now() - sent_at)
@@ -612,6 +624,7 @@ class SessionBrain(Brain):
         super().__init__(*args, **kwargs)
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
+            self.executor.trace_receipt = self._progress
             self.executor.releasing = lambda: self._releasing
 
     @contextmanager
@@ -810,6 +823,13 @@ class SessionBrain(Brain):
                     return
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
+            elif error == "mode_unavailable":
+                # A remote request must never lift a local stop.
+                self.killswitch.trigger(
+                    "客户端已暂停或操作模式不匹配。请检查模式，再从小岛输入新指令。"
+                    if self.cfg.language.startswith("zh")
+                    else "The client is paused or in a different mode. Check the mode and enter a new request in the island."
+                )
             elif error == "type_target_mismatch":
                 self.killswitch.trigger("the client reported typing into another field")
             elif (
