@@ -111,6 +111,8 @@ class EnergyVAD:
         # Count PCM16 samples so fractional milliseconds survive across chunks.
         if not pcm:
             return []
+        if len(pcm) % 2:
+            raise ValueError("PCM16 audio must contain whole samples")
         samples = len(pcm) // 2
         self._total_samples += samples
         db = rms_dbfs(pcm)
@@ -129,28 +131,33 @@ class EnergyVAD:
                 self._steady_samples = 0
                 self._buf = bytearray(b"".join(self._pre))
                 out.append(VADEvent("start", t=self._t))
+                if self._at_limit():
+                    out.append(self._end())
             return out
         self._buf.extend(pcm)
         if voiced:
             self._peak_db = max(self._peak_db, db)
         self._steady(db, voiced, samples)
-        if emit_speech:
-            out.append(VADEvent("speech", bytes(self._buf), self._t))
+        snapshot = bytes(self._buf) if emit_speech else None
+        if snapshot is not None:
+            out.append(VADEvent("speech", snapshot, self._t))
         escaped = self.noise_escape_ms > 0 and self._steady_samples * 1000 >= self.noise_escape_ms * self.rate
         if escaped:
             # That steady sound is the room now: the next request has to rise
             # above it, and the noise alone opens nothing.
             self.noise_db = max(self.noise_db, self._steady_hi)
         # A sample clock can also count the quiet tail of a mixed last block.
-        if (
-            self.paused
-            or (pause_complete and not voiced)
-            or escaped
-            or len(self._buf) / 2 / self.rate >= self.max_utterance_s
-        ):
-            out.append(VADEvent("end", bytes(self._buf), self._t))
-            self.clear_utterance()
+        if self.paused or (pause_complete and not voiced) or escaped or self._at_limit():
+            out.append(self._end(snapshot))
         return out
+
+    def _at_limit(self) -> bool:
+        return len(self._buf) / 2 / self.rate >= self.max_utterance_s
+
+    def _end(self, snapshot: bytes | None = None) -> VADEvent:
+        event = VADEvent("end", snapshot if snapshot is not None else bytes(self._buf), self._t)
+        self.clear_utterance()
+        return event
 
     def clear_utterance(self) -> None:
         """Drop the open utterance and its pre-roll, keeping the learned noise floor."""
