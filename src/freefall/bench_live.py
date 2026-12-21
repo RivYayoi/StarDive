@@ -371,12 +371,23 @@ class Bench:
                 await audio
                 await s.receive(json.dumps({"type": "input.audio.end", "data": {}}))
             deadline = time.monotonic() + timeout_s
-            while time.monotonic() < deadline:
-                if guard.tripped:
-                    raise GuardTripped(guard.tripped)
-                if r.search_done is None and (await self.read_label("result-label")) == EXPECT_SEARCH:
-                    r.search_done = s.clock.now()
-                if (await self.read_label("opened-label")) == EXPECT_OPEN:
+
+            def can_verify() -> bool:
+                # A label read can outlast the deadline or a guard stop.
+                # Check again before using its result or starting another read.
+                return not guard.tripped and time.monotonic() < deadline
+
+            while can_verify():
+                if r.search_done is None:
+                    search = await self.read_label("result-label")
+                    if not can_verify():
+                        break
+                    if search == EXPECT_SEARCH:
+                        r.search_done = s.clock.now()
+                opened = await self.read_label("opened-label")
+                if not can_verify():
+                    break
+                if opened == EXPECT_OPEN:
                     r.verified = s.clock.now()
                     r.ok = True
                     break
