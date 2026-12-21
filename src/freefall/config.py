@@ -144,6 +144,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "data_dir",
         "runs_dir",
         "log_sessions",
+        "seed_trace",
         # Which display is captured, and the frame guard's allowed box.
         "display",
         "pointer_guard_box",
@@ -316,8 +317,10 @@ class Config:
     reasoning_effort: str = ""
 
     # storage
+    seed_trace: bool = False  # Dedicated content-free Seed trace. Independent of raw session logs.
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
+    seed_trace: bool = False  # Independent of raw session logs.
     data_dir: str = str(Path.home() / ".stardive")
     # Per-app notes (data_dir/app-notes.json, `stardive notes`): sent to the
     # model only for the app they are written for. False: never sent. A
@@ -384,6 +387,12 @@ class Config:
             return f"https://{self.qwen_host()}/compatible-mode/v1"
         if vendor == "ark" and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
             return DEFAULT_BASE_URLS["ark"]
+        if (
+            vendor == "deepseek"
+            and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
+            and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
+        ):
+            return DEFAULT_BASE_URLS["deepseek"]
         if vendor == "raixis":
             if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
                 return DEFAULT_BASE_URLS["raixis"]

@@ -246,6 +246,22 @@ def test_exchange_code_and_refresh_persist_to_file_store(tmp_path):
     ]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows user DPAPI")
+def test_windows_desktop_session_encrypted(tmp_path, monkeypatch):
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("STARDIVE_DESKTOP_UI", "1")
+    monkeypatch.delenv("STARDIVE_RAIXIS_CREDENTIAL_FILE", raising=False)
+    monkeypatch.delenv("SEEDDIVE_RAIXIS_CREDENTIAL_FILE", raising=False)
+    store = raixis_auth.default_store()
+    assert store.path == tmp_path / ".stardive" / "raixis_session.bin"
+    session = _sample_session()
+    store.save(session)
+    assert session.access_token.encode() not in store.path.read_bytes()
+    assert raixis_auth.default_store().load() == session
+    store.clear()
+    assert store.load() is None
+
+
 def test_file_store_security_symlink_and_permissions(tmp_path):
     target = tmp_path / "outside.txt"
     target.write_text("keep", encoding="utf-8")
@@ -1474,6 +1490,56 @@ def _install_mock_http(monkeypatch, handler):
     client = httpx.AsyncClient(transport=httpx.MockTransport(wrapped))
     monkeypatch.setattr(_http, "client", lambda base_url="": client)
     return seen, client
+
+
+@pytest.mark.parametrize(
+    "code, upstream, trace, retry",
+    [
+        ("upstream_model_error", 401, "a13f" * 8, False),
+        ("upstream_model_error", 401, "not-a-trace", False),
+        ("upstream_model_error", 503, "a13f" * 8, True),
+        ("other", 401, "a13f" * 8, True),
+        ("upstream_model_error", 4010, "a13f" * 8, True),
+    ],
+)
+def test_raixis_gateway_auth_failure_is_not_an_expired_user_login(monkeypatch, code, upstream, trace, retry):
+    import asyncio
+
+    from freefall.config import RAIXIS_SEED, Config
+    from freefall.providers import get_provider
+    from freefall.providers.base import ProviderError, blip_delay, next_step
+
+    monkeypatch.setenv("RAIXIS_ACCESS_TOKEN", "test-only")
+    seen, client = _install_mock_http(
+        monkeypatch,
+        lambda _: httpx.Response(
+            502,
+            headers={"x-trace-id": trace},
+            json={
+                "error": {
+                    "code": code,
+                    "message": f"模型服务暂不可用（HTTP {upstream}），请稍后重试 private-detail upstream_model_error",
+                }
+            },
+        ),
+    )
+
+    async def run():
+        try:
+            provider = get_provider(RAIXIS_SEED, Config())
+            with pytest.raises(ProviderError) as caught:
+                _ = [chunk async for chunk in provider.responses([{"role": "user", "content": "test"}], 32)]
+            error = caught.value
+            assert error.status == 502 and error.vendor == "raixis"
+            assert "private-detail" not in str(error) and len(seen) == 1
+            assert (blip_delay(error) is not None) == retry
+            assert (trace in str(error)) == (not retry and trace == "a13f" * 8)
+            if not retry:
+                assert "upstream HTTP 401" in str(error) and next_step(error) is None
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
 
 
 def test_raixis_config_spec_and_base_url(monkeypatch):

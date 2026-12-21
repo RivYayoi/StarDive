@@ -479,6 +479,59 @@ def test_desktop_step_matches_the_dispatched_pointer(arrival):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("moved", [False, True])
+def test_desktop_approval_checks_the_full_mapping_before_reporting_a_step(monkeypatch, moved):
+    from freefall.server import windows_ui
+
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        s = Session(Config(decider="fake"), ws=AsyncMock())
+        s.modes.add("drive")
+        s.platform, s.mode = "windows", "drive"
+        s.owner = s.consent = True
+        s.cmd_id = "approved"
+        s.request = AsyncMock(return_value={"ok": True})
+        events = []
+        s.desktop = SimpleNamespace(send=lambda name, **data: events.append((name, data)), surface=windows_ui.surface)
+
+        try:
+            s.media(frame(17))
+            old = s.ring.newest()
+            old.meta.update(display=7, region=[300, 0, 128, 96], scale=1)
+            s.desktop_approval = (s.cmd_id, old)
+
+            async def during_label(value):
+                assert value == "Working"
+                s.media(frame(18))
+                latest = s.ring.newest()
+                latest.t = s.clock.now()
+                latest.meta.update(display=7, region=[400 if moved else 300, 0, 128, 96], scale=1, meta_received=True)
+
+            s.label = during_label
+            # The approval can outlive the original frame's separate metadata notification.
+            s.wait_for_frame_meta = AsyncMock(return_value=False)
+            result = await WireSink(s).execute(parse_line("click 5 5"), old)
+            s.wait_for_frame_meta.assert_not_awaited()
+            assert s.desktop_approval is None
+            if moved:
+                assert result.error == "approval_stale"
+                s.request.assert_not_awaited()
+                assert events == [("approval_stale", {"cause": "geometry"})]
+            else:
+                assert result.error is None
+                s.request.assert_awaited_once()
+                (sent,) = s.request.await_args.kwargs["cmds"]
+                (name, step), ack = events
+                assert ack == ("ack", {"verb": "click"})
+                assert name == "step" and step["surface"]["seq"] == sent["frame_seq"] == 18
+                assert step["point"] == sent["target"] == {"x": 5, "y": 5, "display": 7}
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_region_freshness():
     s = Session(Config())
     s.media(frame())

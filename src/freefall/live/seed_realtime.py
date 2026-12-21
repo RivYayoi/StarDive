@@ -6,6 +6,7 @@ import asyncio
 import base64
 import io
 import json
+import os
 import re
 import ssl
 import time
@@ -44,12 +45,18 @@ class _SpeechOnset:
     def feed(self, packet: bytes, protect: bool) -> bytes:
         if not protect and not self.pending:
             return packet
-        if not protect and not self.speaking and not any(packet) and not any(map(any, self.pending)):
+        if not protect and not self.speaking and self.vad._voiced_samples == 0:
+            # Protection ended with no active or pending speech onset; drop
+            # trailing/ambient silence immediately so idle audio has 0 ms lag.
             self.pending.clear()
             self.vad.clear_utterance()
             return packet
         for event in self.vad.feed(packet, emit_speech=False):
             self.speaking = event.kind == "start"
+        if not protect and not self.speaking and self.vad._voiced_samples == 0:
+            self.pending.clear()
+            self.vad.clear_utterance()
+            return packet
         self.pending.append(packet)
         if len(self.pending) <= 5:
             return bytes(_PACKET)
@@ -94,6 +101,7 @@ class _Phase(Enum):
 
 
 _MAX_PENDING = 64
+_MAX_EARLY_EVENTS = 1024
 _MAX_IDS = 16384
 
 
@@ -164,12 +172,12 @@ class _Replies:
                 return False
             if not self.remember("item", _id(event, "item_id")):
                 return False
-            if self.require_input:
-                words = clean_transcript(text)
-                if not words or re.fullmatch(r"[嗯呃唔，。！、\s]+", words):
+            words = clean_transcript(text)
+            if not words or re.fullmatch(r"[嗯呃唔，。！、\s]+", words):
+                if self.require_input:
                     self.early.clear()
                     return False
-            if not finishing_old:
+            elif not finishing_old:
                 self.trigger = "speech"
         if self.phase is _Phase.WAITING_FOR_INPUT and (self.asr_open or not finishing_old):
             self.phase = _Phase.READY
@@ -217,13 +225,19 @@ class _Replies:
                 return []
             self.batches.clear()
             self.speech_resolved.set()
-            followup = self.require_input and self.trigger == "tool"
+            # Only an accepted user's utterance can release a previous action's
+            # feedback guard. A new response ID alone may be a tool follow-up.
+            args = {}
+            if self.trigger == "speech":
+                args["from_speech"] = True
+            elif self.require_input and self.trigger == "tool":
+                args["continuation"] = True
             self.trigger = ""
             self.serial += 1
             self.rid, self.qid = rid, qid
             self.identity = rid if rid and not rid.startswith("local:") else f"local:{self.serial}"
             self.phase = _Phase.ACTIVE
-            return [LiveEvent("response_started", args={"continuation": True} if followup else {})]
+            return [LiveEvent("response_started", args=args)]
         if self.phase is _Phase.READY or (self.rid and rid and rid != self.rid):
             self.remember("reply", rid)
             self.remember("question", qid)
@@ -334,6 +348,11 @@ class SeedRealtimeBackend:
         self.classify_interruption: Callable[[str], Awaitable[str]] | None = None
         self.observe: Callable[[str], None] | None = None
         self._new_caption = True
+        self.on_delivery: Callable[[str, str], None] | None = None
+
+    @property
+    def waiting_for_input(self) -> bool:
+        return self._replies.phase is _Phase.WAITING_FOR_INPUT
 
     @property
     def response_id(self) -> str:
@@ -473,10 +492,16 @@ class SeedRealtimeBackend:
         while len(self._pcm) >= _PACKET:
             delay = self._next - time.monotonic()
             if delay > 0:
-                await asyncio.sleep(delay)
+                # Windows IOCP timers may round each 20 ms wait up to ~31 ms.
+                # Python 3.13's waitable timer keeps the desktop mic in real time.
+                if os.name == "nt" and os.environ.get("STARDIVE_LIVE") == "1":
+                    await asyncio.to_thread(time.sleep, delay)
+                else:
+                    await asyncio.sleep(delay)
             # Absorb scheduler jitter but never catch up after a stall.
             now = time.monotonic()
-            self._next = (now if now - self._next > 0.005 else self._next) + 0.020
+            tolerance = 0.015 if os.name == "nt" and os.environ.get("STARDIVE_LIVE") == "1" else 0.005
+            self._next = (now if now - self._next > tolerance else self._next) + 0.020
             if len(self._pcm) < _PACKET:
                 return  # takeover cleared the buffer during pacing
             pcm_packet = bytes(self._pcm[:_PACKET])
@@ -509,9 +534,39 @@ class SeedRealtimeBackend:
     async def send_text(self, text: str) -> None:
         raise ProviderError("Seed-Realtime has no user text input")
 
+    async def render_reply(self, text: str) -> bytes:
+        """Dedicated output-only connection. Never attach tools, frames or microphone audio."""
+        if self._ws is not None or not text.strip() or len(text) > 400:
+            raise ValueError("invalid voice reply")
+        audio = bytearray()
+        try:
+            async with asyncio.timeout(24):
+                await self.connect("", [])
+                await self._send({"type": "input_audio_mute.commit"})
+                await self._send({"type": "speech_text_buffer.commit", "text": text})
+                while True:
+                    event = await self._receive(self._ws)
+                    kind = event["type"]
+                    if kind == "response.output_audio.delta":
+                        chunk = base64.b64decode(_string(event, "delta"), validate=True)
+                        if len(chunk) % 2 or len(audio) + len(chunk) > 24_000 * 2 * 90:
+                            raise ValueError("invalid speech audio")
+                        audio.extend(chunk)
+                    elif kind in ("response.output_audio.done", "response.done"):
+                        if any(audio):
+                            return bytes(audio)
+                        break
+                    elif kind in ("error", "session.closed", "response.canceled"):
+                        break
+                raise ProviderError("Seed-Realtime returned no playable audio")
+        finally:
+            await self.close()
+
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
         batch = self._replies.batches.get(call_id)
         if batch is None or batch[call_id] is not None:
+            if self.on_delivery:
+                self.on_delivery(call_id, "skipped")
             return  # canceled or already answered
         batch[call_id] = {
             "type": "message",
@@ -522,7 +577,14 @@ class SeedRealtimeBackend:
         if None not in batch.values():
             for cid in batch:
                 del self._replies.batches[cid]
-            await self._send({"type": "conversation.item.create", "items": list(batch.values())})
+            state = "send_unknown"
+            try:
+                await self._send({"type": "conversation.item.create", "items": list(batch.values())})
+                state = "sent"
+            finally:
+                if self.on_delivery:
+                    for cid in batch:
+                        self.on_delivery(cid, state)
             if self.response_id and not self._replies.trigger:
                 self._replies.trigger = "tool"
 
@@ -574,7 +636,7 @@ class SeedRealtimeBackend:
             ):
                 # Some streams start generation before the final transcript.
                 # Never play or dispatch this reply until that utterance is accepted.
-                if len(replies.early) >= _MAX_PENDING:
+                if len(replies.early) >= _MAX_EARLY_EVENTS:
                     raise ValueError("too many responses before transcription")
                 replies.early.append(event)
                 return []
