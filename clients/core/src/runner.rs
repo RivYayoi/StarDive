@@ -51,6 +51,12 @@ impl Args {
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    parse_options(args)?.ok_or_else(|| USAGE.into())
+}
+
+/// Only a flag in option position requests help. Values such as `--text -h` stay literal.
+fn parse_options(args: &[String]) -> Result<Option<Args>, String> {
+    let mut help = false;
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
@@ -73,7 +79,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--stay" => a.stay = value()?.parse().map_err(|_| "stay must be a number of seconds")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
-            "--help" | "-h" => return Err(USAGE.into()),
+            "--help" | "-h" => help = true,
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
@@ -99,7 +105,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         // exact case an outside driver cannot use.
         return Err("--stay holds the session open for another driver; drop --text".into());
     }
-    Ok(a)
+    Ok((!help).then_some(a))
 }
 
 pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--stay SECONDS]";
@@ -108,8 +114,21 @@ pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-r
 /// portal or requesting input permissions. Keep machine-readable runs quiet.
 pub fn local_help(args: &[String], name: &str, platform: &str, extra: Option<&str>) -> bool {
     let [arg] = args else { return false };
+    print_local(arg, name, platform, extra)
+}
+
+/// A help request prints the same local page, after all options have passed validation.
+pub fn parse_cli(args: &[String], name: &str, platform: &str, extra: Option<&str>) -> Result<Option<Args>, String> {
+    let command = parse_options(args)?;
+    if command.is_none() {
+        print_local("--help", name, platform, extra);
+    }
+    Ok(command)
+}
+
+fn print_local(arg: &str, name: &str, platform: &str, extra: Option<&str>) -> bool {
     let version = env!("CARGO_PKG_VERSION");
-    match arg.as_str() {
+    match arg {
         "--version" => println!("StarDive {version} ({platform})"),
         "-h" | "--help" => {
             println!("StarDive {version}   /   {platform} preview\n");
@@ -1158,6 +1177,20 @@ mod tests {
         assert!(parse_args(&s(&[])).unwrap().connection_check());
         assert!(!parse_args(&s(&["--stay", "60"])).unwrap().connection_check());
         assert!(!parse_args(&s(&["--text", "hi"])).unwrap().connection_check());
+    }
+
+    #[test]
+    fn local_help_is_an_option_not_a_text_value() {
+        for help in ["-h", "--help"] {
+            assert_eq!(parse_cli(&s(&["--fake", help]), "test", "Windows", None), Ok(None));
+            assert_eq!(parse_options(&s(&[help, "--stay", "60"])), Ok(None));
+            let a = parse_args(&s(&["--text", help, "--private", help])).unwrap();
+            assert_eq!(a.text.as_deref(), Some(help));
+            assert_eq!(a.private.as_deref(), Some(help));
+            assert!(parse_options(&s(&[help, "--bogus"])).is_err());
+            assert!(parse_options(&s(&[help, "--mode", "background"])).is_err());
+        }
+        assert!(parse_options(&s(&["--fake", "--version"])).is_err());
     }
 
     #[test]
