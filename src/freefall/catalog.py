@@ -5,9 +5,9 @@ The catalog request is a plain GET of the public model list: no key, no
 cookie, no prompt, no screen. It goes to the same host as the provider
 (`config.base_url(vendor) + "/models"`), with a client of its own so no
 default header of the model clients can ride along. The result is cached in
-the profile folder (`data_dir/catalog/<vendor>.json`) with its fetch date for
-24 hours; when the network fails, the cache is used whatever its age and its
-date is shown.
+the profile folder with its fetch date for 24 hours, separately for each
+endpoint. When the network fails, the same endpoint's cache is used whatever
+its age and its date is shown.
 
 `tested_models.json` (committed next to this file) lists the models that
 passed the StarDive benchmark; they are marked "tested with
@@ -16,6 +16,7 @@ StarDive".
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -27,7 +28,7 @@ from typing import Any, Callable
 
 import httpx
 
-from .config import Config
+from .config import DEFAULT_BASE_URLS, Config
 
 CATALOG_VENDORS = ("openrouter", "vercel")
 TTL_S = 24 * 3600
@@ -163,7 +164,16 @@ def fetch(url: str, transport: httpx.BaseTransport | None = None) -> Any:
 
 
 def cache_path(cfg: Config, vendor: str) -> Path:
-    return Path(cfg.data_dir).expanduser() / "catalog" / f"{vendor}.json"
+    return _cache_path(cfg, vendor, catalog_url(vendor, cfg))
+
+
+def _cache_path(cfg: Config, vendor: str, url: str) -> Path:
+    # Keep the public cache. A mirror may serve a different catalog even
+    # when only the path on the same host changes.
+    name = vendor
+    if url != f"{DEFAULT_BASE_URLS[vendor]}/models":
+        name = f"{vendor}-{hashlib.sha256(url.encode()).hexdigest()}"
+    return Path(cfg.data_dir).expanduser() / "catalog" / f"{name}.json"
 
 
 def _valid_cached_model(row: Any) -> bool:
@@ -231,7 +241,7 @@ def load(
     """The catalog for `vendor`: from the cache when under 24 h old (unless
     `refresh`), else from the network, else the stale cache with its date."""
     url = catalog_url(vendor, cfg)
-    path = cache_path(cfg, vendor)
+    path = _cache_path(cfg, vendor, url)
     cached = _read_cache(path)
     t = now()
     if cached and not refresh and 0 <= t - cached[0] < TTL_S:

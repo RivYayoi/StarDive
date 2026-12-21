@@ -17,6 +17,34 @@ def refresh(cfg, model):
     return catalog.load("openrouter", cfg, refresh=True, transport=transport)
 
 
+@pytest.mark.parametrize("vendor", ["openrouter", "vercel"])
+def test_cache_follows_the_server_that_served_the_catalog(tmp_path, monkeypatch, vendor):
+    cfg = Config(data_dir=str(tmp_path))
+    env = f"FREEFALL_{vendor.upper()}_BASE_URL"
+    monkeypatch.delenv(env, raising=False)
+    offline = httpx.MockTransport(lambda _: httpx.Response(503))
+
+    def publish(model):
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"data": [{"id": model}]}))
+        assert catalog.load(vendor, cfg, refresh=True, transport=transport).source == "network"
+
+    publish("public")
+    assert catalog.cache_path(cfg, vendor).name == f"{vendor}.json"
+    monkeypatch.setenv(env, "https://custom.example/mirror-a/v1")
+    with pytest.raises(catalog.CatalogError, match="no cached copy"):
+        catalog.load(vendor, cfg, transport=offline)
+    publish("mirror-a")
+    monkeypatch.setenv(env, "https://custom.example/mirror-b/v1")
+    publish("mirror-b")
+    assert [m.id for m in catalog.load(vendor, cfg, transport=offline).models] == ["mirror-b"]
+
+    monkeypatch.setenv(env, "https://custom.example/mirror-a/v1/")
+    fallback = catalog.load(vendor, cfg, refresh=True, transport=offline)
+    assert fallback.source.startswith("stale cache") and [m.id for m in fallback.models] == ["mirror-a"]
+    monkeypatch.delenv(env)
+    assert [m.id for m in catalog.load(vendor, cfg, transport=offline).models] == ["public"]
+
+
 def test_overlapping_refreshes_publish_only_complete_files(tmp_path, monkeypatch):
     cfg = Config(data_dir=str(tmp_path))
     target = catalog.cache_path(cfg, "openrouter")
