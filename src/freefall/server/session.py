@@ -1178,7 +1178,7 @@ class Session:
                 # that app's elements and nothing else (PROTOCOL.md).
                 if not self.target_app or self.local:
                     raise ValueError("element tables need a client with a target app")
-                self.elements.receive(d)
+                self.elements.receive(d, ordered=True)
             case "task.activate" | "task.dismiss" | "task.finish":
                 task = self._lookup_task(d["task_id"])
                 if task is None:
