@@ -102,7 +102,7 @@ struct OverlayPlacement: Layout {
     }
 }
 
-/// Everything drawn on one screen: ink, trail, ripple, buddy, bubble, pill.
+/// Everything drawn on one screen: ink, guidance, bubble and pill.
 struct OverlayRootView: View {
     @ObservedObject var model: BuddyModel
     /// Quartz origin of this screen (global points, top-left).
@@ -133,35 +133,6 @@ struct OverlayRootView: View {
                 }
                 .allowsHitTesting(false)
             }
-            if model.showsPointer && !pose.trail.isEmpty && !Theme.Motion.reduce {
-                Canvas { ctx, _ in
-                    var previous: CGPoint?
-                    for dot in pose.trail {
-                        let at = local(dot.point)
-                        ctx.opacity = dot.alpha
-                        if let last = previous {
-                            var line = Path()
-                            line.move(to: last)
-                            line.addLine(to: at)
-                            ctx.stroke(line, with: model.islandMode ? .color(Theme.Palette.brand) : .linearGradient(Gradient(colors: [Theme.Palette.cyan, Theme.Palette.indigo]),
-                                                                  startPoint: last, endPoint: at),
-                                       style: StrokeStyle(lineWidth: max(0.5, dot.size * 0.54), lineCap: .round))
-                        }
-                        previous = at
-                    }
-                }.allowsHitTesting(false)
-            }
-            if !model.islandMode, let ripple = model.ripple, !Theme.Motion.reduce {
-                let progress = min(1, max(0, (pose.time - ripple.time) / 0.54))
-                ZStack {
-                    Circle().fill(Theme.Palette.sky.opacity(0.13))
-                    Circle().stroke(Theme.Palette.sky, lineWidth: 1.6)
-                    Circle().trim(from: 0.54, to: 0.93).stroke(Theme.Palette.cyan, lineWidth: 2.3)
-                }.frame(width: 27, height: 27)
-                    .scaleEffect(0.28 + 1.44 * progress)
-                    .opacity(0.82 * (1 - progress))
-                    .position(local(ripple.point)).allowsHitTesting(false)
-            }
             if model.showsPointer && screen.insetBy(dx: -30, dy: -30).contains(tip) {
                 Group {
                     if model.islandMode {
@@ -171,8 +142,6 @@ struct OverlayRootView: View {
                                      burst: model.burstStart.map { pose.time - $0 })
                     }
                 }
-                    .scaleEffect(pose.scale, anchor: UnitPoint(x: 3 / 28, y: 3 / 28))
-                    .rotationEffect(.degrees(pose.tilt), anchor: UnitPoint(x: 3 / 28, y: 3 / 28))
                     .position(x: tip.x + 11 + (model.islandMode ? 0 : pose.shake), y: tip.y + 11)
                     .allowsHitTesting(false)
             }
