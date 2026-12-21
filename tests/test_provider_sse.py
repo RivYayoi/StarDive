@@ -1,5 +1,6 @@
 import asyncio
 
+import anyio
 import httpx
 import pytest
 
@@ -59,3 +60,85 @@ def test_single_line_events_without_blank_separators(monkeypatch):
 def test_bad_line_does_not_hide_next_complete_object(monkeypatch):
     body = 'data: not-json\ndata: {"choices": [{"delta": {"content": "ok"}}]}\n\n'
     assert collect(monkeypatch, body) == ["ok"]
+
+
+@pytest.mark.parametrize("ending", ["eof", "held", "reset", "extra", "split"])
+def test_done_releases_a_buffered_end_without_waiting_for_another_event(monkeypatch, ending):
+    class Reply(httpx.AsyncByteStream):
+        resumed = closed = cleaned = False
+
+        async def __aiter__(self):
+            yield b'data: {"value":1}\n\n'
+            if ending == "split":
+                yield b"data: [DONE]\r"
+                yield b"\n\r"
+                yield b"\n"
+            else:
+                yield b"data: [DONE]\n\n"
+            self.resumed = True
+            if ending == "held":
+                await asyncio.Future()
+            if ending == "reset":
+                # httpcore shields its cleanup after an early read error.
+                with anyio.CancelScope(shield=True):
+                    await asyncio.sleep(0)
+                    self.cleaned = True
+                raise httpx.ReadError("connection closed after completion")
+            if ending == "extra":
+                yield b'data: {"value":2}\n\n'
+
+        async def aclose(self):
+            self.closed = True
+
+    async def run():
+        body = Reply()
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=body))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(_http, "client", lambda _: client)
+            events = _http.sse_json("https://fixture.invalid/v1/chat/completions", headers={}, payload={})
+            assert [event async for event in events] == [{"value": 1}]
+        assert body.resumed and body.closed
+        if ending == "reset":
+            assert body.cleaned
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+
+
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_done_preserves_cancellation_and_close_errors(monkeypatch, held, cancel):
+    async def run():
+        closing, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        class Reply(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"data: [DONE]\n\n"
+                if held:
+                    await asyncio.Future()
+
+            async def aclose(self):
+                closing.set()
+                await release.wait()
+                closed.set()
+                raise httpx.CloseError("fixture close")
+
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=Reply()))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(_http, "client", lambda _: client)
+            events = _http.sse_json("https://fixture.invalid/v1/chat/completions", headers={}, payload={})
+            task = asyncio.create_task(anext(events, None))
+            await closing.wait()
+            if cancel:
+                task.cancel("first")
+                await asyncio.sleep(0)
+                task.cancel("second")
+            release.set()
+            if cancel:
+                with pytest.raises(asyncio.CancelledError, match="first"):
+                    await task
+            else:
+                with pytest.raises(httpx.CloseError, match="fixture close"):
+                    await task
+            assert closed.is_set()
+
+    asyncio.run(asyncio.wait_for(run(), 2))

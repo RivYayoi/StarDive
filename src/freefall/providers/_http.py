@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterator
 from urllib.request import getproxies
 
+import anyio
 import httpx
 
 from ..config import _is_loopback
@@ -171,6 +172,52 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
     return redact_provider_text(text)[:limit]
 
 
+async def _finish_buffered_reply(resp: httpx.Response, lines: AsyncIterator[str]) -> None:
+    """Let a buffered HTTP/1.1 end marker return a completed reply to its pool."""
+    if resp.is_closed:
+        return
+    try:
+        url = resp.url
+    except RuntimeError:  # No request associated with this response.
+        return
+    if url.scheme != "https" or _is_loopback(url.host):
+        return
+
+    async def finish():
+        def stop_reading():
+            # HTTPX sets is_closed before transport cleanup finishes.
+            if not resp.is_closed:
+                reading.cancel()
+
+        # Give buffered EOF one turn. Respect httpcore's cancellation shields
+        # if a reset has already started closing the connection.
+        with anyio.CancelScope() as reading:
+            asyncio.get_running_loop().call_soon(stop_reading)
+            try:
+                # The empty separator may span several HTTP chunks.
+                for _ in range(2):
+                    if await anext(lines, None) != "":
+                        break
+            except Exception:
+                if resp.is_closed:  # A close error, not a read past [DONE].
+                    raise
+        await resp.aclose()
+
+    # Cancelling the caller must not leave an unfinished close in the pool.
+    tail = asyncio.create_task(finish())
+    cancelled = None
+    while not tail.done():
+        try:
+            await asyncio.wait([tail])
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+    if cancelled is not None:
+        if not tail.cancelled():
+            tail.exception()
+        raise cancelled
+    tail.result()
+
+
 async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
     """Yield SSE lines split only on CR, LF and CRLF.
 
@@ -219,7 +266,8 @@ async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
 async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
     """Mark event boundaries with None, including a missing final blank line."""
     saw_data = False
-    async for line in _sse_lines(resp):
+    lines = _sse_lines(resp)
+    async for line in lines:
         if not line:
             yield None
         elif line.startswith("data:"):
@@ -233,6 +281,7 @@ async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
     if not saw_data:
         kind = resp.headers.get("content-type", "").split(";")[0] or "no content type"
         raise ProviderError(f"{resp.url.host} sent no stream events (reply type {kind})")
+    await _finish_buffered_reply(resp, lines)
     yield None
 
 
