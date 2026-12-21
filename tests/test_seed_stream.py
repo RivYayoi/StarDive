@@ -61,7 +61,7 @@ def test_native_live_loopback(desktop, monkeypatch):
         assert ws.request.headers["X-Api-Key"] == "test-voice"
         async for raw in ws:
             item = json.loads(raw)
-            incoming.append((time.monotonic(), item))
+            incoming.append(item)
             if item["type"] == "session.create":
                 await ws.send(json.dumps({"type": "session.created"}))
             elif item["type"] == "session.close":
@@ -69,7 +69,7 @@ def test_native_live_loopback(desktop, monkeypatch):
                 break
 
     def received(kind):
-        return [(t, item) for t, item in incoming if item["type"] == kind]
+        return [item for item in incoming if item["type"] == kind]
 
     async def run():
         async with serve(handler, "127.0.0.1", 0) as server:
@@ -80,7 +80,21 @@ def test_native_live_loopback(desktop, monkeypatch):
             s.media(frame(1, "red"))
             await s.receive(control("live.start", provider=SEED_REALTIME, speak=True))
             assert messages[0][1]["on"] and messages[0][1]["provider"] == SEED_REALTIME
-            tools = incoming[0][1]["session"]["tools"]
+
+            # A delayed loopback reader can batch packets. Check pacing at
+            # successful sends, then verify delivery and order at the peer.
+            audio_sent, images_sent = [], []
+            send = s.live.backend._send
+
+            async def timed_send(payload):
+                await send(payload)
+                if payload["type"] == "input_audio_buffer.append":
+                    audio_sent.append(time.monotonic())
+                elif payload["type"] == "input_image_buffer.append":
+                    images_sent.append((time.monotonic(), payload["frame_id"]))
+
+            monkeypatch.setattr(s.live.backend, "_send", timed_send)
+            tools = incoming[0]["session"]["tools"]
             assert not {"act", "task"}.intersection(tool["name"] for tool in tools)
             try:
                 s.media(frame(2, "green"))
@@ -91,8 +105,9 @@ def test_native_live_loopback(desktop, monkeypatch):
                     await asyncio.sleep(0.04)
                 await until(lambda: len(received("input_audio_buffer.append")) == 10)
                 packets = received("input_audio_buffer.append")
-                assert all(base64.b64decode(m["audio"]) == bytes(640) for _, m in packets)
-                assert packets[-1][0] - packets[0][0] > 0.14
+                assert all(base64.b64decode(m["audio"]) == bytes(640) for m in packets)
+                assert len(audio_sent) == len(packets)
+                assert audio_sent[-1] - audio_sent[0] > 0.14
                 assert len(received("input_image_buffer.append")) == 1
                 # Rapid changes collapse into just the newest frame, even
                 # without a transcript, a speech boundary or a tool request.
@@ -107,8 +122,10 @@ def test_native_live_loopback(desktop, monkeypatch):
                 s.media(frame(7, "blue"))  # unchanged heartbeat
                 await until(lambda: len(received("input_image_buffer.append")) == 3)
                 images = received("input_image_buffer.append")
-                assert all(b[0] - a[0] >= 0.48 for a, b in zip(images, images[1:]))
-                for (_, m), channel in zip(images, [1, 2, 2]):
+                assert [frame_id for _, frame_id in images_sent] == [m["frame_id"] for m in images]
+                for (previous, _), (current, _) in zip(images_sent, images_sent[1:]):
+                    assert current - previous >= 0.48
+                for m, channel in zip(images, [1, 2, 2]):
                     with Image.open(io.BytesIO(base64.b64decode(m["image"]))) as image:
                         assert image.getpixel((0, 0))[channel] > 100
                 assert len(peers) == 1
@@ -129,7 +146,7 @@ def test_native_live_loopback(desktop, monkeypatch):
                     await peers[0].send(json.dumps(event))
                 await until(lambda: any(d.get("final") and d.get("role") == "agent" for _, d in messages))
                 await until(lambda: received("conversation.item.create"))
-                reply = received("conversation.item.create")[0][1]["items"][0]
+                reply = received("conversation.item.create")[0]["items"][0]
                 assert reply["call_id"] == "test" and not json.loads(reply["content"][0]["text"])["ok"]
                 assert audio == [bytes([0, 1])]
                 assert any(d.get("interrupted") for _, d in messages)
@@ -139,7 +156,7 @@ def test_native_live_loopback(desktop, monkeypatch):
                 await s.receive(control("live.stop"))
             assert s.live is None and messages[-1][1]["on"] is False
             s.media(frame(8, "red"))
-            assert incoming[-1][1]["type"] == "session.close"
+            assert incoming[-1]["type"] == "session.close"
             assert len(received("session.close")) == 1
 
     asyncio.run(run())
