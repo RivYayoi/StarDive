@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, AsyncIterator
@@ -146,7 +147,12 @@ async def aclose_all() -> None:
         await asyncio.gather(*(asyncio.shield(task) for task in closing))
 
 
-async def _http_error_text(resp: httpx.Response, limit: int = 400) -> str:
+async def _http_error_text(
+    resp: httpx.Response,
+    limit: int = 400,
+    *,
+    map_http_error: Callable[[httpx.Response], ProviderError | None] | None = None,
+) -> str:
     """Keep a refusal even if the server disconnects while sending the explanation."""
     try:
         body = await resp.aread()
@@ -154,6 +160,8 @@ async def _http_error_text(resp: httpx.Response, limit: int = 400) -> str:
         if resp.status_code not in (401, 403):
             raise
         return "error details unavailable"
+    if map_http_error and (mapped := map_http_error(resp)) is not None:
+        raise mapped
     return _safe_error_text(body, limit)
 
 
@@ -265,6 +273,7 @@ async def sse_json(
     timing: StreamTiming | None = None,
     base_url: str = "",
     model_spec: str = "",
+    map_http_error: Callable[[httpx.Response], ProviderError | None] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
     `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
@@ -273,7 +282,7 @@ async def sse_json(
         if timing:
             timing.mark_headers()
         if resp.status_code >= 400:
-            reason = await _http_error_text(resp)
+            reason = await _http_error_text(resp, map_http_error=map_http_error)
             text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {reason}"
             if resp.status_code == 404 and model_spec:
                 text += model_not_found_hint(model_spec)

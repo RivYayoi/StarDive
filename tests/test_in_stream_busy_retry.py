@@ -88,3 +88,11 @@ def test_only_explicit_overload_statuses_are_retryable():
         failure = ProviderError.from_stream("fixture", code, received=False)
         assert failure.status is None
         assert blip_delay(failure) is None
+
+
+def test_desktop_deepseek_observes_busy_codes_only_before_output(monkeypatch):
+    monkeypatch.setenv("STARDIVE_DESKTOP_UI", "1")
+    provider = OpenAICompatibleProvider("fixture", "test", URL, vendor="deepseek")
+    assert run(monkeypatch, provider, [CHAT_BUSY]) == (2, [1.0])
+    partial = {"choices": [{"delta": {"content": "unfinished"}}]}
+    assert run(monkeypatch, provider, [partial, CHAT_BUSY]) == (1, [])

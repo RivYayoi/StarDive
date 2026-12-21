@@ -2076,12 +2076,13 @@ class SafetyGate:
         return ""
 
     @staticmethod
-    def fast_field(el: object) -> bool:
+    def fast_field(el: object, *, windows_edit: bool = False) -> bool:
         """An ordinary named text field the fast path may act on."""
         if not isinstance(el, dict):
             return False
         role = str(el.get("role") or "")
-        if role not in FAST_INPUT_ROLES or "secure" in f"{role} {el.get('subrole') or ''}".lower():
+        eligible = role == "field" if windows_edit else role in FAST_INPUT_ROLES
+        if not eligible or "secure" in f"{role} {el.get('subrole') or ''}".lower():
             return False
         if not element_name(el) or element_dialog(el):
             return False  # unnamed, or in a dialog: the screen decides
