@@ -292,6 +292,7 @@ public final class Executor {
     public func execute(_ cmd: Command, mapping: Mapping?, directPixels: Bool = false,
                         commandID: String? = nil, afterClick: String? = nil) -> ExecOutcome {
         cancelled = false
+        let directory = takeDirectorySelection()
         let binding = stateLock.withLock {
             defer { clickedField = nil }
             return clickedField
@@ -430,7 +431,7 @@ public final class Executor {
             return ExecOutcome(ok: true, via: via, postedAt: t, observed: observed, planned: planned, cursor: cursor)
         case .background:
             return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection,
-                              directPixels: directPixels && cursor != nil, commandID: commandID)
+                              directPixels: directPixels && cursor != nil, commandID: commandID, directory: directory)
         }
     }
 
@@ -498,7 +499,7 @@ public final class Executor {
     }
 
     func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
-                    directPixels: Bool, commandID: String? = nil) -> ExecOutcome {
+                    directPixels: Bool, commandID: String? = nil, directory: DirectorySelection? = nil) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
         switch cmd {
@@ -573,6 +574,8 @@ public final class Executor {
                 if let insert = hit?.insert, let id = commandID, !id.isEmpty {
                     textTarget = ClickedField(id: id, target: capture, time: clock.now(), insert: insert)
                 }
+            } else if targetApp != nil, let capture, let hit = Self.directoryHit(pid: pid, point: p) {
+                return selectDirectory(hit, at: p, target: capture, planned: planned)
             } else if let hit = app.elementOrDeepest(at: p),
                       let out = axClick(hit, planned: planned, cursor: p) {
                 return out
@@ -597,9 +600,16 @@ public final class Executor {
 
         // AX discovery can take time. Revalidate before posting the fallback.
         if cancelled || capture.map({ !targetAlive($0) }) == true { return fail("stale_target") }
+        var beforeKey: (() -> Bool)?
+        if let directory, case .press(let keys) = cmd, Self.chordKeys(keys) == ["cmd", "o"] {
+            guard let capture, planHeld.isEmpty, commandID == nil else { return fail("selection_unverified") }
+            beforeKey = { directory.valid(capture) }
+        }
         let t = clock.now()
         do {
-            try postAll(planned, to: .process(pid))
+            try postAll(planned, to: .process(pid), beforeKey: beforeKey)
+        } catch is TargetLeftFront {
+            return fail(beforeKey == nil ? "off_target_window" : "selection_unverified")
         } catch let refused as RefusedKeys {
             return fail(refused.message)
         } catch {
@@ -623,6 +633,22 @@ public final class Executor {
         let insert: (Executor, String) -> ExecOutcome?
     }
     private var clickedField: ClickedField?
+    private var directorySelection: DirectorySelection?
+
+    func bindDirectorySelection(_ proof: DirectorySelection) -> Bool {
+        stateLock.withLock {
+            guard !_cancelled else { return false }
+            directorySelection = proof
+            return true
+        }
+    }
+
+    func takeDirectorySelection() -> DirectorySelection? {
+        stateLock.withLock {
+            defer { directorySelection = nil }
+            return directorySelection
+        }
+    }
 
     struct PixelHit {
         let pid: pid_t
@@ -1166,6 +1192,7 @@ public final class Executor {
     public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
                                axOnly: Bool = false) -> ExecOutcome {
         cancelled = false
+        _ = takeDirectorySelection()
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -1216,6 +1243,12 @@ public final class Executor {
 
         switch cmd {
         case .pressElement:
+            if mode == .background, preferAX, held.isEmpty, node.isText, let center,
+               let capture = boundTarget(), capture.pid == pid,
+               let hit = Self.directoryHit(pid: pid, point: center) {
+                if axOnly { return Self.axFocusFailed }
+                return selectDirectory(hit, at: center, target: capture, planned: [])
+            }
             if node.isText {
                 if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
             } else if node.actions.contains(kAXPressAction) {
@@ -1304,6 +1337,7 @@ public final class Executor {
         selectedAll = nil
         let (names, evs, keysPID, bgPID): ([String], [OSEvent], pid_t?, pid_t?) = stateLock.withLock {
             clickedField = nil
+            directorySelection = nil
             openedLivePath = nil
             let names = _held.names
             guard !names.isEmpty else { return ([], [], nil, nil) }

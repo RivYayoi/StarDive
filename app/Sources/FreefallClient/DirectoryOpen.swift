@@ -9,6 +9,7 @@ extension Executor {
         let enabled: Bool
         let stillMatches: () -> Bool
         var select: (() -> Bool)? = nil
+        var readyForKeys: (() -> Bool)? = nil
         let open: () -> AXError
     }
 
@@ -46,10 +47,47 @@ extension Executor {
             if selectedAlone() { return true }
             guard list.set(kAXSelectedRowsAttribute, [row.element] as CFArray) else { return false }
             return selectedAlone()
+        }, readyForKeys: {
+            // Read the shared application's own focus, never the system-wide
+            // foreground app. An inline filename editor must not receive keys.
+            guard let front = app.node(kAXFocusedWindowAttribute), CFEqual(front.element, window.element),
+                  let focus = app.focused, focus.pid == pid,
+                  CFEqual(focus.element, list.element) || CFEqual(focus.element, row.element) else { return false }
+            return selectedAlone()
         }, open: {
             guard selectedAlone() else { return .cannotComplete }
             return AXUIElementPerformAction(hit.element, action as CFString)
         })
+    }
+
+    struct DirectorySelection {
+        let valid: (ProcessIdentity) -> Bool
+    }
+
+    // AX focus on a filename is not row selection. Bind the exact row only
+    // after reading it back. Never repair a changed selection during a chord.
+    func selectDirectory(_ hit: DirectoryHit, at point: CGPoint, target: ProcessIdentity,
+                         planned: [OSEvent]) -> ExecOutcome {
+        func matches(_ executor: Executor) -> Bool {
+            !executor.cancelled && hit.stillMatches() && executor.boundTarget() == target
+                && executor.targetAlive(target) && !executor.cancelled
+        }
+        guard hit.pid == target.pid, hit.frame.contains(point), hit.enabled, matches(self) else {
+            return ExecOutcome(ok: false, error: "stale_target", via: "none")
+        }
+        let start = clock.now()
+        guard hit.select?() == true, matches(self) else {
+            return ExecOutcome(ok: false, error: "selection_unverified", via: "ax-value", cursor: point)
+        }
+        let proof = DirectorySelection { [weak self] current in
+            guard let self, current == target, self.clock.now() - start <= 5,
+                  matches(self), hit.readyForKeys?() == true else { return false }
+            return !self.cancelled
+        }
+        guard bindDirectorySelection(proof) else {
+            return ExecOutcome(ok: false, error: "selection_unverified", via: "ax-value", cursor: point)
+        }
+        return ExecOutcome(ok: true, via: "ax-value", postedAt: start, planned: planned, cursor: point)
     }
 
     func openDirectory(at point: CGPoint, target: ProcessIdentity, planned: [OSEvent],

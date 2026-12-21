@@ -14,7 +14,8 @@ from PIL import Image
 from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
-from ..brain.loop import STOPPED_BEFORE_SEND, Brain
+from ..brain.completion import FolderGoal
+from ..brain.loop import STOPPED_BEFORE_SEND, Brain, chord_keys
 from ..clock import ActionTiming
 from ..commands import (
     COORD_VERBS,
@@ -343,6 +344,8 @@ class WireSink(Executor):
         # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
         self.trace_receipt = None
+        self.folder_context = lambda: (None, None)
+        self._selected_folder = None
         self.clipboard_said = False
         self._type_retry: tuple[str, int, ElementTable] | None = None
         # The brain's stop check (SessionBrain sets it): asked again after the
@@ -480,6 +483,51 @@ class WireSink(Executor):
             and (not s.display_inbox or not s.display_inbox.still_current(self.display_versions, s.clock.now()))
         ):
             return ExecResult(cmd, error="stale_target: reread the changed or missing reference screen")
+        # Approval can take longer than a Finder refresh. Check both the
+        # planner's row and the latest list before sending anything. A key
+        # depends on the preceding client-verified selection in this turn.
+        selected, self._selected_folder = self._selected_folder, None
+        task, source = self.folder_context()
+        selecting = cmd.verb in ("click", "el_press")
+        opening = cmd.verb == "press" and chord_keys(cmd.args["keys"]) == {"cmd", "o"}
+        goal = None
+        if not action and task and source and (selecting or opening or cmd.verb == "double"):
+            goal = FolderGoal.from_table(task, source)
+            if goal:
+                latest = s.elements.for_frame(frame.width, frame.height)
+
+                def trace_guard(reason: str) -> None:
+                    if self.trace_receipt is not None:
+                        self.trace_receipt(
+                            check="folder_selection" if opening else "folder_row",
+                            stage="preflight",
+                            reason=reason,
+                            verb=cmd.verb,
+                            serial=s.serial,
+                            frame=frame.seq,
+                            source_seq=source.frame_seq,
+                            latest_seq=latest.frame_seq if latest else None,
+                            refreshed=int(bool(latest and latest.table != source.table)),
+                            selected=int(selected == (goal, frame.seq)),
+                        )
+
+                if source.frame_seq < frame.seq or not latest or latest.frame_seq < source.frame_seq:
+                    trace_guard("table_missing" if not latest else "table_stale")
+                    return ExecResult(cmd, error="folder_target_changed")
+                if goal != FolderGoal.from_table(task, latest):
+                    trace_guard(goal.changed_reason(latest))
+                    return ExecResult(cmd, error="folder_target_changed")
+                if opening:
+                    if selected != (goal, frame.seq):
+                        trace_guard("no_selection_proof" if selected is None else "selection_expired")
+                        return ExecResult(cmd, error="selection_unverified")
+                elif not goal.contains(source, cmd.args):
+                    trace_guard("wrong_element" if "el" in cmd.args else "outside_row")
+                    return ExecResult(cmd, error="folder_target_mismatch")
+                elif not goal.same_row(source, latest):
+                    trace_guard("row_changed")
+                    return ExecResult(cmd, error="folder_target_mismatch")
+                trace_guard("passed")
         s.sent_cmd_id = s.cmd_id
         if action:
             sent_at = s.clock.now()
@@ -518,6 +566,8 @@ class WireSink(Executor):
                 return ExecResult(cmd, error="display_answer_changed")
             await s.emit("say", text=cmd.args["text"])
         observed = reply.get("observed")
+        if goal and selecting and isinstance(observed, dict) and observed.get("via") == "ax-value":
+            self._selected_folder = (goal, frame.seq)
         if _wrong_typed_field(cmd, typed_table, observed):
             # Text may already have landed elsewhere. Never retry as a stale target.
             return ExecResult(cmd, error="type_target_mismatch")
@@ -625,6 +675,7 @@ class SessionBrain(Brain):
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.trace_receipt = self._progress
+            self.executor.folder_context = lambda: (self.task, self.table) if self._navigation else (None, None)
             self.executor.releasing = lambda: self._releasing
 
     @contextmanager
@@ -789,6 +840,23 @@ class SessionBrain(Brain):
             # decides what happens next.
             return
         error = timing.extra.get("error")
+        if self._navigation and (error or timing.extra.get("verdict") == "deny"):
+            reason = (
+                error if error in ("folder_target_changed", "folder_target_mismatch", "selection_unverified") else None
+            )
+            sent = s.sent_cmd_id == cmd_id
+            self._progress(
+                check="navigation_guard",
+                stage="client" if sent else "safety" if timing.extra.get("verdict") == "deny" else "dispatch",
+                reason=reason or ("denied" if not error else error_code(error)),
+                verb=cmd.verb,
+                serial=s.serial,
+                sent=int(sent),
+                frame=frame.seq,
+                risk=timing.extra.get("risk"),
+                risk_ms=timing.extra.get("risk_ms"),
+                verify_only=int(bool(timing.extra.get("verify_only"))),
+            )
         if error == "display_answer_changed" and getattr(s, "display_inbox", None):
             # Brain records say/answer before asking its executor. A rejected
             # reply must not become a spoken result or a remembered answer.

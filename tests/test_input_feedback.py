@@ -98,3 +98,153 @@ def test_uncertain_folder_receipt_stops_queue_and_checks_only_new_evidence(monke
             await s.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "script,channel,expected",
+    [
+        ("press cmd+o", "ax-value", []),
+        ("click 170 150\npress cmd+o", "ax-value", []),
+        ("press #6\npress cmd+o", "ax-value", []),
+        ("double 170 150", "ax-value", []),
+        ("click 170 118\npress cmd+o", "pid-events", ["click 170 118"]),
+        ("press #4\npress cmd+o", "ax-focus", ["press #4"]),
+        ("click 170 118\npress cmd+o", "ax-value", ["click 170 118", "press cmd+o"]),
+    ],
+)
+def test_folder_shortcut_requires_confirmed_target(monkeypatch, script, channel, expected):
+    from brain_host import as_brain_host
+    from freefall.types import Frame
+    from test_completion_feedback import listing
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await session()
+        try:
+            s.platform = "macos"
+            first = s.ring.push(Frame(b"home", 1280, 831, s.clock.now()))
+            s.elements.put(listing(first.seq, "Home", ["Archive", "Archive old"]))
+            model = FakeProvider(script=[script + "\n"])
+            brain = s.brain(model=model, planning=True)
+            brain.cfg.max_turns = 1
+            brain.cfg.app_response_timeout_s = 0.05
+            actions = []
+
+            async def request(*args, cmds):
+                actions.append(cmds[0]["line"])
+                if actions[-1] == "press cmd+o":
+                    f = s.ring.push(Frame(b"opened", 1280, 831, s.clock.now()))
+                    s.elements.put(listing(f.seq, "Archive", []))
+                return dict(ok=True, observed={"via": channel})
+
+            s.request = request
+            result = await brain.run("选中Archive文件夹，然后按 Command+O")
+            assert actions == expected
+            assert (result.status == "done") == (len(expected) == 2)
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["parent", "row", "missing", "dialog"])
+def test_shortcut_does_not_use_a_replaced_list(monkeypatch, change):
+    from brain_host import as_brain_host
+    from freefall.types import Frame
+    from test_completion_feedback import listing
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await session()
+        try:
+            s.platform = "macos"
+            f = s.ring.push(Frame(b"home", 1280, 831, s.clock.now()))
+            s.elements.put(listing(f.seq, "Home", ["Archive"]))
+            model = FakeProvider(script=["click 170 118\npress cmd+o\n"])
+            brain = s.brain(model=model, planning=True)
+            actions = []
+
+            async def request(*args, cmds):
+                actions.append(cmds[0]["line"])
+                newer = s.ring.push(Frame(b"new", 1280, 831, s.clock.now()))
+                changed = listing(newer.seq, "Other" if change == "parent" else "Home", ["Archive"])
+                if change == "row":
+                    changed.elements[4]["value"] = "Archive old"
+                if change == "dialog":
+                    changed.elements[1]["layer"] = "dialog"
+                if change == "missing":
+                    s.elements.clear()
+                else:
+                    s.elements.put(changed)
+                return dict(ok=True, observed={"via": "ax-value"})
+
+            s.request = request
+            trace = []
+            brain.completion_trace = trace.append
+            result = await brain.run("打开Archive文件夹")
+            log = "\n".join(trace)
+            reason = {
+                "parent": "parent_changed",
+                "row": "target_missing",
+                "missing": "table_missing",
+                "dialog": "overlay",
+            }[change]
+            assert f"stage=preflight reason={reason}" in log
+            assert "sent=0" in log and "verb=press" in log
+            assert "Archive" not in log and "Home" not in log and "170 118" not in log
+            assert actions == ["click 170 118"]
+            assert result.status != "done"
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_numbered_folder_survives_unrelated_table_refresh_only(monkeypatch, moved):
+    from brain_host import as_brain_host
+    from freefall.types import Frame
+    from test_completion_feedback import listing
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await session()
+        try:
+            s.platform = "macos"
+            f = s.ring.push(Frame(b"home", 1280, 831, s.clock.now()))
+            first = listing(f.seq, "Home", ["Archive"])
+            s.elements.put(first)
+            brain = s.brain(model=FakeProvider(script=["press #4\npress cmd+o\n"]), planning=True)
+            brain.cfg.max_turns = 1
+            original = s.label
+            actions = []
+
+            async def refresh(label, *args, **kwargs):
+                if label == "Working" and not actions and brain.table is first:
+                    current = listing(f.seq, "Home", ["Archive"])
+                    current.table = "refreshed"
+                    current.elements[3]["value"] = "free space changed"
+                    if moved:
+                        current.elements[4]["x"] += 40
+                    s.elements.put(current)
+                await original(label, *args, **kwargs)
+
+            async def request(*args, cmds):
+                actions.append(cmds[0]["line"])
+                if actions[-1] == "press cmd+o":
+                    fresh = s.ring.push(Frame(b"opened", 1280, 831, s.clock.now()))
+                    s.elements.put(listing(fresh.seq, "Archive", []))
+                return dict(ok=True, observed={"via": "ax-value"})
+
+            s.label = refresh
+            s.request = request
+            result = await brain.run("选中Archive文件夹，然后按 Command+O")
+            assert actions == ([] if moved else ["press #4", "press cmd+o"])
+            assert (result.status == "done") == (not moved)
+        finally:
+            await s.close()
+
+    asyncio.run(run())

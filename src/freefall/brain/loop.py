@@ -38,7 +38,6 @@ from ..commands import (
     coordinate_space,
     element_name,
     element_describe,
-    element_role,
     parse_line,
     quote,
 )
@@ -1898,11 +1897,7 @@ class Brain:
         if self._navigation and table and table.frame_seq >= frame.seq and not self._actions_run:
             goal = FolderGoal.from_table(self.task, table)
             if goal:
-                row = next(
-                    n
-                    for n, el in table.elements.items()
-                    if element_role(el) == "textfield" and el.get("value") == goal.name
-                )
+                row = goal.row_id(table)
                 shortcut = bool(re.match(r"(?:选中|选择|select\s+)", self.task.strip(), re.I))
                 context = build_context(
                     **{**parts, "hints": [*self.hints, folder_hint(row, shortcut)]}, guide_points=points

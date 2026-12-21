@@ -74,6 +74,7 @@ class FolderGoal:
     title_y: int
     width: int
     height: int
+    parent: str
 
     @classmethod
     def from_table(cls, task: str, table: ElementTable) -> FolderGoal | None:
@@ -105,7 +106,52 @@ class FolderGoal:
             for el in elements
         ):
             return None
-        return cls(name, header["y"], table.width, table.height)
+        return cls(name, header["y"], table.width, table.height, header["value"])
+
+    def row_id(self, table: ElementTable) -> int:
+        # Call only after from_table has established uniqueness.
+        return next(
+            n for n, el in table.elements.items() if element_role(el) == "textfield" and el.get("value") == self.name
+        )
+
+    def changed_reason(self, table: ElementTable) -> str:
+        """Fixed log labels only. Never return a title or element value."""
+        if table.truncated:
+            return "table_truncated"
+        elements = _listing(table)
+        if not elements:
+            return (
+                "overlay"
+                if any(
+                    e.get("layer") and element_name(e) != "WindowSharingSessionButton" for e in table.elements.values()
+                )
+                else "list_missing"
+            )
+        header = _header(elements)
+        if not header:
+            return "header_ambiguous"
+        if header["value"] != self.parent:
+            return "parent_changed"
+        rows = _row(elements, self.name)
+        if not rows:
+            return "target_missing"
+        if len(rows) > 1:
+            return "target_ambiguous"
+        return "folder_evidence_changed"
+
+    def same_row(self, source: ElementTable, latest: ElementTable) -> bool:
+        # The list's status text and element numbers can refresh while a
+        # decision is pending. Match the unique directory in each snapshot.
+        original = source.elements[self.row_id(source)]
+        current = latest.elements[self.row_id(latest)]
+        return all(original.get(k) == current.get(k) for k in ("x", "y", "w", "h", "role", "id", "enabled"))
+
+    def contains(self, table: ElementTable, args: dict) -> bool:
+        n = self.row_id(table)
+        if "el" in args:
+            return args["el"] == n and args["table"] == table.table
+        row = table.elements[n]
+        return row["x"] <= args["x"] < row["x"] + row["w"] and row["y"] <= args["y"] < row["y"] + row["h"]
 
     def matches(self, table: ElementTable) -> bool:
         elements = _listing(table)
