@@ -107,7 +107,22 @@ def crop_png(frame, a):
 READS_ITS_FRAME = frozenset({"inspect"})
 
 
+_COPY_MAPPING = ("display", "scale", "region")
+
+
+def _copy_view_changed(frame, latest):
+    return (
+        latest is None
+        or (frame.width, frame.height) != (latest.width, latest.height)
+        or any(frame.meta.get(k) != latest.meta.get(k) for k in _COPY_MAPPING)
+    )
+
+
 def stale(cmd, frame, latest, now):
+    if cmd.verb == "copy":
+        # The PNG comes from this turn's frame. A failed copy must still
+        # interrupt the turn before a paste can use the previous clipboard.
+        return _copy_view_changed(frame, latest)
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
     if cmd.verb in READS_ITS_FRAME:
@@ -602,7 +617,10 @@ class WireSink(Executor):
         )
         if point := target(cmd, frame):
             item["target"] = point
+        copy_mapping = None
         if cmd.verb == "copy":
+            # Metadata can arrive after the JPEG. Keep the fields we already know.
+            copy_mapping = {k: frame.meta[k] for k in _COPY_MAPPING if k in frame.meta}
             # The picture is cut from the frame the model looked at, so it is
             # exactly what it asked for and nothing the client did not send.
             image = crop_png(frame, cmd.args)
@@ -678,6 +696,11 @@ class WireSink(Executor):
             if cause := _approval_mismatch(reference, latest, s.clock.now()):
                 return _expired_approval(s, cmd, cause)
             item["seq"] = item["frame_seq"] = latest.seq
+        elif copy_mapping is not None and (
+            any(frame.meta.get(k) != v for k, v in copy_mapping.items()) or _copy_view_changed(frame, s.ring.newest())
+        ):
+            # A new frame or its metadata can arrive while the working label is sent.
+            return ExecResult(cmd, error="stale_target")
         elif (
             not action
             and _windows_desktop(s)
