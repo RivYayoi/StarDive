@@ -1646,7 +1646,17 @@ def test_refinement_requires_the_box_at_the_hint(monkeypatch, grid_x, center, ha
 )
 def test_seed_open_examples_match_the_session(monkeypatch, platform, mode, target, opens):
     async def run():
-        async with desktop(monkeypatch, mode, target, platform=platform) as d:
+        monkeypatch.setenv("SEED_REALTIME_API_KEY", "offline")
+        monkeypatch.setenv("ARK_API_KEY", "offline")
+        d = Desktop()
+        try:
+            monkeypatch.setattr(seed, "_Connect", AsyncMock(return_value=d.peer))
+            d.s.mode, d.s.platform, d.s.target_app = mode, platform, target
+            d.s.modes.add(mode)
+            d.s.consent = mode == "drive"
+            d.s.capabilities.add("draw")
+            d.peer.push("session.created")
+            await d.s.receive(control("live.start", provider=SEED_REALTIME))
             session = d.peer.sent[0]["session"]
             tool = next(t for t in session["tools"] if t["name"] == "cua_run_code")
             assert ("cua.open(" in tool["description"]) == opens
@@ -1655,5 +1665,11 @@ def test_seed_open_examples_match_the_session(monkeypatch, platform, mode, targe
             assert f'cua.press("{key}")' in tool["description"]
             assert tool["parameters"]["required"] == ["view", "code"]
             assert not d.commands
+        finally:
+            try:
+                d.peer.push("session.closed")
+                await d.s.live_stop()
+            finally:
+                await d.s.close()
 
     asyncio.run(run())
