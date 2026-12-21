@@ -12,8 +12,8 @@ extension SettingsView {
             }))
             if let launchNote { PreferenceHint(launchNote) }
             PreferenceSwitch(tr("每天检查一次更新", "Check for updates daily"),
-                             tr("只询问 GitHub 是否有新版本。下载需要你的确认，也可以在菜单栏手动检查。",
-                                "Ask GitHub for new releases. Downloads need your approval. You can also check from the menu bar."), $state.updateDaily)
+                             tr("只检查官方镜像与 GitHub 是否有新版本。下载需要你的确认，也可以在菜单栏手动检查。",
+                                "Check Starixs mirror and GitHub for new releases. Downloads need your approval. You can also check from the menu bar."), $state.updateDaily)
         }
         .onAppear {
             guard !preview else { return }
@@ -58,6 +58,11 @@ extension SettingsView {
     }
 
     var captureNote: String {
+        if state.linkedDisplays != nil {
+            let scope = tr("仅操作屏可接收输入。参考屏的可见内容可能发给所选模型。镜像共享同一画面，麦克风只采集一次。",
+                           "Only the input display accepts actions. The selected model can see reference screens. Mirrors share a view and the microphone is captured once.")
+            return state.liveAudioNote + " " + scope
+        }
         if state.usesSeedRealtime {
             let scope = state.captureMode == .app
                 ? tr("只共享所选应用，其他区域会遮黑。", "Only the selected app is shared. Other areas are blacked out.")
@@ -94,7 +99,8 @@ extension SettingsView {
             PreferenceHint(captureNote)
             if appNotes.answer.enabled, !appNotes.answer.apps.isEmpty { PreferenceHint(appNotesDisclosure) }
             PreferenceSwitch(tr("让模型看到 StarDive", "Show StarDive to the model"),
-                             tr("关闭后会隐藏指针、提示和指令面板。", "Hide the pointer, notices and command panel from captures when off."), $state.letModelSeeFreefall)
+                             tr("关闭后，模型看不到指针、提示和指令面板。系统截图仍会显示它们。",
+                                "When off, the model cannot see the pointer, notices or command panel. They still appear in macOS screenshots."), $state.letModelSeeFreefall)
         }.onAppear { apps = preview ? ["Notes", "Safari"] : Self.appChoices(state.privateApp) }
         permissionsSection
         memorySection
@@ -184,7 +190,8 @@ extension SettingsView {
             if let note = permissionActionNote {
                 PreferenceHint(note, color: permissionActionIsError ? P.danger : P.ink2)
             }
-            permissionRow(tr("麦克风", "Microphone"), mic.status == .authorized, request: mic.status == .notDetermined) {
+            permissionRow(tr("麦克风", "Microphone"), preview ? granted.microphone == .allowed : mic.status == .authorized,
+                          request: preview ? granted.microphone == .notAsked : mic.status == .notDetermined) {
                 Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
             }
             .disabled(mic.requesting)
@@ -263,18 +270,59 @@ extension SettingsView {
                                 "Stored in ~/.stardive/memory.json, readable by you. A short summary is included in each request to your model."), $state.companion.memoryEnabled)
             if memoryContents.isEmpty { PreferenceHint(tr("还没有保存的记忆。", "Nothing remembered yet.")) }
             ForEach(memoryContents.preferences) { entry in
-                PreferenceRow(tr("偏好", "Preference")) { Text(entry.text).font(T.callout).lineLimit(2).textSelection(.enabled) }
+                PreferenceRow(tr("偏好", "Preference")) {
+                    Text(entry.text).font(T.callout).lineLimit(2).textSelection(.enabled)
+                    Button {
+                        state.removeMemoryPreference(id: entry.id)
+                        memoryContents = state.memory.load()
+                    } label: {
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(SeedIconButton(size: 22))
+                    .accessibilityLabel(tr("删除这条偏好", "Remove preference"))
+                    .help(tr("删除这条偏好", "Remove preference"))
+                }
             }
             ForEach(memoryContents.tasks) { entry in
                 PreferenceRow(tr("任务", "Task")) {
                     Text(entry.text).font(T.callout).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    Button {
+                        state.removeMemoryTask(id: entry.id)
+                        memoryContents = state.memory.load()
+                    } label: {
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(SeedIconButton(size: 22))
+                    .accessibilityLabel(tr("删除这条任务记录", "Remove task memory"))
+                    .help(tr("删除这条任务记录", "Remove task memory"))
                 }
             }
+            HStack(spacing: 8) {
+                TextField(tr("添加一条偏好，例如：默认用中文回复", "Add a preference, e.g. Always reply concisely"), text: $memoryPreferenceDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { saveMemoryPreference() }
+                Button(tr("添加", "Add")) { saveMemoryPreference() }
+                    .disabled(memoryPreferenceDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if let memoryDraftError { PreferenceHint(memoryDraftError, color: P.danger) }
             Button(tr("清空记忆", "Clear memory")) {
                 state.clearMemory()
                 memoryContents = state.memory.load()
+                memoryDraftError = nil
             }.disabled(memoryContents.isEmpty)
         }.onAppear { if !preview { memoryContents = state.memory.load() } }
+    }
+
+    private func saveMemoryPreference() {
+        let trimmed = memoryPreferenceDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if state.addMemoryPreference(trimmed) {
+            memoryPreferenceDraft = ""
+            memoryDraftError = nil
+            memoryContents = state.memory.load()
+        } else {
+            memoryDraftError = tr("包含疑似密钥或密码，未保存。", "Looks like a secret or password; not saved.")
+        }
     }
 
     var appNotesSection: some View {
