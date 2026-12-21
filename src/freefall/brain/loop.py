@@ -301,6 +301,13 @@ def chord_keys(keys: list[str]) -> set[str]:
     return out - {"fn", "globe"}
 
 
+def opens_by_double_click(cmd: Command) -> bool:
+    """Both spellings produce the same two left clicks on the client."""
+    return cmd.verb == "double" or (
+        cmd.verb == "click" and cmd.args.get("button") == "left" and cmd.args.get("count") == 2
+    )
+
+
 def private_drive_shortcut(cmd: Command, platform: str | None = None) -> bool:
     """True for a `press` Private Drive refuses: a system-wide shortcut, or
     on macOS a screenshot chord."""
@@ -1545,7 +1552,7 @@ class Brain:
                 self._copied_this_turn |= cmd.verb == "copy" and not self.cfg.dry_run
             # A clipboard write cannot confirm an earlier click.
             navigation = self._navigation and (
-                cmd.verb == "double" or (cmd.verb == "press" and chord_keys(cmd.args["keys"]) == {"cmd", "o"})
+                opens_by_double_click(cmd) or (cmd.verb == "press" and chord_keys(cmd.args["keys"]) == {"cmd", "o"})
             )
             uncertain = navigation and res.error in ("press_unverified", "no acknowledgement")
             if (res.error is None or uncertain) and cmd.verb != "copy":
@@ -1966,7 +1973,9 @@ class Brain:
                 cmd, timing, assessment, plan = item
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
-                if self._verify_only:
+                # A single identified folder has already received its open
+                # gesture. Do not act again on the old list while it changes.
+                if self._verify_only or (self._observing and self._folder_goal and cmd.verb in MUTATING):
                     assessment.cancel()
                     continue
                 if cmd.verb == "wait" and self._observing and not self._stopping():

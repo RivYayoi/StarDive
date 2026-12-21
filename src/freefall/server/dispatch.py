@@ -705,12 +705,29 @@ class WireSink(Executor):
         # depends on the preceding client-verified selection in this turn.
         selected, self._selected_folder = self._selected_folder, None
         task, source = self.folder_context()
-        selecting = cmd.verb in ("click", "el_press")
+        selecting = cmd.verb == "el_press" or (
+            cmd.verb == "click" and cmd.args.get("button") == "left" and cmd.args.get("count") == 1
+        )
         opening = cmd.verb == "press" and chord_keys(cmd.args["keys"]) == {"cmd", "o"}
         goal = None
-        if not action and task and source and (selecting or opening or cmd.verb == "double"):
-            goal = FolderGoal.from_table(task, source)
-            if goal:
+        if not action and task and (cmd.verb in ("click", "el_press", "double") or opening):
+            goal, issue = FolderGoal.resolve(task, source)
+            # A missing or ambiguous source cannot authorize opening whatever
+            # the shared window happens to have selected. Plain shortcuts
+            # outside a named navigation request do not use this guard.
+            if opening and goal is None:
+                if self.trace_receipt is not None:
+                    self.trace_receipt(
+                        check="folder_selection",
+                        stage="preflight",
+                        reason=issue,
+                        verb=cmd.verb,
+                        serial=s.serial,
+                        frame=frame.seq,
+                        selected=0,
+                    )
+                return ExecResult(cmd, error="selection_unverified")
+            if goal and source:
                 latest = s.elements.for_frame(frame.width, frame.height)
 
                 def trace_guard(reason: str) -> None:
@@ -731,8 +748,14 @@ class WireSink(Executor):
                 if source.frame_seq < frame.seq or not latest or latest.frame_seq < source.frame_seq:
                     trace_guard("table_missing" if not latest else "table_stale")
                     return ExecResult(cmd, error="folder_target_changed")
-                if goal != FolderGoal.from_table(task, latest):
-                    trace_guard(goal.changed_reason(latest))
+                current, issue = FolderGoal.resolve(task, latest)
+                if goal != current:
+                    trace_guard(
+                        issue
+                        or (
+                            "parent_changed" if current and current.parent != goal.parent else "folder_evidence_changed"
+                        )
+                    )
                     return ExecResult(cmd, error="folder_target_changed")
                 if not goal.same_row(source, latest):
                     trace_guard("row_changed")
