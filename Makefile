@@ -207,7 +207,7 @@ check-linux:
 e2e-linux: venv
 	FREEFALL_PYTHON=$(abspath $(PY)) clients/linux/scripts/e2e.sh
 
-# Linux x86_64 only: builds .scratch/appimage/StarDive-x86_64.AppImage. Never publishes.
+# Native Linux x86_64 or aarch64. Builds .scratch/appimage/StarDive-<arch>.AppImage locally.
 appimage-linux:
 	clients/linux/packaging/build-appimage.sh
 

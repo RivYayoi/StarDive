@@ -9,7 +9,7 @@ make check-windows      # type-check the real Windows backends from any OS (need
 make test-linux         # Linux crate only
 make check-linux        # type-check the Linux backends for x86_64 Linux from any OS (rustup target)
 make e2e-linux          # Linux only: real backends against Xvfb, at-spi2-core and GTK windows
-make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (never published)
+make appimage-linux     # Linux x86_64 or aarch64, native AppImage with the bundled brain
 make build-clients      # release binaries
 ```
 
@@ -120,6 +120,23 @@ What has run where:
   at runtime have not run; the AppImage script has run there (see the PR).
 - Wayland Private mode: the portal does not say which process owns the
   window the user picked, so the binding is the user's pick in the dialog.
+
+### Building a Linux AppImage
+
+Run `make appimage-linux` on a Linux x86_64 or ARM64 (`aarch64`) host
+with a native Rust toolchain. Use the version in [CONTRIBUTING.md](../CONTRIBUTING.md).
+On Ubuntu, install `build-essential pkg-config libpipewire-0.3-dev clang curl file`.
+The release workflow and Linux installer still target x86_64.
+
+To try the local build, first make sure no other brain is listening on port 8765.
+This example uses the offline demo model and a simulated screen.
+
+```sh
+make appimage-linux
+image=".scratch/appimage/StarDive-$(uname -m).AppImage"
+FREEFALL_PROVIDER=fake:demo FREEFALL_DECIDER=local FREEFALL_STT=off \
+  "$image" --appimage-extract-and-run --fake --mode dry-run --text hi
+```
 
 The AppImage script remaps build paths in the binary (`--remap-path-prefix`),
 drops pip's `direct_url.json`, and fails if the home or repo path appears in
