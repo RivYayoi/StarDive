@@ -32,6 +32,7 @@ import shutil
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import wave
@@ -235,9 +236,9 @@ class Bench:
         self.port = self.server.sockets[0].getsockname()[1]
 
     async def fixture_up(self) -> None:
-        subprocess.run(["pkill", "-x", "FixtureApp"], check=False)
+        await _fixture_command("pkill", "-x", "FixtureApp")
         await asyncio.sleep(0.5)
-        subprocess.run(["open", "-g", "-n", str(self.fixture)], check=True)
+        await _fixture_command("open", "-g", "-n", str(self.fixture), check=True)
         for _ in range(40):
             await asyncio.sleep(0.25)
             if (await self.read_label("opened-label")) == "Nothing opened":
@@ -639,6 +640,28 @@ def _fmt(v, nd=0):
     return f"{v:.{nd}f}" if nd else f"{v:.0f}"
 
 
+async def _fixture_command(*args: str, check: bool = False) -> None:
+    """Keep the event loop free while the FixtureApp launcher runs."""
+    proc = await asyncio.create_subprocess_exec(*args)
+    try:
+        code = await proc.wait()
+    except asyncio.CancelledError:
+        with suppress(OSError):
+            proc.kill()
+        # Another stop must not end the benchmark before the child is reaped.
+        while True:
+            try:
+                await proc.wait()
+                break
+            except asyncio.CancelledError:
+                continue
+            except OSError:
+                break
+        raise
+    if check and code:
+        raise subprocess.CalledProcessError(code, list(args))
+
+
 async def bench_live(args, cfg: Config) -> int:
     # This comparison prices realtime tool calls. An Ark turn is a WAV
     # followed by the planner, with neither realtime usage nor tool events.
@@ -708,8 +731,15 @@ async def bench_live(args, cfg: Config) -> int:
                     break
                 await asyncio.sleep(args.pause)
     finally:
-        subprocess.run(["pkill", "-x", "FixtureApp"], check=False)
-        bench.server.close()
+        cancelled = isinstance(sys.exception(), asyncio.CancelledError)
+        try:
+            try:
+                await _fixture_command("pkill", "-x", "FixtureApp")
+            finally:
+                bench.server.close()
+        except (asyncio.CancelledError, OSError, RuntimeError):
+            if not cancelled:
+                raise
     print()
     print(table(results))
     out = out_dir / "results.json"
