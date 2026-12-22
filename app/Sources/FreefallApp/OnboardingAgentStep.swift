@@ -155,7 +155,7 @@ extension OnboardingView {
                     }
                     Divider()
                     if state.edition.supportsLocalAgentAccounts,
-                       !signedInCLIs.isEmpty || [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
+                       state.agentAccounts.values.contains(.checking) || !signedInCLIs.isEmpty || [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
                         if state.usesArk && state.chatgptSigningIn == .idle {
                             DisclosureGroup(tr("使用本机账号", "Use an account on this Mac"), isExpanded: $showAccounts) {
                                 signedInSection.padding(.top, 8)
@@ -204,11 +204,13 @@ extension OnboardingView {
                     if !isStatic { ProgressView().controlSize(.small) }
                     Text(tr("正在检查登录状态…", "Checking local accounts…")).font(T.callout)
                 }.foregroundStyle(P.ink2)
+                .obLabel(tr("正在检查登录状态…", "Checking local accounts…"))
             } else if signedInCLIs.isEmpty {
                 Text(tr("没有找到已登录的账号，可以选择锐识 Dive 模型或手动配置其他服务。", "No signed-in agent found on this Mac. Set one up below."))
                     .font(T.callout).foregroundStyle(P.ink2)
                     .obLabel(tr("未找到已登录账号", "No signed-in agent found on this Mac. Set one up below."))
-            } else {
+            }
+            if !signedInCLIs.isEmpty {
                 VStack(spacing: 0) {
                     ForEach(Array(signedInCLIs.enumerated()), id: \.element) { i, cli in
                         if i > 0 { Rectangle().fill(P.hairline).frame(height: 1).padding(.leading, 32) }
@@ -216,7 +218,7 @@ extension OnboardingView {
                     }
                 }
             }
-            if !checkingAccounts, [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
+            if [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(tr("这台 Mac 已安装 Codex。登录后可使用 ChatGPT 订阅。", "Sign in through Codex to use your ChatGPT plan."))
                         .font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
@@ -264,6 +266,7 @@ extension OnboardingView {
     }
 
     func use(_ cli: AgentCLI) {
+        guard state.agentAccounts[cli] == .signedIn else { return }
         switch cli.route {
         case .provider(let name): pick(name)
         case .manual(let name):
