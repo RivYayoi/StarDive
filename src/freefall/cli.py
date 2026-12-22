@@ -1788,6 +1788,9 @@ def cmd_notes(args) -> int:
     except AppNotesError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except OSError as exc:
+        print(f"error: cannot change app notes: {exc.strerror or exc}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -1798,7 +1801,7 @@ def _notes_json(args, cfg, store) -> int:
     which Swift decodes): the output survives any locale's stdout encoding."""
     from .app_notes import AppNotesError
 
-    out = {"ok": True, "error": None, "app": None, "apps": {}, "enabled": bool(cfg.app_notes)}
+    out: dict[str, object] = {"ok": True, "error": None, "app": None, "apps": {}, "enabled": bool(cfg.app_notes)}
     try:
         match args.notes_cmd or "list":
             case "add":
@@ -1811,6 +1814,8 @@ def _notes_json(args, cfg, store) -> int:
                 store.clear()
     except AppNotesError as exc:
         out.update(ok=False, error=str(exc))
+    except OSError as exc:
+        out.update(ok=False, error=f"cannot change app notes: {exc.strerror or exc}")
     try:
         out["apps"] = store.all()  # what is stored now, also after a refused change
     except AppNotesError as exc:
