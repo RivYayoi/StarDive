@@ -28,9 +28,11 @@ from .agent import (
     _trailing_group,
     act_denied,
     act_failed,
+    live_platform,
+    offers_open,
 )
 from .base import LiveEvent
-from .cua import RUN, SPEC, compile_calls
+from .cua import RUN, SPEC, compile_calls, tool_description
 from .seed_context import INSPECT, inspect_view, session_context, shared_cursor
 from ..windows_timing import mark as timeline_mark
 from .seed_metrics import SeedMetrics
@@ -422,8 +424,9 @@ class SeedRealtimeAgent(LiveAgent):
             ),
         ]
         tools += [t for t in TOOLS if t.name in ("find", "say", "check")]
+        allow_open = offers_open(self.s)
         if self._mode != "guide":
-            spec = SPEC
+            spec = replace(SPEC, description=tool_description(allow_open, live_platform(self.s)))
             if self._jev:
                 props = dict(SPEC.parameters["properties"])
                 props["target"] = {
@@ -431,13 +434,14 @@ class SeedRealtimeAgent(LiveAgent):
                     "maxLength": 120,
                     "description": "若首句是数字单击，描述唯一可见的按钮或图标，用于精确定位。纯画布坐标留空。",
                 }
-                spec = replace(SPEC, parameters=dict(SPEC.parameters, properties=props))
+                spec = replace(spec, parameters=dict(spec.parameters, properties=props))
             tools.append(spec)
         instructions = _INSTRUCTIONS + "\n" + session_context(self.s)
+        if allow_open:
+            instructions += '\n跨应用先单独执行 await cua.open("应用名"); 使用用户说出的本机应用名称，等新画面确认。'
         if self._mode != "guide":
             instructions += (
-                '\n跨应用先单独执行 await cua.open("应用名"); 使用用户说出的本机应用名称，等新画面确认。'
-                "只描述目标和动作，客户端选择输入方式。不要猜图标或用系统搜索。"
+                "\n只描述目标和动作，客户端选择输入方式。不要猜图标或用系统搜索。"
                 "发消息时先核对会话对象，定位输入框，输入后核对草稿，再按用户要求发送。"
                 '选择联系人用 await cua.click("联系人:名字"); 核对聊天标题后再写。未看到发送结果不能报已发送，也不能重发。'
             )

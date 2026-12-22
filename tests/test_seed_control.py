@@ -79,12 +79,13 @@ class Desktop:
 
 
 @asynccontextmanager
-async def desktop(monkeypatch, mode="dry-run", target_app=None, *, capabilities=(), spoken=True):
+async def desktop(monkeypatch, mode="dry-run", target_app=None, *, capabilities=(), spoken=True, platform=None):
     d = Desktop()
     monkeypatch.setenv("SEED_REALTIME_API_KEY", "offline")
     monkeypatch.setenv("ARK_API_KEY", "offline")
     monkeypatch.setattr(seed, "_Connect", AsyncMock(return_value=d.peer))
     d.s.mode = mode
+    d.s.platform = platform
     d.s.target_app = target_app
     d.s.modes.add(mode)
     d.s.consent = mode == "drive"
@@ -264,7 +265,7 @@ def test_guide_can_annotate_but_cannot_click(monkeypatch):
 
 def test_only_cua_run_code_dispatches_desktop_input(monkeypatch):
     async def run():
-        async with desktop(monkeypatch, "background") as d:
+        async with desktop(monkeypatch, "background", platform="macos") as d:
             session = d.peer.sent[0]["session"]
             tools = {t["name"]: t for t in session["tools"]}
             shared = {"act", "draw", "find", "say", "check", "task"}
@@ -1681,5 +1682,47 @@ def test_refinement_requires_the_box_at_the_hint(monkeypatch, grid_x, center, ha
             assert result["ok"] == bool(expected)
             if not expected:
                 assert "target_unverified" in str(result)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "platform, mode, target, opens",
+    [
+        ("macos", "drive", None, True),
+        ("macos", "background", "Fixture", False),
+        ("macos", "dry-run", None, False),
+        (None, "background", None, False),
+        ("windows", "drive", None, False),
+        ("linux", "background", None, False),
+    ],
+)
+def test_seed_open_examples_match_the_session(monkeypatch, platform, mode, target, opens):
+    async def run():
+        monkeypatch.setenv("SEED_REALTIME_API_KEY", "offline")
+        monkeypatch.setenv("ARK_API_KEY", "offline")
+        d = Desktop()
+        try:
+            monkeypatch.setattr(seed, "_Connect", AsyncMock(return_value=d.peer))
+            d.s.mode, d.s.platform, d.s.target_app = mode, platform, target
+            d.s.modes.add(mode)
+            d.s.consent = mode == "drive"
+            d.s.capabilities.add("draw")
+            d.peer.push("session.created")
+            await d.s.receive(control("live.start", provider=SEED_REALTIME))
+            session = d.peer.sent[0]["session"]
+            tool = next(t for t in session["tools"] if t["name"] == "cua_run_code")
+            assert ("cua.open(" in tool["description"]) == opens
+            assert ("cua.open(" in session["instructions"]) == opens
+            key = {"macos": "cmd+f", "windows": "ctrl+f", "linux": "ctrl+f"}.get(platform, "tab")
+            assert f'cua.press("{key}")' in tool["description"]
+            assert tool["parameters"]["required"] == ["view", "code"]
+            assert not d.commands
+        finally:
+            try:
+                d.peer.push("session.closed")
+                await d.s.live_stop()
+            finally:
+                await d.s.close()
 
     asyncio.run(run())

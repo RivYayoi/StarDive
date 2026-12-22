@@ -434,6 +434,7 @@ class Session:
         # The client's OS from session.create (macos, windows, linux); None
         # until a client names one: the brain's own OS (platforms.py).
         self.platform = None
+        self.live_mac_client = False
         self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
@@ -619,6 +620,8 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
+        # The current Mac app omits platform. This label is a prompt hint only, never an authority check.
+        self.live_mac_client = data.get("client") == "StarDive.app/0.0"
         if platform == "windows" and self.owner:
             from . import windows_ui
 
