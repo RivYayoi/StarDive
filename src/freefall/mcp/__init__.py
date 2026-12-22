@@ -12,6 +12,7 @@ import sys
 # Bind to_thread directly so callers/tests that stub `mcp.asyncio` with a fake clock still work.
 from asyncio import to_thread as _to_thread
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Literal
 
@@ -31,6 +32,8 @@ QUERY_TIMEOUT_S = 10.0
 # freefall_wait_task: how often it asks the brain, and the longest one call waits.
 WAIT_POLL_S = 0.5
 WAIT_MAX_S = 120.0
+# Concurrent SDK calls share the bridge, but not their wait budgets.
+_WAIT_UNTIL: ContextVar[float | None] = ContextVar("mcp_wait_until", default=None)
 
 
 def require_raixis_login() -> None:
@@ -196,7 +199,10 @@ class Bridge:
                 request["token"] = token
             # Queries share one budget for sending and receiving. Actions may
             # wait for confirmation or run a whole batch of commands.
-            deadline = asyncio.timeout(QUERY_TIMEOUT_S if op in ("observe", "tasks", "task_status", "status") else None)
+            budget = QUERY_TIMEOUT_S if op in ("observe", "tasks", "task_status", "status") else None
+            if op == "task_status" and (until := _WAIT_UNTIL.get()) is not None:
+                budget = min(QUERY_TIMEOUT_S, until - asyncio.get_running_loop().time())
+            deadline = asyncio.timeout(budget)
             try:
                 async with deadline:
                     writer.write(json.dumps(request).encode() + b"\n")
@@ -325,7 +331,12 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             if call_from is None:  # a Session handed in directly: one backend
                 status = await bridge.call("task_status", id=id)
             else:
-                backend, status = await call_from("task_status", id=id)
+                # Keep the last poll, but do not give its I/O a fresh query timeout.
+                token = _WAIT_UNTIL.set(deadline + WAIT_POLL_S)
+                try:
+                    backend, status = await call_from("task_status", id=id)
+                finally:
+                    _WAIT_UNTIL.reset(token)
                 if pinned is None:
                     pinned = backend
                 elif backend != pinned:
