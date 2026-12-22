@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Literal
 from urllib.request import getproxies
@@ -269,7 +269,11 @@ async def _finish_buffered_reply(resp: httpx.Response, lines: AsyncIterator[str]
         return
 
     # Cancelling the caller must not leave an unfinished close in the pool.
-    tail = asyncio.create_task(finish())
+    await _finish_cleanup(asyncio.create_task(finish()))
+
+
+async def _finish_cleanup(tail: asyncio.Task[None]) -> None:
+    # Do not inject another cancellation into interrupted HTTP/1.1 cleanup.
     cancelled = None
     while not tail.done():
         try:
@@ -281,6 +285,20 @@ async def _finish_buffered_reply(resp: httpx.Response, lines: AsyncIterator[str]
             tail.exception()
         raise cancelled
     tail.result()
+
+
+async def _drain_refusal(stream: httpx.AsyncByteStream) -> None:
+    # Bound the work even if an in-memory stream keeps yielding without a checkpoint.
+    remaining = 64 * 1024
+    with suppress(httpx.RequestError), anyio.move_on_after(0):
+        chunks = aiter(stream)
+        for _ in range(4):
+            chunk = await anext(chunks, None)
+            if chunk is None:
+                return
+            remaining -= len(chunk)
+            if remaining <= 0:
+                return
 
 
 async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
@@ -416,6 +434,7 @@ async def sse_json(
     base_url: str = "",
     model_spec: str = "",
     read_responses_tail: bool = False,
+    status_only_refusals: bool = False,
     map_http_error: Callable[[httpx.Response], ProviderError | None] | None = None,
     journal_request: tuple[str, int] | None = None,
     finish: Literal["finish_reason", "finishReason"] | None = None,
@@ -440,13 +459,23 @@ async def sse_json(
                 mark(route + "_upload_complete", request=number)
 
         extra["extensions"] = {"trace": progress}
-    async with c.stream("POST", url, headers=headers, json=payload, **extra) as resp:
+    async with AsyncExitStack() as reply:
+        resp = await reply.enter_async_context(c.stream("POST", url, headers=headers, json=payload, **extra))
         if journal_request:
             mark(route + "_headers", request=number)
         if timing:
             timing.mark_headers()
         if resp.status_code >= 400:
-            reason = await _http_error_text(resp, map_http_error=map_http_error)
+            if status_only_refusals and resp.status_code in (401, 402, 403):
+                # Consume only ready bytes for HTTP/1.1 reuse. Leave close to the
+                # stream context so a cancelled close still retires its pool.
+                if not resp.is_stream_consumed and isinstance(resp.stream, httpx.AsyncByteStream):
+                    await _finish_cleanup(asyncio.create_task(_drain_refusal(resp.stream)))
+                with suppress(httpx.RequestError):
+                    await reply.aclose()
+                reason = "request refused"
+            else:
+                reason = await _http_error_text(resp, map_http_error=map_http_error)
             text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {reason}"
             if resp.status_code == 404 and model_spec:
                 text += model_not_found_hint(model_spec)

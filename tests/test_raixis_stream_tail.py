@@ -188,3 +188,64 @@ def test_interrupted_close_retires_only_its_own_pool(monkeypatch, rotate, stage)
         assert all(c.is_closed for c in clients)
 
     asyncio.run(asyncio.wait_for(run(), 3))
+
+
+@pytest.mark.parametrize("status", [401, 402, 403])
+@pytest.mark.parametrize("close_error", [False, True])
+def test_raixis_refusal_does_not_wait_for_error_details(monkeypatch, status, close_error):
+    events = []
+
+    class Refusal(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"error":'
+            await asyncio.sleep(0)
+            events.append("waited")
+
+        async def aclose(self):
+            events.append("closed")
+            if close_error:
+                raise httpx.ReadError("close failed")
+
+    async def run():
+        transport = httpx.MockTransport(
+            lambda _: httpx.Response(status, headers={"Retry-After": "5"}, stream=Refusal())
+        )
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+            monkeypatch.setattr(_http, "client", lambda _: client)
+            provider = get_provider(RAIXIS_SEED, Config())
+            with pytest.raises(ProviderError) as exc:
+                await anext(provider.stream([Message("user", "fixture")]))
+            assert exc.value.status == status
+            if status == 403:
+                assert exc.value.retry_after == 5
+
+    monkeypatch.setenv("RAIXIS_ACCESS_TOKEN", "offline-placeholder")
+    asyncio.run(run())
+    assert events == ["closed"]
+
+
+@pytest.mark.parametrize("count,size,reads,eof", [(2, 1, 2, True), (100, 1, 4, False), (6, 32768, 2, False)])
+def test_raixis_refusal_drains_only_small_ready_bodies(monkeypatch, count, size, reads, eof):
+    events = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(count):
+                events.append("read")
+                yield b"x" * size
+            events.append("eof")  # EOF is needed to reuse the connection.
+
+        async def aclose(self):
+            events.append("closed")
+
+    async def run():
+        transport = httpx.MockTransport(lambda _: httpx.Response(402, stream=Body()))
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+            monkeypatch.setattr(_http, "client", lambda _: client)
+            with pytest.raises(ProviderError) as exc:
+                await anext(get_provider(RAIXIS_SEED).stream([Message("user", "fixture")]))
+            assert exc.value.status == 402
+
+    monkeypatch.setenv("RAIXIS_ACCESS_TOKEN", "offline-placeholder")
+    asyncio.run(run())
+    assert events == ["read"] * reads + (["eof"] if eof else []) + ["closed"]
