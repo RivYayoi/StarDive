@@ -419,6 +419,32 @@ class WireGate(SafetyGate):
         self.line = session.typed_line
         self.unverified_target: Command | None = None
 
+    directory: ScreenDirectory | None = None
+
+    def verified_directory(self, cmd, held):
+        # A local directory proof authorizes exactly one native operation, never a
+        # raw pixel click. Keep ordered_verdict, confirmation floors and Stop.
+        route = self.directory
+        s = self.s
+        return (
+            route is not None
+            and not self.direct
+            and s.owner
+            and resolve_platform(s.platform) == "macos"
+            and "ax.directory.local" in s.capabilities
+            and s.mode in ("drive", "background")
+            and (s.mode != "drive" or s.consent)
+            and s.current in s.user_tasks
+            and cmd.verb == "double"
+            and route.lines == [cmd.raw]
+            and re.fullmatch(r"dir_local-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", route.token or "")
+            and route.brain.executor.screen_directory is route
+            and route.valid()
+            and not self.held_keys(held)
+            and not self.mouse_held(held)
+            and not any(self.floor(cmd, name) for name in names_for(route.brain.task))
+        )
+
     def fast_allow(self, cmd, held=()):
         s = self.s
         if (
@@ -1878,6 +1904,7 @@ class SessionBrain(Brain):
         if turn == 1 and isinstance(self.executor, WireSink):
             s = self.executor.s
             self.executor.screen_directory = None
+            self.gate.directory = None
             self._directory_lines = []
             if (
                 self._folder_request
@@ -1895,6 +1922,7 @@ class SessionBrain(Brain):
                 if route.token:
                     self._navigation = not self.cfg.guide and not self.cfg.dry_run
                     self.executor.screen_directory = route
+                    self.gate.directory = route
         marker = self._observe_seq
         if marker is not None:
             # One observation plus one correction for a non-compliant response.
