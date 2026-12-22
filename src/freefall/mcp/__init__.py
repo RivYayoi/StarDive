@@ -15,13 +15,13 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Settings
 from mcp.types import ImageContent, TextContent
 from starlette.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 from freefall import raixis_auth
 from freefall.config import Config, load_config
@@ -292,6 +292,20 @@ class Bridge:
         return local, await local.call(op, **args)
 
 
+def _task_id(value: object) -> int:
+    # Validate before FastMCP turns True, 1.0 or "+1" into task 1.
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        digits = value.lstrip("0")
+        if 0 < len(digits) <= 19:
+            value = int(digits)
+    if type(value) is not int or not 0 < value < 2**63:
+        raise ValueError("expected a positive task id returned by freefall_run_task")
+    return value
+
+
+_TaskID = Annotated[int, BeforeValidator(_task_id)]
+
+
 def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     bridge = bridge or Bridge()
 
@@ -344,7 +358,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
 
     @m.tool()
-    async def freefall_task_status(id: int) -> dict:
+    async def freefall_task_status(id: _TaskID) -> dict:
         """Look up one task by the numeric task_id freefall_run_task returned, as `id`: its state,
         notes and outcome ("needs_input" when it ended on a question for the user,
         "completed", "stopped", or null while running). Treat the id as an opaque number. After a reconnect, a brain restart
@@ -355,7 +369,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("task_status", id=id)
 
     @m.tool()
-    async def freefall_wait_task(id: int, timeout_s: float = 30.0) -> dict:
+    async def freefall_wait_task(id: _TaskID, timeout_s: float = 30.0) -> dict:
         """Wait until the task `id` from freefall_run_task ends, then return its status, as
         freefall_task_status does, plus `timed_out`. It checks about every half second for
         `timeout_s` seconds (1 to 120, default 30). If the task ends by the last check, which can
