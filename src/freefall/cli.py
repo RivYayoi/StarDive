@@ -76,9 +76,20 @@ def report_lines(text: str, first: str = "", rest: str | None = None) -> list[st
     return out or [first]
 
 
+def emit(text: str, *, file: TextIO | None = None) -> None:
+    # Redirected Windows streams can have a narrower encoding than the stored text.
+    if file is None:
+        file = sys.stdout
+    try:
+        print(text, file=file)
+    except UnicodeEncodeError:
+        safe = text.encode(file.encoding, errors="backslashreplace").decode(file.encoding)
+        print(safe, file=file)
+
+
 def print_report(text: str, first: str = "", rest: str | None = None) -> None:
     for line in report_lines(text, first, rest):
-        print(line)
+        emit(line)
 
 
 def _apply_key_envs(cfg: Config, pairs: list[str] | None) -> None:
@@ -100,7 +111,7 @@ def _enforce_cli_raixis(args, cfg: Config, *, allow_self_test_demo: bool = False
 def _require_cli_login() -> bool:
     if raixis_auth.is_logged_in():
         return True
-    print(f"error: {raixis_auth.LOGIN_REQUIRED_ERROR}", file=sys.stderr)
+    emit(f"error: {raixis_auth.LOGIN_REQUIRED_ERROR}", file=sys.stderr)
     return False
 
 
@@ -938,11 +949,11 @@ def cmd_doctor(args) -> int:
         )
         for spec in specs:
             if not raixis_auth.is_raixis_provider(spec):
-                print(f"  {spec:<40} FAIL {raixis_auth.RAIXIS_ONLY_ERROR}")
+                emit(f"  {spec:<40} FAIL {raixis_auth.RAIXIS_ONLY_ERROR}")
                 failed_pings.append(spec)
                 continue
             ok, message = asyncio.run(_ping(spec, cfg))
-            print(f"  {spec:<40} {message}")
+            emit(f"  {spec:<40} {message}")
             if not ok:
                 failed_pings.append(spec)
     point_line, point_fix = pointer_check(cfg)
@@ -1406,14 +1417,6 @@ def cmd_replay(args) -> int:
     from .clock import ActionTiming
     from .telemetry import RunRecordError, iter_run
 
-    def emit(text: str, *, file: TextIO = sys.stdout) -> None:
-        # Redirected Windows streams may use a code page that can't represent the log.
-        try:
-            print(text, file=file)
-        except UnicodeEncodeError:
-            safe = text.encode(file.encoding, errors="backslashreplace").decode(file.encoding)
-            print(safe, file=file)
-
     path = Path(args.run)
     if path.exists() and not path.is_dir() and not path.is_file():
         emit(f"cannot replay {path}: not a regular file", file=sys.stderr)
@@ -1518,14 +1521,14 @@ def cmd_bench(args) -> int:
     if args.provider:
         for _ in range(args.provider_n):
             _, message = asyncio.run(_ping(args.provider, cfg))
-            print(f"{args.provider}: {message}")
+            emit(f"{args.provider}: {message}")
     return 0
 
 
 # ---------------------------------------------------------------------- models
 def cmd_models(args) -> int:
     """Third-party provider catalog listing is retired on the Raixis-only CLI."""
-    print(
+    emit(
         f"error: {raixis_auth.RAIXIS_ONLY_ERROR}（默认模型为 {RAIXIS_SEED}，请运行 `stardive whoami` 查看锐识账号与可用模型。）",
         file=sys.stderr,
     )
@@ -2211,20 +2214,20 @@ def _print_raixis_account(account: dict[str, Any], *, heading: str | None = None
         if display and email and display != email
         else (display or email or str(account.get("user_id") or "unknown"))
     )
-    print(f"{heading}: {who}" if heading else f"Account: {who}")
+    emit(f"{heading}: {who}" if heading else f"Account: {who}")
     if tier := account.get("tier"):
-        print(f"Tier: {tier}")
+        emit(f"Tier: {tier}")
     if account.get("credits") is not None:
         credits_line = str(account["credits"])
         sub = account.get("subscription_credits")
         perm = account.get("permanent_credits")
         if sub is not None and perm is not None:
             credits_line += f" (subscription {sub}, permanent {perm})"
-        print(f"Credits: {credits_line}")
+        emit(f"Credits: {credits_line}")
     if model := account.get("default_model"):
-        print(f"Default model: {model}")
+        emit(f"Default model: {model}")
     if recharge := account.get("recharge_url"):
-        print(f"Recharge: {recharge}")
+        emit(f"Recharge: {recharge}")
 
 
 def cmd_login(args) -> int:
@@ -2280,7 +2283,7 @@ def cmd_whoami(args) -> int:
         if args.json:
             print(json.dumps({"ok": False, "authenticated": False, "error": str(exc)}, ensure_ascii=True))
         else:
-            print(f"error: {exc}", file=sys.stderr)
+            emit(f"error: {exc}", file=sys.stderr)
         return 3
     if args.json:
         print(json.dumps({**account, "ok": True, "authenticated": True}, ensure_ascii=True))
@@ -2327,7 +2330,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args) or 0)
     except ConfigError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        emit(f"error: {exc}", file=sys.stderr)
         return 2
 
 
