@@ -70,11 +70,14 @@ struct SettingsView: View {
     @ViewState var removeNotesApp: String?
     @ViewState var keyDraft = KeychainDraft()
     @ViewState var keyAccount = Doubao.key
+    @ViewState var lastOpenSourceProvider: String?
     @ViewState var microphoneList: [AudioInputDevice] = []
     @ViewState var microphonesLoaded = false
     @ViewState var launchAtLogin = false
     @ViewState var launchNote: String?
     @ViewState var memoryContents = MemoryStore.Contents()
+    @ViewState var memoryPreferenceDraft = ""
+    @ViewState var memoryDraftError: String?
     @ViewState var pendingLanguage: SeedLanguage.Choice?
     @ViewState var hover: Pane?
     @ViewState var apps: [String] = []
@@ -132,8 +135,14 @@ struct SettingsView: View {
         .font(T.body).foregroundStyle(P.ink).background(P.surface)
         .tint(P.brand).buttonStyle(SeedSecondaryButton()).toggleStyle(SeedSwitch())
         .ignoresSafeArea()
-        .onAppear { syncKeyAccount() }
-        .onChange(of: state.provider) { _, _ in syncKeyAccount() }
+        .onAppear {
+            if !state.usesRaixis { lastOpenSourceProvider = state.provider }
+            syncKeyAccount()
+        }
+        .onChange(of: state.provider) { _, newValue in
+            if newValue != RaixisAccount.providerName { lastOpenSourceProvider = newValue }
+            syncKeyAccount()
+        }
     }
 
     private var sidebar: some View {
@@ -165,8 +174,17 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 7) {
                 Text(tr("桌面服务", "Desktop service")).font(T.label).foregroundStyle(P.ink2)
                 statusDot
+                Button {
+                    state.quitApp()
+                } label: {
+                    Label(tr("退出 StarDive", "Quit StarDive"), systemImage: "power")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(SeedSecondaryButton())
+                .padding(.top, 6)
             }
-            .padding(.horizontal, 12).padding(.bottom, 24)
+            .padding(.horizontal, 12).padding(.bottom, 20)
         }.padding(.horizontal, 12).frame(maxWidth: .infinity, maxHeight: .infinity).background(P.surfaceSunken)
     }
 
@@ -198,10 +216,40 @@ struct SettingsView: View {
         }.buttonStyle(.plain)
     }
 
+    private var currentProviderLabel: String {
+        if state.usesRaixis { return tr("星图锐识", "Raixis") }
+        if state.usesArk { return tr("锐识 Dive 模型", "Raixis Dive") }
+        if state.provider == "Local" { return tr("本地模型", "Local") }
+        return state.provider
+    }
+
+    private func providerPickerLabel(_ item: BrainLaunch.Provider) -> String {
+        if item.vendor == "raixis" { return tr("星图锐识", "Raixis") }
+        if item.vendor == "ark" { return tr("锐识 Dive 模型", "Raixis Dive") }
+        if item.name == "Local" { return tr("本地模型 (Ollama)", "Local (Ollama)") }
+        return item.name
+    }
+
     private var overview: some View {
         let model = state.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raixisOnly = RaixisAccount.isRaixisOnly(edition: state.edition)
+        let firstTitle = raixisOnly ? tr("锐识账号", "Raixis account") : tr("当前模型", "Current model")
+        let firstDetail: String = {
+            if state.usesRaixis {
+                switch state.raixisStatus {
+                case .signedIn(let p):
+                    return raixisOnly
+                        ? tr("\(p.label) · \(p.credits) 积分", "\(p.label) · \(p.credits) credits")
+                        : tr("锐识账号 · \(p.label) · \(p.credits) 积分", "Raixis · \(p.label) · \(p.credits) credits")
+                case .signingIn: return raixisOnly ? tr("正在登录…", "Signing in…") : tr("锐识账号 · 正在登录…", "Raixis · Signing in…")
+                default: return raixisOnly ? tr("未登录", "Not signed in") : tr("锐识账号 · 未登录", "Raixis · Not signed in")
+                }
+            }
+            return model.isEmpty ? state.provider : model
+        }()
         return VStack(spacing: 3) {
-            destination(tr("当前模型", "Current model"), model.isEmpty ? state.provider : model, .models)
+            destination(firstTitle, firstDetail, .models,
+                        dot: state.needsRaixisSignIn ? P.hold : nil)
             destination(tr("共享范围", "Sharing scope"), state.sharingScope, .privacy,
                         dot: state.needsTarget ? P.hold : nil)
             destination(tr("系统权限", "Permissions"), tr("查看授权", "Review permissions"), .privacy)
@@ -235,12 +283,7 @@ struct SettingsView: View {
                               "Applies at next launch. Your spoken language and model settings stay as they are."))
         }
         PreferenceGroup(tr("桌面指示器", "Desktop pointer"), icon: "scope") {
-            Toggle(tr("操作时显示落点光标", "Show target pointer while acting"), isOn: $state.showBuddy)
-            PreferenceRow(tr("移动速度", "Pointer speed")) {
-                SetupSegments(label: tr("移动速度", "Pointer speed"),
-                              options: [(Theme.Buddy.Speed.slow, tr("慢", "Slow")), (.normal, tr("标准", "Normal")), (.fast, tr("快", "Fast"))],
-                              selection: $state.cursorSpeed).frame(width: 246)
-            }
+            Toggle(tr("指导和预览时显示指针", "Show pointer for guidance and previews"), isOn: $state.showBuddy)
         }
         PreferenceGroup(tr("屏幕标注", "Screen annotations"), icon: "pencil.tip") {
             PreferenceSwitch(tr("允许屏幕标注", "Draw on screen"),
@@ -264,19 +307,24 @@ struct SettingsView: View {
 
     var safetySection: some View {
         Group {
-            PreferenceGroup(tr("操作确认", "Action approval"), icon: "checkmark.shield") {
-                PreferenceSwitch(tr("执行敏感操作前询问", "Ask before sensitive actions"),
-                                 tr("包括发送、删除、购买、付款和输入密码。关闭后仍会在退出应用、关闭窗口或标签页前询问。",
-                                    "Covers sends, deletes, purchases, payments and passwords. Quitting apps and closing windows or tabs still ask when off."),
-                                 $state.confirmRisky)
-                PreferenceRow(tr("等待确认", "Confirmation timeout")) {
-                    Text(tr("\(state.countdown) 秒", "\(state.countdown) s")).font(T.monoStrong)
-                        .padding(.horizontal, 11).frame(height: 28).background(P.quiet, in: RoundedRectangle(cornerRadius: 8))
-                    SeedCounter(label: tr("等待确认的秒数", "Seconds before declining"), value: $state.countdown, range: 1...10)
+            if !state.usesSeedRealtime {
+                PreferenceGroup(tr("操作确认", "Action approval"), icon: "checkmark.shield") {
+                    PreferenceSwitch(tr("执行敏感操作前询问", "Ask before sensitive actions"),
+                                     tr("包括发送、删除、购买、付款和输入密码。关闭后仍会在退出应用、关闭窗口或标签页前询问。",
+                                        "Covers sends, deletes, purchases, payments and passwords. Quitting apps and closing windows or tabs still ask when off."),
+                                     $state.confirmRisky)
+                    PreferenceRow(tr("等待确认", "Confirmation timeout")) {
+                        Text(tr("\(state.countdown) 秒", "\(state.countdown) s")).font(T.monoStrong)
+                            .padding(.horizontal, 11).frame(height: 28).background(P.quiet, in: RoundedRectangle(cornerRadius: 8))
+                        SeedCounter(label: tr("等待确认的秒数", "Seconds before declining"), value: $state.countdown, range: 1...10)
+                    }
+                    PreferenceHint(tr("连续语音单独等待 \(AppState.liveConfirmationSeconds) 秒。超时自动拒绝，悬停可暂停本地倒计时。", "Live voice waits \(AppState.liveConfirmationSeconds) seconds. Timeout declines. Hover pauses the local timer."))
                 }
-                PreferenceHint(tr("连续语音单独等待 \(AppState.liveConfirmationSeconds) 秒。超时自动拒绝，悬停可暂停本地倒计时。", "Live voice waits \(AppState.liveConfirmationSeconds) seconds. Timeout declines. Hover pauses the local timer."))
             }
             PreferenceGroup(tr("接管与停止", "Take over and stop"), icon: "hand.raised") {
+                if state.usesSeedRealtime {
+                    PreferenceHint(tr("本机 Seed-Realtime 直接执行桌面动作，包括发送消息。连按两次 Esc 可立即停止。", "Local Seed-Realtime acts directly, including sending messages. Press Esc twice to stop."))
+                }
                 PreferenceSwitch(tr("允许前台控制", "Allow Drive mode"),
                                  tr("此模式会操作真实键盘和鼠标。授权后仍需手动切换模式。", "Drive uses the real mouse and keyboard. Select it separately after allowing it."),
                                  $state.driveConsent)
@@ -305,8 +353,10 @@ struct SettingsView: View {
             }
             if let note = state.brainNote { PreferenceHint(note).textSelection(.enabled) }
             PreferenceSwitch(tr("自动启动本机服务", "Start the local service automatically"),
-                             tr("仅向本应用启动的本机服务提供选定的密钥。自行启动的服务需单独配置。",
-                                "Only the local service started by this app receives the selected keys. Other services need their own credentials."),
+                             RaixisAccount.isRaixisOnly(edition: state.edition)
+                                 ? tr("自动启动并管理本机 StarDive 服务。", "Start and manage the local StarDive service automatically.")
+                                 : tr("仅向本应用启动的本机服务提供选定的密钥。自行启动的服务需单独配置。",
+                                      "Only the local service started by this app receives the selected keys. Other services need their own credentials."),
                              $state.autoStartBrain)
         }
     }
@@ -322,7 +372,9 @@ struct SettingsView: View {
         state.providerPickedForMe = false
         state.provider = name
         state.model = ModelChoice.preselectedModel(provider: name, edition: state.edition)
-        if name == Doubao.name && state.defaults.object(forKey: "doubaoLive") == nil { state.doubaoLive = true }
+        if (name == Doubao.name || name == RaixisAccount.providerName) && state.defaults.object(forKey: "doubaoLive") == nil {
+            state.doubaoLive = true
+        }
         syncKeyAccount()
         state.brainSettingsChanged()
     }
@@ -335,87 +387,139 @@ struct SettingsView: View {
         state.startingLocalService ? nil : state.keyIsSaved(keyAccount)
     }
 
-    @ViewBuilder var models: some View {
-        PreferenceGroup(tr("当前模型", "Current model"), icon: "square.stack.3d.up") {
-            HStack(spacing: 13) {
-                SeedMark(size: 33)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(state.usesArk ? tr("锐识 Dive 模型", "Raixis Dive") : state.provider == "Local" ? tr("本地模型", "Local") : state.provider)
-                        .font(.system(size: 16, weight: .semibold))
-                    Text(state.recipientNames.isEmpty ? tr("仅本机处理", "On this Mac") : state.recipientNames)
-                        .font(T.callout).foregroundStyle(P.ink2).lineLimit(2)
-                }
-                Spacer()
-                Picker(tr("选择服务商", "Provider"), selection: Binding(get: { state.provider }, set: selectProvider)) {
-                    ForEach(BrainLaunch.providers(for: state.edition).sorted { $0.vendor == "ark" && $1.vendor != "ark" }, id: \.name) { item in
-                        Text(item.vendor == "ark" ? tr("锐识 Dive 模型", "Raixis Dive") : item.name == "Local" ? tr("本地模型 (Ollama)", "Local (Ollama)") : item.name).tag(item.name)
-                    }
-                }.seedPicker(tr("选择服务商", "Provider"), value: state.usesArk ? tr("锐识 Dive 模型", "Raixis Dive") : state.provider == "Local" ? tr("本地模型 (Ollama)", "Local (Ollama)") : state.provider)
-                    .frame(width: 180)
-            }
-            if let issue = state.seedPlannerIssue {
-                PreferenceHint(issue.full, color: P.hold)
-                Button(tr("恢复默认桌面模型并选择实时音视频", "Restore default planner and select Live A/V")) {
-                    state.restoreSeedPlannerForLive()
-                    keyDraft = KeychainDraft()
-                    keyAccount = Doubao.realtimeKey
-                }.buttonStyle(SeedActionLink())
-                    .disabled(state.listening || state.live || state.current != nil || state.status == .connecting)
-            } else if state.missingSeedVoiceKey {
-                PreferenceHint(tr("缺少 Seed-Realtime 语音密钥", "Missing Seed-Realtime voice key"), color: P.hold)
-            }
-            PreferenceRow(tr("模型 ID", "Model ID")) {
-                TextField(tr("使用默认模型", "Default model"), text: $state.model)
-                    .modifier(SeedField()).frame(width: 326)
-                    .onSubmit { state.brainSettingsChanged() }
-                Button(tr("应用", "Apply")) { state.brainSettingsChanged() }
-            }
-            if state.provider == "Local" {
-                PreferenceRow(tr("服务地址", "Base URL")) {
-                    TextField("http://127.0.0.1:11434/v1", text: $state.localModelBaseURL).font(T.mono)
-                        .modifier(SeedField()).frame(width: 326)
-                        .onSubmit { state.brainSettingsChanged() }
-                    Button(tr("应用", "Apply")) { state.brainSettingsChanged() }
-                }
-                PreferenceHint(tr("留空默认连接本机 Ollama（http://127.0.0.1:11434/v1）。也可填写本机 llama-server、LM Studio 或 vLLM 的 /v1 地址。",
-                                  "Defaults to Ollama at http://127.0.0.1:11434/v1. You can also enter a local llama-server, LM Studio or vLLM /v1 endpoint."))
-            }
-            if state.usesArk {
-                PreferenceHint(tr("默认使用锐识 Dive 模型（coze-2-2-turbo-261215）；自定义火山方舟推理接入点（ep-*）同样可用于规划与豆包连续语音。", "Defaults to Raixis Dive (coze-2-2-turbo-261215); Ark endpoints (ep-*) also support planning and Doubao voice clips."))
-            } else { ModelPicksNote(provider: state.provider, model: state.model) }
+    private func selectOpenSourceMode() {
+        guard state.usesRaixis else { return }
+        if let saved = lastOpenSourceProvider, saved != RaixisAccount.providerName {
+            selectProvider(saved)
+            return
         }
-        PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {
-            PreferenceRow(tr("密钥归属", "Key for")) {
-                Picker(tr("密钥", "Key"), selection: $keyAccount) {
-                    ForEach(BrainLaunch.keyAccounts(for: state.edition), id: \.self) { Text(keyAccountLabel($0)).font(T.mono).tag($0) }
-                }
-                .seedPicker(tr("密钥", "Key"), value: keyAccountLabel(keyAccount), monospaced: keyAccount != Doubao.realtimeKey).frame(width: 242)
-                .onChange(of: keyAccount) { _, _ in keyDraft = KeychainDraft() }
+        if let keyed = RaixisAccount.openSourceProviders(edition: state.edition)
+            .first(where: { $0.keyAccount.map(state.keyIsSaved) ?? false }) {
+            selectProvider(keyed.name)
+            return
+        }
+        selectProvider(Doubao.name)
+    }
+
+    @ViewBuilder var models: some View {
+        if RaixisAccount.isRaixisOnly(edition: state.edition) {
+            PreferenceGroup(tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle") {
+                RaixisSignInCard(state: state)
+                PreferenceHint(tr("StarDive 统一通过星图锐识账号提供视觉规划、中文语音与桌面操作，按锐识积分计费，无需配置 API 密钥。",
+                                  "StarDive uses your Raixis account and credits for vision planning, Chinese voice and desktop actions — no API keys needed."))
             }
-            let saved = savedKeyStatus
-            if saved == nil {
-                PreferenceHint(tr("连接中，密钥待检查", "Connecting, key check pending"))
-            } else if saved == true && !keyDraft.replacing {
-                HStack {
-                    StatusTag(text: tr("已存密钥，未验证", "Key saved, unverified"),color: P.success,symbol: "checkmark")
-                    Spacer()
-                    Button(tr("更换密钥", "Replace")) { keyDraft.beginReplacement() }
+        } else {
+            PreferenceGroup(tr("接入方式", "Connection"), icon: "square.grid.2x2") {
+                SetupSegments(
+                    label: tr("接入方式", "Connection"),
+                    options: [
+                        (true, tr("锐识账号", "Raixis account")),
+                        (false, tr("自有密钥 / 开源方式", "Own key / Open-source")),
+                    ],
+                    selection: Binding(
+                        get: { state.usesRaixis },
+                        set: { useRaixis in
+                            if useRaixis {
+                                selectProvider(RaixisAccount.providerName)
+                            } else {
+                                selectOpenSourceMode()
+                            }
+                        }
+                    )
+                )
+                PreferenceHint(tr("可在锐识账号（按积分计费，免配密钥）与自有 API 密钥 / 本地模型之间随时切换。",
+                                  "Switch freely between your Raixis account (credits, no API key) and your own API keys or local models."))
+            }
+            if state.usesRaixis {
+                PreferenceGroup(tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle") {
+                    RaixisSignInCard(state: state)
+                    PreferenceHint(tr("通过星图锐识账号提供视觉规划、中文语音与桌面操作，无需单独配置 API 密钥。",
+                                      "Uses your Raixis account for vision planning, Chinese voice and desktop actions — no API key needed."))
                 }
             } else {
-                HStack(spacing: 9) {
-                    SecureField(tr("粘贴密钥", "Paste an API key"), text: $keyDraft.value).modifier(SeedField())
-                    Button(tr("保存", "Save")) {
-                        if keyDraft.save(using: { KeychainStore.save($0, account: keyAccount) }) { state.keySaved(account: keyAccount) }
-                    }.buttonStyle(SeedPrimaryButton()).disabled(!keyDraft.canSave)
+                PreferenceGroup(tr("当前模型", "Current model"), icon: "square.stack.3d.up") {
+                    HStack(spacing: 13) {
+                        SeedMark(size: 33)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(currentProviderLabel)
+                                .font(.system(size: 16, weight: .semibold))
+                            Text(state.recipientNames.isEmpty ? tr("仅本机处理", "On this Mac") : state.recipientNames)
+                                .font(T.callout).foregroundStyle(P.ink2).lineLimit(2)
+                        }
+                        Spacer()
+                        Picker(tr("选择服务商", "Provider"), selection: Binding(get: { state.provider }, set: selectProvider)) {
+                            ForEach(RaixisAccount.openSourceProviders(edition: state.edition), id: \.name) { item in
+                                Text(providerPickerLabel(item)).tag(item.name)
+                            }
+                        }.seedPicker(tr("选择服务商", "Provider"),
+                                     value: state.provider == "Local" ? tr("本地模型 (Ollama)", "Local (Ollama)") : currentProviderLabel)
+                            .frame(width: 196)
+                    }
+                    if let issue = state.seedPlannerIssue {
+                        PreferenceHint(issue.full, color: P.hold)
+                        Button(tr("恢复默认桌面模型并选择实时音视频", "Restore default planner and select Live A/V")) {
+                            state.restoreSeedPlannerForLive()
+                            keyDraft = KeychainDraft()
+                            keyAccount = Doubao.realtimeKey
+                        }.buttonStyle(SeedActionLink())
+                            .disabled(state.listening || state.live || state.current != nil || state.status == .connecting)
+                    } else if state.missingSeedVoiceKey {
+                        PreferenceHint(tr("缺少 Seed-Realtime 语音密钥", "Missing Seed-Realtime voice key"), color: P.hold)
+                    }
+                    PreferenceRow(tr("模型 ID", "Model ID")) {
+                        TextField(tr("使用默认模型", "Default model"), text: $state.model)
+                            .modifier(SeedField()).frame(width: 326)
+                            .onSubmit { state.brainSettingsChanged() }
+                        Button(tr("应用", "Apply")) { state.brainSettingsChanged() }
+                    }
+                    if state.provider == "Local" {
+                        PreferenceRow(tr("服务地址", "Base URL")) {
+                            TextField("http://127.0.0.1:11434/v1", text: $state.localModelBaseURL).font(T.mono)
+                                .modifier(SeedField()).frame(width: 326)
+                                .onSubmit { state.brainSettingsChanged() }
+                            Button(tr("应用", "Apply")) { state.brainSettingsChanged() }
+                        }
+                        PreferenceHint(tr("留空默认连接本机 Ollama（http://127.0.0.1:11434/v1）。也可填写本机 llama-server、LM Studio 或 vLLM 的 /v1 地址。",
+                                          "Defaults to Ollama at http://127.0.0.1:11434/v1. You can also enter a local llama-server, LM Studio or vLLM /v1 endpoint."))
+                    }
+                    if state.usesArk {
+                        PreferenceHint(tr("默认使用锐识 Dive 模型（coze-2-2-turbo-261215）；自定义火山方舟推理接入点（ep-*）同样可用于规划与豆包连续语音。", "Defaults to Raixis Dive (coze-2-2-turbo-261215); Ark endpoints (ep-*) also support planning and Doubao voice clips."))
+                    } else { ModelPicksNote(provider: state.provider, model: state.model) }
+                }
+                PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {
+                    PreferenceRow(tr("密钥归属", "Key for")) {
+                        Picker(tr("密钥", "Key"), selection: $keyAccount) {
+                            ForEach(BrainLaunch.keyAccounts(for: state.edition), id: \.self) { Text(keyAccountLabel($0)).font(T.mono).tag($0) }
+                        }
+                        .seedPicker(tr("密钥", "Key"), value: keyAccountLabel(keyAccount), monospaced: keyAccount != Doubao.realtimeKey).frame(width: 242)
+                        .onChange(of: keyAccount) { _, _ in keyDraft = KeychainDraft() }
+                    }
+                    let saved = savedKeyStatus
+                    if saved == nil {
+                        PreferenceHint(tr("连接中，密钥待检查", "Connecting, key check pending"))
+                    } else if saved == true && !keyDraft.replacing {
+                        HStack {
+                            StatusTag(text: tr("已存密钥，未验证", "Key saved, unverified"),color: P.success,symbol: "checkmark")
+                            Spacer()
+                            Button(tr("更换密钥", "Replace")) { keyDraft.beginReplacement() }
+                        }
+                    } else {
+                        HStack(spacing: 9) {
+                            SecureField(tr("粘贴密钥", "Paste an API key"), text: $keyDraft.value).modifier(SeedField())
+                            Button(tr("保存", "Save")) {
+                                if keyDraft.save(using: { KeychainStore.save($0, account: keyAccount) }) { state.keySaved(account: keyAccount) }
+                            }.buttonStyle(SeedPrimaryButton()).disabled(!keyDraft.canSave)
+                        }
+                    }
+                    if keyDraft.saveFailed { PreferenceHint(tr("保存失败，请重试。", "Could not save the key. Try again."), color: P.danger) }
+                    if keyAccount == Doubao.key { ArkKeyHelp() }
+                    PreferenceHint(tr("更换模型或密钥会重启本机服务。密钥不写入项目文件，外接服务不会从本应用取得密钥。",
+                                      "Changing the model or key restarts the local service. Keys stay out of project files and are never sent to an external service process."))
+                }
+                if state.edition.supportsChatGPTPlan {
+                    PreferenceGroup(tr("订阅账号", "Account"), icon: "person.crop.circle") { ChatGPTPlanRow(state: state) }
                 }
             }
-            if keyDraft.saveFailed { PreferenceHint(tr("保存失败，请重试。", "Could not save the key. Try again."), color: P.danger) }
-            if keyAccount == Doubao.key { ArkKeyHelp() }
-            PreferenceHint(tr("更换模型或密钥会重启本机服务。密钥不写入项目文件，外接服务不会从本应用取得密钥。",
-                              "Changing the model or key restarts the local service. Keys stay out of project files and are never sent to an external service process."))
-        }
-        if state.edition.supportsChatGPTPlan {
-            PreferenceGroup(tr("订阅账号", "Account"), icon: "person.crop.circle") { ChatGPTPlanRow(state: state) }
         }
     }
 }

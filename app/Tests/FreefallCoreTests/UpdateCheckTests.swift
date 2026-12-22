@@ -72,8 +72,12 @@ import Testing
         guard case .available(let o) = UpdateCheck.parse(Self.json("available"), current: "0.2.0") else {
             Issue.record("expected available"); return
         }
-        #expect(o.version == "0.3.0" && o.tag == "v0.3.0" && o.asset.size == 123 && o.asset.teamID == nil)
+        #expect(o.version == "0.3.0" && o.tag == "v0.3.0" && o.asset.size == 123 && o.asset.teamID == nil && o.source == nil)
         #expect(o.releasesURL?.absoluteString == "https://github.com/o/freefall/releases")
+        guard case .available(let oss) = UpdateCheck.parse(Self.json("available", extra: #","source":"starixs-oss""#), current: "0.2.0") else {
+            Issue.record("expected available with source"); return
+        }
+        #expect(oss.source == "starixs-oss")
         let d = UpdateCheck.parse(Self.json("downloaded", path: "/p/Updates/StarDive-macOS.dmg"), current: "0.2.0")
         guard case .downloaded(let o2) = d else { Issue.record("expected downloaded"); return }
         #expect(o2.path == "/p/Updates/StarDive-macOS.dmg")
@@ -163,5 +167,38 @@ import Testing
     @Test func runnerTimesOut() {
         let r = UpdateCheck.Runner(executable: "/bin/sleep", prefix: [], environment: [:])
         #expect(r.run(["5"], timeout: 0.3) == nil)
+    }
+
+    @Test func hotfixVersionComparisonParsingAndArguments() {
+        typealias PV = UpdateCheck.PatchVersion
+        #expect(PV("0.0.12.1")! > PV("0.0.12")!)
+        #expect(PV("0.0.12.10")! > PV("0.0.12.2")!)
+        #expect(PV("0.0.13")! > PV("0.0.12.99")!)
+        #expect(UpdateCheck.isNewerPatch("0.0.12.1", than: "0.0.12"))
+        #expect(!UpdateCheck.isNewerPatch("0.0.12.1", than: "0.0.12.1"))
+        #expect(PV("0.0.12.01") == nil && PV("1.2.3.4.5") == nil)
+
+        let avail = Self.json("available", version: "0.2.0.1", extra: #","kind":"brain_patch","source":"starixs-oss""#)
+        guard case .available(let offer) = UpdateCheck.parse(avail, current: "0.2.0") else {
+            Issue.record("expected hotfix available"); return
+        }
+        #expect(offer.isHotfix && offer.version == "0.2.0.1" && offer.source == "starixs-oss")
+
+        let applied = Self.json("applied", version: "0.2.0.1",
+                                extra: #","kind":"brain_patch","patch_dir":"/tmp/patches/versions/0.2.0.1""#)
+        guard case .applied(let appOffer) = UpdateCheck.parse(applied, current: "0.2.0") else {
+            Issue.record("expected applied"); return
+        }
+        #expect(appOffer.isHotfix && appOffer.path == "/tmp/patches/versions/0.2.0.1")
+
+        // A full installer may never carry a 4-part hotfix version.
+        let badInstaller = Self.json("available", version: "0.2.0.1", extra: #","kind":"installer""#)
+        #expect(UpdateCheck.parse(badInstaller, current: "0.2.0") == .failed(UpdateCheck.unreadable, releases: URL(string: "https://github.com/o/freefall/releases")))
+
+        #expect(UpdateCheck.checkWithHotfixArguments(current: "0.2.0", shellVersion: "0.2.0", patchRoot: "/p")
+            == ["-m", "freefall.cli", "update", "check", "--json", "--current", "0.2.0", "--platform", "macos-arm64",
+                "--include-hotfix", "--shell-version", "0.2.0", "--patch-root", "/p"])
+        #expect(UpdateCheck.applyHotfixArguments(current: "0.2.0", shellVersion: "0.2.0", patchRoot: "/p").contains("apply-hotfix"))
+        #expect(UpdateCheck.hotfixHealthArguments(ok: false, patchRoot: "/p").contains("--failed"))
     }
 }

@@ -13,18 +13,18 @@
 #   FREEFALL_SIGN_ID          "Developer ID Application: Name (TEAMID)", in the login keychain
 #   FREEFALL_NOTARY_PROFILE   notarytool keychain profile (xcrun notarytool store-credentials NAME)
 #     or FREEFALL_NOTARY_KEY + FREEFALL_NOTARY_KEY_ID + FREEFALL_NOTARY_ISSUER (App Store Connect API key)
-#   STARDIVE_EDITION          official (default for release DMG) or opensource (full upstream providers)
 #
-# Without FREEFALL_SIGN_ID the app and DMG are ad-hoc signed and notarization is
-# skipped (said clearly at the end). With FREEFALL_SIGN_ID and only part of the
-# notary key set, the build stops. Output: dist/StarDive.dmg, dist/SHA256SUMS.
+# All packaged builds use Raixis account sign-in and Raixis credits only.
+# Without FREEFALL_SIGN_ID the app and DMG are ad-hoc signed and
+# notarization is skipped (said clearly at the end). With FREEFALL_SIGN_ID and
+# only part of the notary key set, the build stops. Output: dist/StarDive.dmg,
+# dist/SHA256SUMS.
 # Intermediate files: build/dmg/ (FREEFALL_DMG_WORK to move it).
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="${FREEFALL_DMG_WORK:-$ROOT/build/dmg}"
 DIST="${FREEFALL_DMG_DIST:-$ROOT/dist}"
 DMG="$DIST/StarDive.dmg"
-EDITION="${STARDIVE_EDITION:-official}"
 CHECK=0
 for arg in "$@"; do
   case "$arg" in
@@ -40,10 +40,6 @@ START=$(date +%s)
 
 [ "$(uname -s)" = Darwin ] || fail "the DMG is built on macOS"
 [ "$(uname -m)" = arm64 ] || fail "the bundled runtime is Apple silicon only for now; build on an Apple silicon Mac"
-case "$EDITION" in
-  official|opensource) ;;
-  *) fail "STARDIVE_EDITION must be official or opensource, not $EDITION" ;;
-esac
 command -v swift >/dev/null 2>&1 || fail "Swift is missing on this build machine: xcode-select --install"
 
 pick_python() {
@@ -66,9 +62,10 @@ step "Release plan: $MODE ($WHY)"
 [ "$MODE" != error ] || fail "$WHY"
 
 # ---------------------------------------------------------------- app
-step "StarDive.app (release build, edition=$EDITION)"
+step "StarDive.app (release build)"
 # Never a local identity in a DMG for other Macs: ad hoc, or FREEFALL_SIGN_ID.
-STARDIVE_EDITION="$EDITION" FREEFALL_CONFIG=release FREEFALL_SIGNING=adhoc FREEFALL_LOCAL_SIGN=0 "$ROOT/app/scripts/bundle.sh"
+# DMG ships only StarDive.app (skip FixtureApp and stardive-client compilation).
+FREEFALL_BUNDLE_APP_ONLY="${FREEFALL_BUNDLE_APP_ONLY:-1}" FREEFALL_CONFIG=release FREEFALL_SIGNING=adhoc FREEFALL_LOCAL_SIGN=0 "$ROOT/app/scripts/bundle.sh"
 mkdir -p "$WORK" "$DIST"
 : > "$WORK/.metadata_never_index"
 STAGE="$WORK/stage"
@@ -101,7 +98,8 @@ notarize() (  # file
   xcrun notarytool submit "$1" $NOTARY_ARGS --wait --timeout 30m
 )
 
-if [ "$MODE" = notarize ]; then
+DOUBLE_NOTARIZE="${FREEFALL_DOUBLE_NOTARIZE:-0}"
+if [ "$MODE" = notarize ] && [ "$DOUBLE_NOTARIZE" = 1 ]; then
   step "Notarize and staple the app"
   ZIP="$WORK/StarDive-notarize.zip"
   rm -f "$ZIP"
@@ -112,19 +110,21 @@ if [ "$MODE" = notarize ]; then
 fi
 
 # ---------------------------------------------------------------- dmg
-step "StarDive.dmg"
+# UDZO (zlib) cuts DMG packing from ~3 min (ULMO/LZMA over 228 MiB ONNX) to ~20 s.
+DMG_FORMAT="${FREEFALL_DMG_FORMAT:-UDZO}"
+step "StarDive.dmg ($DMG_FORMAT)"
 ROOTDIR="$WORK/dmgroot"
 rm -rf "$ROOTDIR" "$DMG"
 mkdir -p "$ROOTDIR"
 ditto "$APP" "$ROOTDIR/StarDive.app"
 ln -s /Applications "$ROOTDIR/Applications"
-hdiutil create -quiet -volname StarDive -srcfolder "$ROOTDIR" -fs APFS -format ULMO -ov "$DMG"
+hdiutil create -quiet -volname StarDive -srcfolder "$ROOTDIR" -fs APFS -format "$DMG_FORMAT" -ov "$DMG"
 rm -rf "$ROOTDIR" "$STAGE"
 if [ -n "$IDENTITY" ]; then
   codesign --force --timestamp --sign "$IDENTITY" "$DMG"
 fi
 if [ "$MODE" = notarize ]; then
-  step "Notarize and staple the DMG"
+  step "Notarize and staple the DMG (covers StarDive.app inside)"
   notarize "$DMG"
   xcrun stapler staple "$DMG"
   xcrun stapler validate "$DMG"
@@ -150,5 +150,5 @@ case "$MODE" in
 esac
 echo "    Check it: scripts/check_dmg.sh $DMG"
 if [ "$CHECK" = 1 ]; then
-  "$ROOT/scripts/check_dmg.sh" --expected-edition "$EDITION" "$DMG"
+  "$ROOT/scripts/check_dmg.sh" "$DMG"
 fi

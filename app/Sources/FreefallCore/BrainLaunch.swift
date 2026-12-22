@@ -72,6 +72,8 @@ public enum BrainLaunch {
                  defaultModel: "qwen3-vl:4b-instruct", keyHint: "Runs on this Mac with Ollama, no key needed"),
         Provider(name: ChatGPTPlan.providerName, vendor: "chatgpt", keyAccount: nil,
                  defaultModel: "default", keyHint: "Uses your own Codex CLI (codex login), no API key"),
+        Provider(name: RaixisAccount.providerName, vendor: "raixis", keyAccount: nil,
+                 defaultModel: RaixisAccount.defaultModel, keyHint: "Sign in with your Raixis account (raixis.com)"),
         Provider(name: "Demo", vendor: "fake", keyAccount: nil,
                  defaultModel: "demo", keyHint: "A scripted model for a first look: no key, no network"),
     ]
@@ -83,11 +85,13 @@ public enum BrainLaunch {
     }
 
     /// Every Keychain account the app can store (Settings > Models > API keys).
-    public static var keyAccounts: [String] { providers.compactMap(\.keyAccount) + [Doubao.realtimeKey] }
+    public static let jevKey = "TYPESAFE_API_KEY"
+    public static var keyAccounts: [String] { providers.compactMap(\.keyAccount) + [Doubao.realtimeKey, jevKey] }
 
     /// Keychain accounts exposed in Settings > Models > API keys for `edition`.
     public static func keyAccounts(for edition: AppEdition) -> [String] {
-        providers(for: edition).compactMap(\.keyAccount) + [Doubao.realtimeKey]
+        if RaixisAccount.isRaixisOnly(edition: edition) { return [] }
+        return providers(for: edition).compactMap(\.keyAccount) + [Doubao.realtimeKey, jevKey]
     }
 
     /// The accounts handed to the brain the app starts: the selected
@@ -98,6 +102,7 @@ public enum BrainLaunch {
     public static func brainKeyAccounts(provider name: String, liveProvider: String,
                                         edition: AppEdition = .openSource) -> [String] {
         let selected = provider(named: name, edition: edition)
+        if selected.vendor == "raixis" { return [] }
         if selected.vendor == "bailian" { return [Bailian.key] }
         if selected.vendor == "ark", liveProvider == LiveProviders.seedRealtime { return [Doubao.key, Doubao.realtimeKey] }
         if selected.vendor == "ark", LiveProviders.isDoubao(liveProvider) { return [Doubao.key] }
@@ -120,7 +125,12 @@ public enum BrainLaunch {
     /// and every Keychain account name, in any case (public #1220).
     static func isInheritedAPIKeyEnv(_ name: String) -> Bool {
         let upper = name.uppercased()
-        return upper.hasSuffix("_API_KEY") || keyAccounts.contains(upper)
+        return upper.hasSuffix("_API_KEY")
+            || keyAccounts.contains(upper)
+            || upper == "RAIXIS_ACCESS_TOKEN"
+            || upper == "FREEFALL_RAIXIS_TEST"
+            || upper.hasPrefix("STARDIVE_RAIXIS_")
+            || upper.hasPrefix("SEEDDIVE_RAIXIS_")
     }
 
     /// Environment for the brain the app starts: the app's own environment
@@ -137,18 +147,19 @@ public enum BrainLaunch {
                                         extraEnv: [String: String] = [:]) -> [String: String] {
         var env = base.filter { !isInheritedAPIKeyEnv($0.key) }
         env.removeValue(forKey: ownerTokenEnv)  // only the token made for this launch
-        if providerSpec.hasPrefix("bailian:") || providerSpec.hasPrefix("ark:") {
+        if providerSpec.hasPrefix("bailian:") || providerSpec.hasPrefix("ark:") || providerSpec.hasPrefix("raixis:") {
             let allowed = ["HOME", "PATH", "SHELL", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"]
             env = env.filter { allowed.contains($0.key) }
             if providerSpec.hasPrefix("bailian:") { env["FREEFALL_BAILIAN_PLATFORM"] = "qianwen" }
         }
-        let given = keys.filter { !$0.value.isEmpty }
+        let given = providerSpec.hasPrefix("raixis:") ? [:] : keys.filter { !$0.value.isEmpty }
         for (k, v) in given { env[k] = v }
         for (k, v) in extraEnv where !v.isEmpty && !isInheritedAPIKeyEnv(k) && k != ownerTokenEnv {
             env[k] = v
         }
         if let ownerToken { env[ownerTokenEnv] = ownerToken }
         env["FREEFALL_APP_KEYS"] = given.keys.sorted().joined(separator: ",")
+        if RaixisAccount.testGateway { env["FREEFALL_RAIXIS_TEST"] = "1" }
         env["FREEFALL_EXIT_WITH_APP"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
         return env
@@ -395,6 +406,12 @@ public enum BrainLaunch {
     public static func bundledPython(bundlePath: String) -> String {
         bundlePath + "/" + bundledBrainDir + "/python/bin/python3"
     }
+    /// Stdlib-only bootstrapper shipped next to the bundled Python so verified
+    /// brain hotfixes load from the user's private folder without mutating the
+    /// signed `.app` bundle.
+    public static func bundledBoot(bundlePath: String) -> String {
+        bundlePath + "/" + bundledBrainDir + "/boot.py"
+    }
 
     /// Flags for the bundled interpreter: -I isolates it from the user's
     /// Python (no PYTHON* variables, user site-packages or current folder on
@@ -469,28 +486,38 @@ public enum BrainLaunch {
     /// service wins over the app's default (public #1276).
     public static func command(install: Install?, bundlePath: String, uvCandidates: [String],
                                host: String, port: Int, providerSpec: String, extraArguments: [String] = [],
-                               exists: (String) -> Bool) throws -> Command {
+                               patchRoot: String? = nil, exists: (String) -> Bool) throws -> Command {
         let serve = ["-m", "freefall.cli", "serve", "--host", host, "--port", String(port), "--app-provider", providerSpec]
             + extraArguments
         return try pythonCommand(serve, install: install, bundlePath: bundlePath, uvCandidates: uvCandidates,
-                                 exists: exists)
+                                 useBoot: true, patchRoot: patchRoot, exists: exists)
     }
 
     /// Any `stardive-client` subcommand (Settings > Voice runs `speech-model`), with the
     /// same Python as the brain: the one bundled in the app first.
     public static func tool(install: Install?, bundlePath: String, uvCandidates: [String], arguments: [String],
-                            exists: (String) -> Bool) throws -> Command {
+                            patchRoot: String? = nil, exists: (String) -> Bool) throws -> Command {
         try pythonCommand(["-m", "freefall.cli"] + arguments, install: install, bundlePath: bundlePath,
-                          uvCandidates: uvCandidates, exists: exists)
+                          uvCandidates: uvCandidates, useBoot: true, patchRoot: patchRoot, exists: exists)
     }
 
     /// The same interpreter search for any `python ARGS` (the updater runs
-    /// `-m freefall.cli update ...` with it).
+    /// `-m freefall.cli update ...` with `useBoot: false` so it always uses the
+    /// immutable bundled interpreter).
     public static func pythonCommand(_ pythonArguments: [String], install: Install?, bundlePath: String,
-                                     uvCandidates: [String], exists: (String) -> Bool) throws -> Command {
+                                     uvCandidates: [String], useBoot: Bool = true, patchRoot: String? = nil,
+                                     exists: (String) -> Bool) throws -> Command {
         let cli = pythonArguments
         let bundled = bundledPython(bundlePath: bundlePath)
         if exists(bundled) {
+            let boot = bundledBoot(bundlePath: bundlePath)
+            if useBoot && exists(boot) {
+                var bootArgs = [boot]
+                if let patchRoot, !patchRoot.isEmpty {
+                    bootArgs += ["--patch-root", patchRoot]
+                }
+                return Command(executable: bundled, arguments: bundledFlags + bootArgs + cli, bundled: true)
+            }
             return Command(executable: bundled, arguments: bundledFlags + cli, bundled: true)
         }
         let nearRoot = rootNextTo(bundlePath: bundlePath)

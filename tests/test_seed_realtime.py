@@ -96,6 +96,29 @@ def test_handshake_and_stop(peer):
     asyncio.run(run())
 
 
+def test_active_turn_filters_short_noise_but_keeps_the_start_of_speech(peer):
+    async def run():
+        b = backend()
+        b.require_user_turns()
+        peer.push("session.created")
+        await b.connect("", [])
+        b._events({"type": seed._ASR + "completed", "transcript": "打开应用"})
+        b._events({"type": "response.created", "response_id": "one"})
+        quiet = bytes(960)
+        tap = struct.pack("<480h", *([7000, -7000] * 240))
+        voice = [struct.pack("<480h", *([k, -k] * 240)) for k in range(500, 1300, 100)]
+        chunks = [tap, tap, quiet, quiet, quiet, quiet, quiet] + voice + [quiet] * 9
+        for chunk in chunks:
+            await b.send_audio(chunk, 24000)
+        sent = [base64.b64decode(m["audio"]) for m in peer.sent if m["type"] == "input_audio_buffer.append"]
+        assert len(sent) == len(chunks)
+        assert [p for p in sent if any(p)] == [seed.resample_pcm16(p, 24000, 16000) for p in voice]
+        peer.push("session.closed")
+        await b.close()
+
+    asyncio.run(run())
+
+
 def test_media_and_pacing(peer, monkeypatch):
     async def run():
         b = backend()
@@ -525,5 +548,51 @@ def test_post_takeover_transcript_can_begin_with_a_delta(peer):
             if event.kind == "tool_call":
                 calls.append(event.call_id)
         assert calls == ["fresh"]
+
+    asyncio.run(run())
+
+
+def test_speech_onset_drains_ambient_noise_after_protection_ends(peer):
+    async def run():
+        b = backend()
+        b.require_user_turns()
+        peer.push("session.created")
+        await b.connect("", [])
+        b._events({"type": seed._ASR + "completed", "transcript": "开始"})
+        b._events({"type": "response.created", "response_id": "one"})
+        # Non-zero low-level ambient mic floor (-65 dBFS) fills the 5-packet onset buffer.
+        ambient = struct.pack("<480h", *([15, -15] * 240))
+        for _ in range(6):
+            await b.send_audio(ambient, 24000)
+        assert len(b._onset.pending) == 5
+        # Once generation finishes and playback is idle, ambient noise must not keep a 100 ms queue.
+        b._events({"type": "response.done", "response_id": "one"})
+        speech = struct.pack("<480h", *([3000, -3000] * 240))
+        await b.send_audio(speech, 24000)
+        assert not b._onset.pending
+        last_sent = base64.b64decode(peer.sent[-1]["audio"])
+        assert last_sent == seed.resample_pcm16(speech, 24000, 16000)
+        peer.push("session.closed")
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_early_audio_deltas_above_64_do_not_crash_before_asr_completed(peer):
+    async def run():
+        b = backend()
+        b.require_user_turns()
+        peer.push("session.created")
+        await b.connect("", [])
+        peer.push(ASR + "started")
+        peer.push("response.created", response_id="early")
+        for _ in range(80):
+            peer.push("response.output_audio.delta", response_id="early", delta="AAE=")
+        peer.push(ASR + "completed", transcript="继续")
+        peer.push("response.done", response_id="early")
+        peer.push("session.closed")
+        events = [e async for e in b.events()]
+        assert not any(e.kind == "error" for e in events)
+        assert sum(e.kind == "audio_out" for e in events) == 80
 
     asyncio.run(run())

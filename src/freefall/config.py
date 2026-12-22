@@ -24,15 +24,18 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 ARK_SEED = "ark:coze-2-2-turbo-261215"
+RAIXIS_TEST = os.environ.get("FREEFALL_RAIXIS_TEST") == "1"
+RAIXIS_API = "https://test-api.raixis.com" if RAIXIS_TEST else "https://api.raixis.com"
+RAIXIS_SEED = "raixis:doubao-seed-2-2-turbo"
 SEED_REALTIME = "seed-realtime:1.3.0.0"
 
 
 def is_ark_live_spec(spec: str) -> bool:
-    """True for Doubao Seed / Coze models and Volcengine Ark endpoints (`ep-*`) that use Ark Responses voice clips."""
+    """True for Doubao Seed / Coze models and Volcengine Ark / Raixis endpoints (`ep-*`) using Responses voice clips."""
     vendor, model = split_spec(spec)
-    if vendor != "ark" or not model:
+    if vendor not in ("ark", "raixis") or not model:
         return False
-    return spec == ARK_SEED or model.startswith(("coze-", "doubao-seed-", "ep-"))
+    return spec in (ARK_SEED, RAIXIS_SEED) or model.startswith(("coze-", "doubao-seed-", "ep-"))
 
 
 def bailian_host(workspace: str) -> str:
@@ -72,6 +75,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "openrouter": "https://openrouter.ai/api/v1",
     "ark": "https://ark.cn-beijing.volces.com/api/v3",
+    "raixis": RAIXIS_API + "/api/seeddive/v1",
     "deepseek": "https://api.deepseek.com",
     "vercel": "https://ai-gateway.vercel.sh/v1",
     "ollama": "http://localhost:11434/v1",
@@ -140,6 +144,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "data_dir",
         "runs_dir",
         "log_sessions",
+        "seed_trace",
         # Which display is captured, and the frame guard's allowed box.
         "display",
         "pointer_guard_box",
@@ -211,8 +216,8 @@ DRIVE_MAX_TURNS = 10
 
 @dataclass
 class Config:
-    provider: str = "openrouter:anthropic/claude-haiku-5.5"  # model_picks.json best overall
-    decider: str = "openai:gpt-6-luna"
+    provider: str = RAIXIS_SEED
+    decider: str = f"structured:{RAIXIS_SEED}"
     dry_run: bool = True
 
     # capture
@@ -278,7 +283,7 @@ class Config:
     dexter_allow_cleartext: bool = False
 
     # voice
-    stt: str = "openai:gpt-4o-mini-transcribe"  # "whisper-local" keeps the audio on this Mac
+    stt: str = RAIXIS_SEED  # or local on-device sensevoice:small / whisper-local
     # Spoken language as an ISO 639-1 code ("es", "fr", "pt-BR" -> "pt"); ""
     # = detect. Sent to the transcription call and named in the planner prompt.
     stt_language: str = ""
@@ -290,8 +295,8 @@ class Config:
     stt_early: str = "auto"
 
     # live mode (README: Live mode)
-    live_provider: str = "gemini-live:gemini-live-1"
-    grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
+    live_provider: str = RAIXIS_SEED
+    grounder: str = RAIXIS_SEED  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
@@ -312,8 +317,10 @@ class Config:
     reasoning_effort: str = ""
 
     # storage
+    seed_trace: bool = False  # Dedicated content-free Seed trace. Independent of raw session logs.
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
+    seed_trace: bool = False  # Independent of raw session logs.
     data_dir: str = str(Path.home() / ".stardive")
     # Per-app notes (data_dir/app-notes.json, `stardive notes`): sent to the
     # model only for the app they are written for. False: never sent. A
@@ -359,6 +366,14 @@ class Config:
         return None
 
     def base_url(self, vendor: str) -> str:
+        if vendor == "raixis":
+            from . import raixis_auth
+
+            url = self.base_url_unchecked(vendor)
+            try:
+                return raixis_auth.validate_base_url(url, label="base URL for 'raixis'")
+            except raixis_auth.RaixisAuthError as exc:
+                raise ValueError(str(exc)) from None
         url = self.base_url_unchecked(vendor)
         if url:
             check_base_url(vendor, url)
@@ -372,6 +387,32 @@ class Config:
             return f"https://{self.qwen_host()}/compatible-mode/v1"
         if vendor == "ark" and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
             return DEFAULT_BASE_URLS["ark"]
+        if (
+            vendor == "deepseek"
+            and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
+            and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
+        ):
+            return DEFAULT_BASE_URLS["deepseek"]
+        if vendor == "raixis":
+            if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+                return DEFAULT_BASE_URLS["raixis"]
+            env = (os.environ.get("FREEFALL_RAIXIS_BASE_URL") or "").strip()
+            if env:
+                return env.rstrip("/")
+            api_env_name = "STARDIVE_RAIXIS_API_BASE"
+            api_env = (os.environ.get("STARDIVE_RAIXIS_API_BASE") or "").strip().rstrip("/")
+            if not api_env:
+                api_env_name = "SEEDDIVE_RAIXIS_API_BASE"
+                api_env = (os.environ.get("SEEDDIVE_RAIXIS_API_BASE") or "").strip().rstrip("/")
+            if api_env:
+                try:
+                    parts = urlsplit(api_env)
+                except ValueError:
+                    return api_env
+                if parts.query or parts.fragment:
+                    raise ValueError(f"{api_env_name} must not contain a query string or fragment")
+                return f"{api_env}/api/seeddive/v1"
+            return (self.base_urls.get("raixis") or "").rstrip("/")
         env = os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL")
         return (env or self.base_urls.get(vendor) or "").rstrip("/")
 
