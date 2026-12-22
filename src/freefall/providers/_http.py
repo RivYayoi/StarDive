@@ -7,9 +7,10 @@ import json
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 from urllib.request import getproxies
 
+import anyio
 import httpx
 
 from ..config import _is_loopback
@@ -95,7 +96,7 @@ class _PooledClient:
             yield pool.http
         finally:
             pool.users -= 1
-            if pool is not self._pool and not pool.users:
+            if pool is not self._pool and not pool.users and not pool.http.is_closed:
                 _retire(pool.http)
 
     async def get(self, url: str, **kwargs: Any) -> httpx.Response:
@@ -109,8 +110,32 @@ class _PooledClient:
     @asynccontextmanager
     async def stream(self, method: str, url: str, **kwargs: Any) -> AsyncIterator[httpx.Response]:
         # Keep the lease through the last event, including cancellation.
-        async with self._borrow() as c, c.stream(method, url, **kwargs) as response:
-            yield response
+        async with self._borrow() as c:
+            owner = self._pool
+            response = None
+            cancelled = None
+            try:
+                async with c.stream(method, url, **kwargs) as response:
+                    try:
+                        yield response
+                    except asyncio.CancelledError as exc:
+                        cancelled = exc
+                        raise
+            except asyncio.CancelledError as exc:
+                # An ordinary cancellation propagated after a successful close.
+                if response is None or exc is cancelled:
+                    raise
+                # An interrupted close can leave an unfinished request in the pool.
+                # Never drop a replacement pool or interrupt another active request.
+                if owner is self._pool:
+                    self._pool = None
+                if owner is not None and owner.users == 1:
+                    with suppress(Exception, asyncio.CancelledError):
+                        async with asyncio.timeout(0):
+                            await c.aclose()
+                if cancelled is not None:
+                    raise cancelled from None
+                raise
 
     async def aclose(self) -> None:
         pool, self._pool = self._pool, None
@@ -147,6 +172,24 @@ async def aclose_all() -> None:
         await asyncio.gather(*(asyncio.shield(task) for task in closing))
 
 
+async def _http_error_text(
+    resp: httpx.Response,
+    limit: int = 400,
+    *,
+    map_http_error: Callable[[httpx.Response], ProviderError | None] | None = None,
+) -> str:
+    """Keep a refusal even if the server disconnects while sending the explanation."""
+    try:
+        body = await resp.aread()
+    except httpx.RequestError:
+        if resp.status_code not in (401, 402, 403):
+            raise
+        return "error details unavailable"
+    if map_http_error and (mapped := map_http_error(resp)) is not None:
+        raise mapped
+    return _safe_error_text(body, limit)
+
+
 def _safe_error_text(body: bytes, limit: int = 400) -> str:
     """Error message only, with credentials scrubbed. Drops account ids and
     other echoed fields; keeps the error code when the body has one."""
@@ -169,6 +212,69 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
         pass
     # Scrub before cutting, so a key is never left half-visible at the limit.
     return redact_provider_text(text)[:limit]
+
+
+async def _finish_buffered_reply(resp: httpx.Response, lines: AsyncIterator[str], *, response: bool = False) -> None:
+    """Let a buffered HTTP/1.1 end marker return a completed reply to its pool."""
+    if resp.is_closed:
+        return
+    if response and (
+        resp.http_version != "HTTP/1.1"
+        or any(option.lower() == "close" for option in resp.headers.get_list("connection", split_commas=True))
+    ):
+        return
+    try:
+        url = resp.url
+    except RuntimeError:  # No request associated with this response.
+        return
+    if url.scheme != "https" or _is_loopback(url.host):
+        return
+
+    async def finish():
+        def stop_reading():
+            # HTTPX sets is_closed before transport cleanup finishes.
+            if not resp.is_closed:
+                reading.cancel()
+
+        # Give buffered EOF one turn. Respect httpcore's cancellation shields
+        # if a reset has already started closing the connection.
+        with anyio.CancelScope() as reading:
+            asyncio.get_running_loop().call_soon(stop_reading)
+            try:
+                # The empty separator may span several HTTP chunks.
+                # Responses can send one optional [DONE] after response.completed.
+                allow_done = response
+                for _ in range(4 if response else 2):
+                    line = await anext(lines, None)
+                    if allow_done and line and line.startswith("data:") and line[5:].strip() == "[DONE]":
+                        allow_done = False
+                    elif line != "":
+                        break
+            except Exception:
+                if resp.is_closed:  # A close error, not a read past [DONE].
+                    raise
+        if not response:
+            await resp.aclose()
+
+    if response:
+        # Keep the adapter's existing cancellation path. Never shield a stalled
+        # transport close, or leave a background reader behind after Stop.
+        await finish()
+        return
+
+    # Cancelling the caller must not leave an unfinished close in the pool.
+    tail = asyncio.create_task(finish())
+    cancelled = None
+    while not tail.done():
+        try:
+            await asyncio.wait([tail])
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+    if cancelled is not None:
+        if not tail.cancelled():
+            tail.exception()
+        raise cancelled
+    tail.result()
 
 
 async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
@@ -216,10 +322,10 @@ async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
         yield "".join(buffer)
 
 
-async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
+async def _sse_data(resp: httpx.Response, lines: AsyncIterator[str], *, responses: bool) -> AsyncIterator[str | None]:
     """Mark event boundaries with None, including a missing final blank line."""
     saw_data = False
-    async for line in _sse_lines(resp):
+    async for line in lines:
         if not line:
             yield None
         elif line.startswith("data:"):
@@ -228,11 +334,16 @@ async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
                 continue
             saw_data = True
             if data == "[DONE]":
+                yield data  # Let the caller distinguish a Chat terminator from EOF.
                 break
             yield data
     if not saw_data:
         kind = resp.headers.get("content-type", "").split(";")[0] or "no content type"
         raise ProviderError(f"{resp.url.host} sent no stream events (reply type {kind})")
+    # A [DONE] without an accepted response.completed is a truncated
+    # Responses stream. Do not run the Chat finalizer on its error path.
+    if not responses:
+        await _finish_buffered_reply(resp, lines)
     yield None
 
 
@@ -247,6 +358,40 @@ def model_not_found_hint(model_spec: str) -> str:
     )
 
 
+@dataclass
+class _StreamEnd:
+    """Completion applies to one request, even on a shared adapter."""
+
+    field: Literal["finish_reason", "finishReason"]
+    started: bool = False
+    finished: bool = False
+    done: bool = False
+
+    def observe(self, event: object) -> None:
+        if not isinstance(event, dict):
+            if self.started:
+                raise ProviderError(f"invalid event before {self.field}")
+            return
+        chat = self.field == "finish_reason"
+        for part in event.get("choices" if chat else "candidates") or ():
+            # We request one result. A different candidate cannot finish it.
+            if not isinstance(part, dict):
+                raise ProviderError(f"invalid candidate for {self.field}")
+            index = part.get("index", 0)
+            if type(index) is not int or index != 0:
+                raise ProviderError(f"unexpected candidate for {self.field}")
+            if self.finished and part.get("delta" if chat else "content"):
+                raise ProviderError(f"unexpected output after {self.field}")
+            self.started = True
+            reason = part.get(self.field)
+            if reason is None:
+                continue
+            valid = ("stop", "tool_calls", "function_call", "length", "max_tokens") if chat else ("STOP", "MAX_TOKENS")
+            if reason not in valid:
+                raise ProviderError(f"unexpected {self.field} in stream")
+            self.finished = True
+
+
 async def sse_json(
     url: str,
     *,
@@ -255,19 +400,39 @@ async def sse_json(
     timing: StreamTiming | None = None,
     base_url: str = "",
     model_spec: str = "",
+    read_responses_tail: bool = False,
     map_http_error: Callable[[httpx.Response], ProviderError | None] | None = None,
+    journal_request: tuple[str, int] | None = None,
+    finish: Literal["finish_reason", "finishReason"] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
     `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
     c = client(base_url or _origin(url))
-    async with c.stream("POST", url, headers=headers, json=payload) as resp:
+    extra = {}
+    if journal_request:
+        from ..windows_timing import mark
+
+        route, number = journal_request
+        posting = False
+
+        async def progress(name, info):
+            nonlocal posting
+            # A proxy tunnel has its own CONNECT body. Only time the actual POST.
+            if name.endswith("send_request_body.started"):
+                posting = getattr(info.get("request"), "method", None) == b"POST"
+            elif posting and name.endswith("send_request_body.complete"):
+                posting = False
+                mark(route + "_upload_complete", request=number)
+
+        extra["extensions"] = {"trace": progress}
+    async with c.stream("POST", url, headers=headers, json=payload, **extra) as resp:
+        if journal_request:
+            mark(route + "_headers", request=number)
         if timing:
             timing.mark_headers()
         if resp.status_code >= 400:
-            body = await resp.aread()
-            if map_http_error and (mapped := map_http_error(resp)) is not None:
-                raise mapped
-            text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}"
+            reason = await _http_error_text(resp, map_http_error=map_http_error)
+            text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {reason}"
             if resp.status_code == 404 and model_spec:
                 text += model_not_found_hint(model_spec)
             raise ProviderError(
@@ -275,13 +440,19 @@ async def sse_json(
                 status=resp.status_code,
                 retry_after=parse_retry_after(resp.headers.get("retry-after")),
             )
+        end = _StreamEnd(finish) if finish else None
         pending: list[str] = []
-        async for data in _sse_data(resp):
+        lines = _sse_lines(resp)
+        async for data in _sse_data(resp, lines, responses=read_responses_tail):
             if data is None:
                 if not pending:
                     continue
                 raw = "\n".join(pending)
                 pending.clear()
+            elif data == "[DONE]":
+                if end is not None and end.field == "finish_reason":
+                    end.done = True
+                continue
             elif pending:
                 pending.append(data)
                 continue
@@ -294,9 +465,30 @@ async def sse_json(
                 # Only an incomplete first line can continue after a newline.
                 if data is not None and exc.pos == len(raw):
                     pending.append(data)
+                elif end is not None and end.started:
+                    # A lost delta can leave a valid but unintended last line.
+                    raise ProviderError(f"incomplete event before {end.field}") from None
                 continue
+            if end is not None:
+                end.observe(event)
             if isinstance(event, dict):
-                yield event
+                try:
+                    yield event
+                except GeneratorExit:
+                    # Only the adapter can validate the completed message. An early
+                    # stop, truncated output or a mismatched response must not wait.
+                    if (
+                        read_responses_tail
+                        and event.get("type") == "response.completed"
+                        and timing is not None
+                        and timing.done_at is not None
+                    ):
+                        await _finish_buffered_reply(resp, lines, response=True)
+                    raise
+
+        if end is not None and not (end.done or end.finished):
+            suffix = " or [DONE]" if end.field == "finish_reason" else ""
+            raise ProviderError(f"stream ended without {end.field}{suffix}")
 
 
 async def post_json(

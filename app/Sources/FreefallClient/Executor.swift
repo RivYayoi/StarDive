@@ -267,20 +267,32 @@ public final class Executor {
     // MARK: - Target resolution
 
     public func targetPID(at point: CGPoint?) -> pid_t? {
+        targetPID(at: point, waitForLaunch: true)
+    }
+
+    /// Only input may wait for a pending Background launch and consume it.
+    /// A state report runs on the main thread that updates the running app list.
+    func targetPID(at point: CGPoint?, waitForLaunch: Bool) -> pid_t? {
         if let name = targetApp {
-            return Apps.find(name)?.processIdentifier
+            guard let app = Apps.find(name), !app.isTerminated else { return nil }
+            let pid = app.processIdentifier
+            return pid > 0 ? pid : nil
         }
-        if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
+        if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid > 0 ? pid : nil }
         if let path = launchingPath {
             // A Background `open` of an app still launching: its keys wait for
             // it, and never go to the app used before or the one in front.
-            guard let pid = waitRunning(path) else { return nil }
+            guard waitForLaunch, let pid = waitRunning(path) else { return nil }
             launchingPath = nil
             lastPID = pid
-            return pid
+            return pid > 0 ? pid : nil
         }
-        if let last = lastPID { return last }
-        if let f = Apps.frontmost?.processIdentifier, f != ownPID { return f }
+        // A present but invalid PID must not fall through to the app in front.
+        if let last = lastPID { return last > 0 ? last : nil }
+        if let app = Apps.frontmost, !app.isTerminated {
+            let pid = app.processIdentifier
+            if pid > 0, pid != ownPID { return pid }
+        }
         return nil
     }
 
@@ -1037,10 +1049,12 @@ public final class Executor {
         if field.isSecure {
             return ExecOutcome(ok: true, via: via, postedAt: t, observed: field.summary(), planned: planned)
         }
-        guard let after = waitForAXInsert(text, before: original ?? "", field: field, requireCountIncrease: append)
+        // Without the original value, a match could be text that was already there.
+        guard let original,
+              let after = waitForAXInsert(text, before: original, field: field, requireCountIncrease: append)
         else { return unverified }
         var obs = field.summary()
-        obs["value"] = after
+        obs["value"] = String(after.prefix(200))
         return ExecOutcome(ok: true, via: via, postedAt: t, observed: obs, planned: planned)
     }
 
@@ -1077,8 +1091,10 @@ public final class Executor {
                                       list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] }) {
             return t
         }
-        if !name.hasPrefix("/"), !name.hasPrefix("~"), let url = Apps.find(name)?.bundleURL { return .app(path: url.path) }
-        return ApplicationNames.installed(name)
+        guard !name.hasPrefix("/"), !name.hasPrefix("~") else { return nil }
+        return ApplicationNames.running(name, in: NSWorkspace.shared.runningApplications) {
+            ApplicationNames.installed(name)
+        }
     }
 
     /// Opens the app (NSWorkspace) or the folder (in Finder). `activate`:
@@ -1122,6 +1138,20 @@ public final class Executor {
 
     /// Set by the session. Missing capture identity must never select a default browser.
     public var targetBrowser: () -> URL? = { nil }
+    /// Only an active task can remember its last successful app open.
+    /// Direct commands with no task leave the default browser alone.
+    struct TaskOpens {
+        var lastApp: URL?
+    }
+    var taskOpens: TaskOpens?
+
+    /// Whether this app can open the web link (a browser). Compared by bundle
+    /// id: Safari's real path is in a cryptex, not the /Applications path.
+    var isBrowser: (URL, URL) -> Bool = { app, url in
+        guard let id = Bundle(url: app)?.bundleIdentifier?.lowercased() else { return false }
+        return NSWorkspace.shared.urlsForApplications(toOpen: url)
+            .contains { Bundle(url: $0)?.bundleIdentifier?.lowercased() == id }
+    }
     public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
 
     /// With a target app, `open` may only bring that app forward.
@@ -1150,6 +1180,12 @@ public final class Executor {
                         return fail("off_target_app")
                     }
                     browser = app
+                } else if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                          let opened = taskOpens?.lastApp, isBrowser(opened, url) {
+                    // "open Safari, then the page": the page belongs in the
+                    // browser this task just opened. Without one it goes to
+                    // the default browser, even when another browser is in front.
+                    browser = opened
                 }
                 target = .link(url: url, browser: browser)
             } else {
@@ -1177,6 +1213,11 @@ public final class Executor {
         }
         let t = clock.now()
         if let err = performOpen(target, mode == .drive) { return fail(err) }
+        switch target {
+        case .app(let path): taskOpens?.lastApp = URL(fileURLWithPath: path)
+        case .folder: taskOpens?.lastApp = nil
+        case .link: break
+        }
         // Background opens without bringing the app forward, so nothing says
         // where the next keys go: a `press cmd+l` straight after `open
         // "Safari"` came back as no_target_app, or went to the app used before.
@@ -1276,7 +1317,7 @@ public final class Executor {
 
     /// Act on an element of an `ax.elements` table. Refuses an element that
     /// is not in the target app (`off_target_element`) and one whose role,
-    /// name or frame changed since the table was sent (`stale_target`).
+    /// name, frame or dialog changed since the table was sent (`stale_target`).
     /// Dry-run only re-reads it. Otherwise the AX action comes first; when the
     /// element has none, the command falls back to a click or typed keys at
     /// the element (the same path, and checks, as pixel commands).
@@ -1285,7 +1326,7 @@ public final class Executor {
     /// refuse with `ax_focus_failed` instead, so the brain checks the line
     /// the normal way before it is sent again.
     public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
-                               axOnly: Bool = false) -> ExecOutcome {
+                               axOnly: Bool = false, isCurrent: () -> Bool = { true }) -> ExecOutcome {
         cancelled = false
         _ = takeFileRowSelection()
         injected.begin()
@@ -1299,9 +1340,39 @@ public final class Executor {
         guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
         if pid == ownPID, mode == .background || mode == .drive, !cmd.isShow { return refuseOwnInput([]) }
+        if expected.rowID != nil || expected.dialog != nil {
+            guard isCurrent(), !cancelled, !node.isSecure else { return fail("stale_target") }
+        }
+        // A button can keep its name and position while the question changes.
+        // Read just the listed dialog, then refresh the control itself.
+        var dialogMatches = true
+        if let text = expected.dialog, expected.rowID == nil {
+            dialogMatches = ElementContext.currentDialogText(from: node.parent) { isCurrent() && !cancelled && $0.pid == pid } == text
+        }
         let now = ElementReader.snapshot(node)
         if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
         guard let now else { return fail("stale_target", "element gone") }
+        guard isCurrent(), !cancelled else { return fail("stale_target") }
+        if !cmd.isShow {
+            if case .focusElement = cmd {} else if !now.enabled { return fail("element_disabled") }
+            if mode != .dryRun && !held.isEmpty && lastPID != pid {
+                releaseAll()
+                return fail("target_changed")
+            }
+        }
+        guard dialogMatches else { return fail("stale_target", "dialog changed") }
+        // A list can reuse a control in another row. Parent reads can take
+        // time, so keep the original control and Stop checks on both sides.
+        if let id = expected.rowID {
+            let context = ElementContext.currentContext(from: node.parent, readDialog: expected.dialog != nil,
+                                                        rowIdentifier: { $0.identifier }) {
+                isCurrent() && !cancelled && $0.pid == pid
+            }
+            guard isCurrent(), !cancelled else { return fail("stale_target") }
+            guard context.rowID == id else { return fail("stale_target", "row changed") }
+            guard context.dialog == expected.dialog else { return fail("stale_target", "dialog changed") }
+            guard ElementReader.snapshot(node) == now, isCurrent(), !cancelled else { return fail("stale_target") }
+        }
         let center = now.center.map { CGPoint(x: $0.x, y: $0.y) }
         if cmd.isShow {
             // Re-read and checked like any element line; then only shown.
@@ -1309,13 +1380,8 @@ public final class Executor {
             if now.frame.count == 4 { out.area = CGRect(x: now.frame[0], y: now.frame[1], width: now.frame[2], height: now.frame[3]) }
             return out
         }
-        if case .focusElement = cmd {} else if !now.enabled { return fail("element_disabled") }
         if mode == .dryRun {
             return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: node.summary, cursor: center)
-        }
-        if !held.isEmpty && lastPID != pid {
-            releaseAll()
-            return fail("target_changed")
         }
         lastPID = pid
         let app = AXNode.application(pid: pid)

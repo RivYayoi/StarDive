@@ -1,0 +1,209 @@
+"""Live control names, row positions and accessibility aliases. No real windows."""
+
+import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
+
+from freefall.live import Resolver, match_ax
+from freefall.live.resolve import Ambiguous
+
+
+def row(index, role="AXLink", name="Download", **data):
+    return dict(role=role, title=name, x=10, y=index * 20, w=80, h=12, **data)
+
+
+@pytest.mark.parametrize("number, word", [(7, "seventh"), (8, "eighth"), (9, "ninth"), (10, "tenth")])
+def test_numbered_positions_match_spoken_positions(number, word):
+    rows = [row(i, name=f"Result {i}") for i in range(1, 11)]
+    assert match_ax(f"{number}th result", rows[::-1])[0] is rows[number - 1]
+    assert match_ax(f"{word} result", rows) == match_ax(f"{number}th result", rows)
+    assert match_ax(f"{number}th result", rows[: number - 1]) is None
+
+
+@pytest.mark.parametrize("request_text", ["7th link", "7th Download link", "seventh Download link"])
+def test_a_proxy_cannot_take_a_position_even_with_a_different_role_spelling(request_text):
+    rows = [row(i, "link" if i % 2 else "AXLink") for i in range(7)]
+    duplicate = dict(rows[0], role="link")
+    assert match_ax(request_text, [duplicate, *reversed(rows)])[0] is rows[6]
+    incomplete = [duplicate, *rows[:6]]
+    resolver = Resolver(AsyncMock(return_value=incomplete), None, lambda: None, chooser=AsyncMock())
+    assert isinstance(asyncio.run(resolver.lookup(request_text, wait_s=0)), Ambiguous)
+    resolver.chooser.decide.assert_not_awaited()
+    assert resolver.stats["ambiguous"] == 1
+
+
+@pytest.mark.parametrize("variant", ["AXTextArea", "field", "combobox"])
+def test_seventh_field_includes_related_roles_without_skipping_an_incomplete_row(variant):
+    fields = [row(i, "AXTextField", "City") for i in range(8)]
+    fields[6]["role"] = variant
+    controls = [row(-1, "button", "City"), *fields]
+    target = "7th field named City"
+    assert match_ax(target, controls)[0] is fields[6]
+    del fields[2]["w"]
+    assert match_ax(target, controls) is None
+
+
+@pytest.mark.parametrize("name", ["7th Avenue", "7th 上海", "First Link"])
+def test_a_number_and_role_inside_the_visible_name_are_literal(name):
+    wanted = row(2, "button", name)
+    other = row(1, "link", name, layer="popover")
+    hidden = row(0, "button", "Cancel", id=name, value=name)
+    target = f'button named "{name}" on the second page'
+    assert match_ax(target, [other, hidden, wanted])[0] is wanted
+    assert match_ax(target, [other, hidden]) is None
+
+
+@pytest.mark.parametrize("target", ["7th Avenue", "the 7th Avenue link", "7th Avenue link, please!"])
+def test_missing_numbered_name_does_not_become_a_position(target):
+    rows = [row(i, name=f"{i}th Avenue") for i in range(10, 18)]
+    assert match_ax(target, rows) is None
+    rows[2]["title"] = "7TH   Avenue"
+    assert match_ax(target, rows[::-1])[0] is rows[2]
+    assert match_ax("7th link", rows)[0] is rows[6]
+
+
+@pytest.mark.parametrize("target", ['7th "Open" button', "7th button named Open", "seventh button “下载”"])
+def test_label_count_ignores_internal_ids_and_keeps_disabled_rows(target):
+    name = "下载" if "下载" in target else "Open"
+    rows = [row(i, "button", name) for i in range(8)]
+    rows[3].update(title="Preview", id=name, value=name)
+    assert match_ax(target, rows)[0] is rows[7]
+    assert match_ax(target, rows[:-1]) is None
+    assert match_ax("7th button", rows)[0] is rows[6]
+    rows[7]["enabled"] = False
+    assert match_ax(target, [*rows, row(8, "button", name)]) is None
+
+
+def test_only_visible_download_links_count_and_plain_links_keep_their_position():
+    rows = [row(i, "link") for i in range(8)]
+    rows[3].update(title="Cancel", id="Download")
+    assert match_ax("7th Download link", rows)[0] is rows[7]
+    assert match_ax("7th link", rows)[0] is rows[6]
+    assert match_ax("Download link", rows) is None
+
+
+@pytest.mark.parametrize("target", ["第七个链接", "第7个链接", "第七个下载链接"])
+def test_chinese_positions_still_use_the_local_parser(target):
+    rows = [row(i, name="下载") for i in range(8)]
+    assert match_ax(target, rows[::-1])[0] is rows[6]
+
+
+def test_overlapping_aliases_cannot_change_the_position_by_input_order():
+    rows = [row(i) for i in range(1, 9)]
+    # A larger rectangle shares row seven's center but sorts before row six.
+    proxy = dict(rows[6], role="link", y=106, h=80)
+    for controls in [rows + [proxy], [proxy, *reversed(rows)]]:
+        resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None)
+        assert isinstance(asyncio.run(resolver.lookup("seventh link", wait_s=0)), Ambiguous)
+
+
+@pytest.mark.parametrize("target", ["第七个下载按钮", "7th 下载按钮", "7th 下载 button"])
+def test_a_link_before_the_buttons_does_not_count_as_a_button(target):
+    rows = [row(i, "AXButton", "下载") for i in range(1, 9)]
+    assert match_ax(target, [row(0, "AXLink", "下载"), *rows])[0] is rows[6]
+
+
+@pytest.mark.parametrize("label", ["7th 上海按钮", "7th 上海"])
+def test_attached_chinese_role_keeps_the_number_in_the_visible_name(label):
+    rows = [row(i, "AXButton", "上海") for i in range(8)]
+    rows[1]["title"] = label
+    assert match_ax("7th 上海按钮", rows)[0] is rows[1]
+    if label == "7th 上海":
+        assert match_ax("7th 上海 按钮", rows)[0] is rows[1]
+
+
+def test_conflicting_availability_across_aliases_requires_clarification():
+    rows = [row(i) for i in range(8)]
+    rows[6]["enabled"] = False
+    proxy = dict(rows[6], role="link", enabled=True)
+    for controls in [rows + [proxy], [proxy, *reversed(rows)]]:
+        resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None)
+        assert isinstance(asyncio.run(resolver.lookup("seventh link", wait_s=0)), Ambiguous)
+
+
+@pytest.mark.parametrize("role, suffix", [("AXLink", "链接"), ("AXTab", "标签页")])
+def test_only_a_complete_label_for_the_requested_role_takes_precedence(role, suffix):
+    rows = [row(i, role, "上海") for i in range(8)]
+    rows[1]["title"] = "7th 上海"
+    for target in (f"7th 上海{suffix}", f"7th 上海 {suffix}"):
+        controls = [row(-1, "AXButton", target), *rows]
+        assert match_ax(target, controls)[0] is rows[1]
+        full = row(10, role, target)
+        assert match_ax(target, [*controls, full])[0] is full
+
+
+@pytest.mark.parametrize("target", ["7th Download link", 'seventh "Download" link', "7th link named Download"])
+def test_an_extra_label_does_not_hide_the_other_matching_titles(target):
+    rows = [row(i) for i in range(8)]
+    rows[3]["label"] = "Download link"
+    assert match_ax(target, rows)[0] is rows[6]
+
+
+def test_numbered_labels_do_not_fill_in_for_a_missing_exact_name():
+    rows = [row(i, "AXButton", "上海") for i in range(8)]
+    rows[1]["title"], rows[2]["title"] = "8th 上海", "9th 上海"
+    for target in ("7th 上海按钮", "7th 上海 按钮"):
+        assert match_ax(target, rows) is None
+        extra = row(8, "AXButton", "上海")
+        assert match_ax(target, [extra, *rows])[0] is extra
+
+
+@pytest.mark.parametrize("size", [2, 4])
+def test_a_missing_position_stays_a_miss_even_if_two_roles_tie(size):
+    links = [dict(role="AXLink", title="Result", x=10, y=i * 20, w=80, h=12) for i in range(size)]
+    buttons = [dict(link, role="AXButton", x=140) for link in links]
+    for controls in (links + buttons, buttons + links):
+        resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None)
+        assert asyncio.run(resolver.lookup("seventh result", wait_s=0)) is None
+
+
+def test_an_equal_number_of_links_and_buttons_does_not_imply_a_role():
+    links = [row(i, name=f"Result {i}") for i in range(7)]
+    buttons = [dict(c, role="AXButton", x=140) for c in links]
+    for controls in (links + buttons, buttons + links):
+        resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None)
+        assert isinstance(asyncio.run(resolver.lookup("7th result", wait_s=0)), Ambiguous)
+    assert match_ax("7th result", buttons[:-1] + links)[0] is links[6]
+
+
+def test_only_uncertain_positions_require_clarification_without_an_explicit_role():
+    rows = [row(i) for i in range(1, 9)]
+    proxy = dict(rows[7], y=126, h=80)
+    for controls in [rows + [proxy], [proxy, *reversed(rows)]]:
+        resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None)
+        assert isinstance(asyncio.run(resolver.lookup("7th Download", wait_s=0)), Ambiguous)
+        assert match_ax("second Download", controls)[0] is rows[1]
+
+
+@pytest.mark.parametrize("target", ["7th 上海按钮", "7th 上海 按钮", "7th “上海”按钮"])
+def test_a_longer_chinese_label_does_not_shift_the_exact_title(target):
+    rows = [row(i, "AXButton", "上海") for i in range(8)]
+    rows[0]["title"] = "上海市"
+    assert match_ax(target, rows)[0] is rows[7]
+    assert match_ax(target, rows[:-1]) is None
+
+
+def test_reordering_aliases_preserves_the_saved_role_but_a_replacement_does_not():
+    rows = [row(i) for i in range(8)]
+    controls = [dict(rows[6], role="link"), *rows]
+    resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None)
+
+    async def check():
+        target = "7th Download link"
+        saved = await resolver.find(target, wait_s=0)
+        assert saved and (saved.x, saved.y) == (50, 126)
+        assert await resolver.recheck(target, saved, candidates=controls[::-1]) is saved
+        replaced = [c for c in controls if c["y"] != 120 or c["role"] != saved.role]
+        assert await resolver.recheck(target, saved, candidates=replaced) is None
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("query", ["第七个下载链接", "点击第七个下载链接", "第七个 Download link"])
+def test_a_hidden_id_cannot_supply_an_extra_named_link_in_chinese(query):
+    name = "Download" if "Download" in query else "下载"
+    links = [row(i, name=name) for i in range(1, 8)]
+    other = row(0, name="取消", id=name, value=name)
+    assert match_ax(query, [other, *links])[0] is links[6]
+    assert match_ax(query, [other, *links[:6]]) is None

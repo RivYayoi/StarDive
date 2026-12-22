@@ -81,6 +81,17 @@ impl Gate {
     /// earlier run); an error, and no frame, otherwise. `output` gets the
     /// line that says which way it went.
     pub fn check(&mut self, recipients: &[String], output: &mut dyn FnMut(String)) -> Result<(), String> {
+        self.check_with_prompt(recipients, output, || {})
+    }
+
+    /// Signal only a real question. Previously accepted recipients and
+    /// --yes do not need a keepalive wait.
+    pub(crate) fn check_with_prompt(
+        &mut self,
+        recipients: &[String],
+        output: &mut dyn FnMut(String),
+        prompt: impl FnOnce(),
+    ) -> Result<(), String> {
         let before = self.accepted();
         let new: Vec<&String> = recipients
             .iter()
@@ -113,6 +124,7 @@ impl Gate {
                  while this run lasts.{changed} No screen is sent before you accept. \
                  Press Enter to accept, or type n and Enter to stop: "
             );
+            prompt();
             let answer = (self.ask)(&question);
             let yes = answer.as_deref().is_some_and(|a| {
                 let a = a.trim().to_ascii_lowercase();
@@ -216,6 +228,28 @@ mod tests {
             answers.pop().flatten()
         });
         (Gate::new(Some(path.to_path_buf()), yes, ask), asked)
+    }
+
+    #[test]
+    fn only_a_new_question_starts_the_consent_wait() {
+        let home = dir("notify");
+        let file = home.join(FILE);
+        let (mut preaccepted, _) = gate(&file, true, &[]);
+        let recipients = names(&["Fixture"]);
+        let unexpected = || panic!("no question expected");
+        preaccepted
+            .check_with_prompt(&recipients, &mut |_| {}, unexpected)
+            .unwrap();
+        let (mut remembered, asked) = gate(&file, false, &[Some("n")]);
+        remembered
+            .check_with_prompt(&recipients, &mut |_| {}, unexpected)
+            .unwrap();
+        let mut prompts = 0;
+        let answer = remembered.check_with_prompt(&names(&["Other"]), &mut |_| {}, || prompts += 1);
+        assert!(answer.is_err());
+        assert_eq!(prompts, 1);
+        assert_eq!(asked.borrow().len(), 1);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

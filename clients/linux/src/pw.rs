@@ -70,12 +70,21 @@ fn layout(f: VideoFormat) -> Option<PixelFormat> {
     }
 }
 
-/// Copies `len` bytes at `offset` out of a DMA-BUF, mapped read-only and
-/// bracketed by `DMA_BUF_IOCTL_SYNC` so the GPU's writes are visible.
-/// `PW_STREAM_FLAG_MAP_BUFFERS` maps no DMA-BUF, so `Data::data` is `None`
-/// for them. `max` is the buffer's size as PipeWire gives it (0: unknown).
-/// From public #1496 by pdl-clay.
+/// PipeWire's chunk offset and size limit are relative to the plane's mapping
+/// base. Keep the mapping at zero and translate both into descriptor offsets
+/// (Freefall #2277 by E55BOMB and the offset comparison by c0d1ngHUB).
+fn read_dmabuf_at(fd: i32, base: usize, offset: usize, len: usize, max: usize) -> Option<Vec<u8>> {
+    let start = base.checked_add(offset)?;
+    let limit = if max > 1 { base.checked_add(max)? } else { max };
+    read_dmabuf(fd, start, len, limit)
+}
+
+/// Copy from a linear DMA-BUF. Zero means unknown and niri reports one even
+/// for a full image (Freefall #1496 and #2005 by pdl-clay). In either case
+/// the descriptor must still cover the complete requested range.
 fn read_dmabuf(fd: i32, offset: usize, len: usize, max: usize) -> Option<Vec<u8>> {
+    use std::os::fd::{AsRawFd, BorrowedFd};
+
     const PROT_READ: i32 = 1;
     const MAP_SHARED: i32 = 1;
     const MAP_FAILED: *mut std::ffi::c_void = !0usize as *mut std::ffi::c_void;
@@ -102,12 +111,20 @@ fn read_dmabuf(fd: i32, offset: usize, len: usize, max: usize) -> Option<Vec<u8>
     }
 
     let map_len = offset.checked_add(len)?;
-    if fd < 0 || len == 0 || (max > 0 && map_len > max) {
+    if fd < 0 || len == 0 || map_len > isize::MAX as usize || (max > 1 && map_len > max) {
         return None;
     }
-    // SAFETY: fd is the buffer's descriptor, valid while process() runs.
-    // The mapping is read-only, at most the buffer's size (the kernel
-    // refuses a longer DMA-BUF mapping), and unmapped before returning.
+    // SAFETY: PipeWire keeps this descriptor open for the buffer callback.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    // File owns only the duplicate. metadata() checks size without seeking
+    // on the open file description shared with the producer.
+    let file = std::fs::File::from(borrowed.try_clone_to_owned().ok()?);
+    if map_len as u64 > file.metadata().ok()?.len() {
+        return None;
+    }
+    let fd = file.as_raw_fd();
+    // SAFETY: the read-only mapping stays within the checked descriptor.
+    // Synchronize the copy and unmap before returning.
     unsafe {
         let ptr = mmap(std::ptr::null_mut(), map_len, PROT_READ, MAP_SHARED, fd, 0);
         if ptr == MAP_FAILED {
@@ -318,8 +335,9 @@ impl PipeWireFrames {
                             }
                             bytes[offset..end].to_vec()
                         } else if n.linear && d.type_() == spa::buffer::DataType::DmaBuf {
+                            let base = d.as_raw().mapoffset as usize;
                             let max = d.as_raw().maxsize as usize;
-                            let Some(bytes) = read_dmabuf(d.fd(), offset, needed, max) else {
+                            let Some(bytes) = read_dmabuf_at(d.fd(), base, offset, needed, max) else {
                                 return;
                             };
                             bytes
@@ -517,16 +535,33 @@ mod tests {
     fn a_mapped_buffer_copies_only_the_asked_bytes() {
         // A plain file maps like a DMA-BUF; the sync ioctl fails on it and
         // is ignored, as on a buffer that needs no sync.
-        use std::io::Write;
+        use std::io::{Seek, SeekFrom, Write};
         use std::os::fd::AsRawFd;
         let path = std::env::temp_dir().join(format!("freefall-dmabuf-{}", std::process::id()));
         let mut file = std::fs::File::create(&path).unwrap();
-        let bytes: Vec<u8> = (0..=255).cycle().take(8192).collect();
+        let empty = std::fs::File::open(&path).unwrap();
+        assert_eq!(read_dmabuf(empty.as_raw_fd(), 0, 1, 1), None);
+        let bytes: Vec<u8> = (0..=250).cycle().take(8192).collect();
         file.write_all(&bytes).unwrap();
-        let file = std::fs::File::open(&path).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(37)).unwrap();
         let fd = file.as_raw_fd();
         assert_eq!(read_dmabuf(fd, 10, 20, 8192).unwrap(), bytes[10..30]);
         assert_eq!(read_dmabuf(fd, 4096, 4096, 0).unwrap(), bytes[4096..]);
+        assert_eq!(read_dmabuf(fd, 0, bytes.len(), 1).unwrap(), bytes);
+        assert_eq!(read_dmabuf(fd, 10, 20, 1).unwrap(), bytes[10..30]);
+        // The second half of the fixture has different bytes at the same chunk offset.
+        assert_ne!(bytes[7..27], bytes[4103..4123]);
+        for max in [0, 1, 27] {
+            assert_eq!(read_dmabuf_at(fd, 4096, 7, 20, max).unwrap(), bytes[4103..4123]);
+        }
+        assert_eq!(read_dmabuf_at(fd, 4096, 7, 20, 26), None);
+        assert_eq!(read_dmabuf_at(fd, 4096, 7, 4089, 1).unwrap(), bytes[4103..]);
+        assert_eq!(read_dmabuf_at(fd, 4096, 7, 4090, 1), None);
+        assert_eq!(read_dmabuf_at(fd, usize::MAX, 1, 1, 0), None);
+        assert_eq!(read_dmabuf_at(fd, usize::MAX, 0, 1, 2), None);
+        assert_eq!(read_dmabuf(fd, 4096, 4097, 1), None);
+        assert_eq!(file.stream_position().unwrap(), 37);
         // Past the buffer's size, empty, or no descriptor: nothing is mapped.
         assert_eq!(read_dmabuf(fd, 4096, 4097, 8192), None);
         assert_eq!(read_dmabuf(fd, 0, 0, 8192), None);

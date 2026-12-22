@@ -55,6 +55,69 @@ private func watchState(_ mic: FakeMic) -> AppState {
     return s
 }
 
+@MainActor @Test func liveUnconfirmedStepDoesNotReplaceTheReplyOrFollowAnotherSession() throws {
+    let state = watchState(FakeMic())
+    state.tasks = []  // AppState restores history, including tasks recorded by earlier tests.
+    let s = try #require(state.session)
+    state.wire(s)
+    state.live = true
+    state.liveDetail = "Example · 1 fps"
+    state.showAnswer("Existing answer")
+
+    func prompt(_ id: String) {
+        s.events.confirmationShown(ConfirmRequest(confirmID: id, cmdID: "c1", summary: "Private sample", countdown: 3))
+    }
+    prompt("old")
+    prompt("new")
+    s.events.confirmationAnswered("old", false)
+    #expect(state.liveConfirmationNote == nil)
+    s.events.confirmationAnswered("new", false)
+    #expect(state.liveConfirmationNote == tr("上一步未获确认", "Step not confirmed"))
+    #expect(state.answer == "Existing answer" && !state.answerIsProblem)
+    #expect(state.liveDetail == "Example · 1 fps" && state.tasks.isEmpty)
+    state.label = .waiting
+    #expect(state.liveConfirmationNote == nil)
+    state.label = .listening
+    #expect(state.liveConfirmationNote != nil)
+    prompt("next")
+    #expect(state.liveConfirmationNote == nil)
+    s.events.confirmationAnswered("next", true)
+    s.events.confirmationAnswered("new", false)
+    #expect(state.liveConfirmationNote == nil)
+
+    prompt("gone")
+    let replacement = ClientSession(config: SessionConfig())
+    state.session = replacement
+    state.wire(replacement)
+    s.events.confirmationAnswered("gone", false)
+    #expect(state.liveConfirmationNote == nil)
+}
+
+@MainActor @Test func liveUnconfirmedStepOnlyLastsForTheCurrentVoiceTurn() throws {
+    let state = watchState(FakeMic())
+    let s = try #require(state.session)
+    state.wire(s)
+    func miss() {
+        s.events.confirmationShown(ConfirmRequest(confirmID: "p", cmdID: "c1", summary: "Example", countdown: 3))
+        s.events.confirmationAnswered("p", false)
+    }
+    miss()
+    #expect(state.liveConfirmationNote == nil)
+    state.live = true
+    miss()
+    #expect(state.liveConfirmationNote != nil)
+    let activity = try JSONDecoder().decode(LiveActivity.self, from: Data(#"{"who":"user","active":true}"#.utf8))
+    s.events.liveActivity(activity)
+    #expect(state.liveConfirmationNote == nil)
+    miss()
+    state.endLive(notify: false)
+    state.live = true
+    #expect(state.liveConfirmationNote == nil)
+    state.showProblem("Existing problem")
+    miss()
+    #expect(state.liveConfirmationNote == nil && state.answer == "Existing problem")
+}
+
 // MARK: - Pure watchdog
 
 @Test func watchWarnsOnceAfterNoAudioAndRecoversWhenAudioReturns() {
@@ -227,6 +290,32 @@ func menuBarShowsMissingAudioWithTheCompanionHidden(live: Bool, packets: Int) {
     state.stopListening()
 }
 
+@MainActor @Test(arguments: [false, true])
+func endingPushToTalkResetsOnlyItsMeter(discard: Bool) async {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    let model = state.overlay.model
+    let client = state.session
+    state.startListening()
+    let oldLevel = mic.onLevel
+    oldLevel?(0.35)
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+    #expect(model.rawLevel == 0.35)
+
+    state.session = nil  // End without sampling the pointer for an audio commit.
+    if discard { state.discardListening() } else { state.stopListening() }
+    #expect(!state.listening && mic.stops == 1 && state.micBars == nil && model.rawLevel == 0)
+
+    state.session = client
+    state.startListening()
+    mic.onLevel?(0.6)
+    oldLevel?(0.95)
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+    #expect(state.listening && model.rawLevel == 0.6)
+    state.session = nil
+    state.discardListening()
+}
+
 @MainActor @Test func failedMicStartDoesNotLeaveTheWatchRunning() {
     let mic = FakeMic()
     mic.startError = MicFailure()
@@ -245,6 +334,91 @@ func menuBarShowsMissingAudioWithTheCompanionHidden(live: Bool, packets: Int) {
 }
 
 // MARK: - Live
+
+@MainActor @Test(arguments: [false, true])
+func endingLiveDismissesItsLastCaptionEvenWhenTheStopReplyIsLate(stopLocally: Bool) throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+    state.session = client
+    state.wire(client)
+    state.live = true
+    client.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true]))
+    client.handle(Envelope(type: EventType.liveTranscript, ts: 1, data: ["role": "user", "text": "123", "final": true]))
+    let bubble = try #require(state.overlay.model.bubble)
+    #expect(bubble.style == .transcript && bubble.text == "123")
+    if stopLocally {
+        state.endLive(notify: false)
+        #expect(state.overlay.model.bubble == nil)
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 2, data: ["role": "user", "text": "456"]))
+    }
+    client.handle(Envelope(type: EventType.liveState, ts: 3, data: ["on": false]))
+    #expect(state.overlay.model.bubble == nil)
+    #expect(!state.live && mic.stops == 1)
+}
+
+@MainActor @Test(arguments: [false, true])
+func endingLivePreservesAReplyOrAnOnDeviceTranscript(onDevice: Bool) throws {
+    let state = watchState(FakeMic())
+    let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+    state.session = client
+    state.wire(client)
+    state.live = true
+    client.handle(Envelope(type: EventType.liveTranscript, ts: 0, data: ["role": "user", "text": "123"]))
+    if onDevice {
+        state.overlay.model.transcript("456")
+    } else {
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 1, data: ["role": "agent", "text": "456"]))
+    }
+    let replacement = try #require(state.overlay.model.bubble)
+    client.handle(Envelope(type: EventType.liveState, ts: 2, data: ["on": false]))
+    #expect(state.overlay.model.bubble == replacement)
+}
+
+@MainActor @Test(arguments: [false, true], [false, true])
+func lateLiveInputLeavesTheReplacementAlone(retired: Bool, reply: Bool) throws {
+    let app = watchState(FakeMic())
+    let old = ClientSession(config: SessionConfig(), overlay: app.overlay)
+    app.session = old
+    app.wire(old)
+    app.live = true
+    app.endLive(notify: false)
+    if retired {
+        let current = ClientSession(config: SessionConfig(), overlay: app.overlay)
+        app.session = current
+        app.wire(current)
+        app.live = true
+    }
+    if reply { app.overlay.model.say("answer") } else { app.overlay.model.transcript("456") }
+    let before = try #require(app.overlay.model.bubble)
+    old.handle(Envelope(type: EventType.liveTranscript, ts: 1, data: ["role": "user", "text": "123"]))
+    #expect(app.overlay.model.bubble == before)
+}
+
+@MainActor @Test(arguments: [false, true])
+func liveCaptionIsTrackedBeforeObserversCanEndLiveOrReplaceIt(endInCallback: Bool) {
+    let mic = FakeMic()
+    let app = watchState(mic)
+    let client = ClientSession(config: SessionConfig(), overlay: app.overlay)
+    app.session = client
+    app.wire(client)
+    app.live = true
+    let model = app.overlay.model
+    var seen: [String] = []
+    let forward = client.events.liveTranscript
+    defer { client.events.liveTranscript = forward }
+    client.events.liveTranscript = { line in
+        seen.append(model.bubble?.text ?? "")
+        forward(line)
+        if endInCallback { app.endLive(notify: false) }
+        else { model.transcript("456") }
+    }
+    client.handle(Envelope(type: EventType.liveTranscript, ts: 1, data: ["role": "user", "text": "123"]))
+    #expect(seen == ["123"])
+    if !endInCallback { app.endLive(notify: false) }
+    #expect(model.bubble?.text == (endInCallback ? nil : "456"))
+    #expect(!app.live && mic.stops == 1)
+}
 
 @MainActor @Test func liveWarnsRecoversAndWarnsAgainOnANewStall() {
     let mic = FakeMic()
@@ -952,11 +1126,11 @@ func automaticVoiceWakeFallsBackToTypingWhenMicrophoneDisappearsAtStart(deferred
     #expect(state.overlay.model.state != .error)
 }
 
-@MainActor @Test(arguments: [false, true])
-func explicitSpeechActionsReportMissingMicrophoneAndKeepKeyboardAvailable(useLive: Bool) {
+@MainActor @Test(arguments: [false, true], [MicStreamer.StartError.noInputDevice, .unavailable])
+func explicitSpeechActionsOfferTypingWhenTheMicrophoneCannotStart(useLive: Bool, error: MicStreamer.StartError) {
     let mic = FakeMic()
-    mic.hasInputDevice = false
-    mic.startError = MicStreamer.StartError.noInputDevice
+    mic.hasInputDevice = error != .noInputDevice
+    mic.startError = error
     let island = doubaoIsland(mic)
     let state = island.state
     var now: TimeInterval = 0
@@ -966,7 +1140,9 @@ func explicitSpeechActionsReportMissingMicrophoneAndKeepKeyboardAvailable(useLiv
     } else {
         island.send(.beginSpeech)
     }
-    let expected = tr("未检测到麦克风，可直接打字。", "No microphone found. Type instead.")
+    let expected = error == .noInputDevice
+        ? tr("未检测到麦克风，可直接打字。", "No microphone found. Type instead.")
+        : tr("麦克风暂不可用，可直接打字。", "Microphone unavailable. Type instead.")
     #expect(island.phase == .problem)
     #expect(!state.live && !state.listening)
     #expect(state.overlay.model.state == .error)

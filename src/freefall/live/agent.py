@@ -15,15 +15,15 @@ the screen; its function calls become StarDive line commands.
 from __future__ import annotations
 
 import asyncio
-from asyncio import Event
+from asyncio import Event, to_thread
 import json
 import re
 import sys
 import time
 from collections import OrderedDict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from PIL import Image, ImageChops
 
@@ -31,18 +31,19 @@ from .. import draw
 from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
+from ..platforms import PLATFORM_NAMES
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Ambiguous, Found, Resolver
 
-LIVE_PROMPT = f"""You are StarDive, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+_LIVE_TEMPLATE = """You are StarDive, a voice and screen assistant on the user's {computer}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
 Once the request is clear, send ordered desktop commands through act. Group steps that share a stable target. Wait for a new view when the next step depends on a change. The client handles native input and fallback. Never replay an uncertain action. Keep spoken replies brief and never read out coordinates.
 
 Tools:
 - act(lines): run StarDive command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
-    type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
+    type "text"        press enter         press {key}       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); StarDive locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field, click @"the field", verify focus, then type "text". Check the draft before submitting if requested.
 - find(target): check whether an element exists and where; returns a ref like t1.
@@ -65,6 +66,35 @@ PLAYBACK_SLACK_S = 1.0
 NOT_PLAYING = float("-inf")
 BARGED_IN = "stopped: the user started talking over you"
 HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
+
+
+def live_platform(session) -> str | None:
+    """Only name an OS the client identified. This hint never affects dispatch."""
+    if platform := getattr(session, "platform", None):
+        return platform
+    if getattr(session, "local", False):
+        return {"darwin": "macos", "win32": "windows", "linux": "linux"}.get(sys.platform)
+    return "macos" if getattr(session, "live_mac_client", False) else None
+
+
+def live_prompt(platform: str | None = None) -> str:
+    if platform is None:
+        return _LIVE_TEMPLATE.format(computer="computer", key="tab")
+    computer = "Mac" if platform == "macos" else f"{PLATFORM_NAMES[platform]} computer"
+    return _LIVE_TEMPLATE.format(computer=computer, key="cmd+a" if platform == "macos" else "ctrl+a")
+
+
+def offers_open(session) -> bool:
+    return (
+        not getattr(session, "local", True)
+        and live_platform(session) == "macos"
+        and session.mode in ("background", "drive")
+        and session.capture_mode == "screen"
+        and not session.target_app
+    )
+
+
+LIVE_PROMPT = live_prompt()
 
 TOOLS = [
     ToolSpec(
@@ -314,6 +344,10 @@ class LiveAgent:
         self._delegated_job: asyncio.Task | None = None
         self._last_action: str | None = None
         self.tasks: set[asyncio.Task] = set()
+        # Watchers of delegated tasks, kept out of `tasks`: a stop must not
+        # cancel them, or the promised "ended" note never goes out. Closing
+        # Live cancels them, and with them the delegated job.
+        self.delegates: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
         # Answers to finished calls by id (the newest 64): a call the
@@ -342,19 +376,37 @@ class LiveAgent:
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        instructions = LIVE_PROMPT
+        instructions = live_prompt(live_platform(self.s))
+        if offers_open(self.s):
+            instructions += (
+                '\nTo launch or switch apps, use open "Name" in act(lines), for example open "Safari". '
+                "Avoid Spotlight (cmd+space) and cmd+tab. For a visible file or folder, use its row. "
+                "Check the result before reporting success. A background app may stay behind."
+            )
         live_context = getattr(self.s, "live_context", None)
         if callable(live_context) and (extra := live_context()):
             instructions = instructions + "\n\n" + extra
         await self.backend.connect(instructions, TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
-            asyncio.create_task(self._events()),
-            asyncio.create_task(self._frames()),
-            asyncio.create_task(self._audio()),
+            asyncio.create_task(self._pump("events", self._events)),
+            asyncio.create_task(self._pump("frames", self._frames)),
+            asyncio.create_task(self._pump("audio", self._audio)),
         ]
 
+    async def _pump(self, name: str, run: Callable[[], Awaitable[None]]) -> None:
+        try:
+            await run()
+        except Exception as exc:
+            # Provider errors can include request data. Keep the worker and
+            # exception type for diagnostics without recording that data.
+            self.metrics.errors.append(f"{name} worker: {type(exc).__name__}")
+        if not self.closed and self.s.live is self:
+            await self.s.live_stop(disconnected=True)
+
     async def close(self) -> None:
+        for watcher in list(self.delegates):
+            watcher.cancel()  # and with it the delegated job
         self.closed = True
         job = self._delegated_job
         pending = self.cancel_tools()
@@ -406,7 +458,11 @@ class LiveAgent:
         if self.last_act_t is not None and now - self.last_act_t < self.burst_s:
             burst = getattr(self.backend, "burst_fps", self.backend.max_fps)
             return min(fast, 1.0 / max(0.05, burst))
-        busy = now - self.last_voice_t < 1.0 or now - self.last_tool_t < self.busy_hold_s or bool(self.tasks)
+        busy = (
+            now - self.last_voice_t < 1.0
+            or now - self.last_tool_t < self.busy_hold_s
+            or bool(self.tasks or self.delegates)
+        )
         return fast if busy else max(fast, self.idle_gap_s)
 
     def frame_held(self, f: Frame) -> bool:
@@ -440,10 +496,10 @@ class LiveAgent:
                 self.metrics.frames_skipped += 1
                 continue
             try:
-                update = self._frame_update(f, prev, keepalive)
+                update = await self._frame_update(f, prev, keepalive)
             except (OSError, ValueError, Image.DecompressionBombError):
                 continue
-            if update is None:
+            if update is None or self.frame_held(f):
                 self.metrics.frames_skipped += 1
                 continue
             send, note, screen = update
@@ -454,37 +510,56 @@ class LiveAgent:
                 last_sent = time.monotonic()
                 prev = screen  # the full source of an accepted crop, never a rejected or gated frame
 
-    def _frame_update(
-        self, f: Frame, prev: _SentScreen | None, keepalive: bool
-    ) -> tuple[Frame, str, _SentScreen] | None:
-        # Sequence and capture times advance even for identical pixels. A new
-        # display, coordinate space or connection needs a fresh full screen.
-        view = (
+    def _frame_view(self, f: Frame) -> tuple:
+        region = f.meta.get("region")
+        return (
             f.width,
             f.height,
             f.display,
             f.meta.get("display"),
-            f.meta.get("region"),
+            tuple(region) if isinstance(region, list) else region,
             f.meta.get("scale"),
             f.meta.get("hold_generation"),
             getattr(self.backend, "reconnects", 0),
         )
+
+    async def _frame_update(
+        self, f: Frame, prev: _SentScreen | None, keepalive: bool
+    ) -> tuple[Frame, str, _SentScreen] | None:
+        view = self._frame_view(f)
         if prev is not None and prev.view != view:
             prev = None
         if prev is not None and f.jpeg == prev.jpeg:
             return (f, "", prev) if keepalive else None
 
+        # Keep the frame pump sequential. Metadata can arrive while Pillow works.
+        baseline = prev.thumb if prev is not None and not keepalive else None
+        thumb, changed, crop = await to_thread(
+            self._prepare_frame, replace(f, meta=f.meta.copy()), baseline, self.backend.prefers_crops
+        )
+        current = self._frame_view(f)
+        screen = _SentScreen(f.jpeg, current, thumb)
+        if current != view:
+            # A crop cannot carry over to another display, mapping or connection.
+            return f, "", screen
+        if not changed:
+            return None
+        send, note = crop or (f, "")
+        return send, note, screen
+
+    def _prepare_frame(
+        self, f: Frame, baseline: Image.Image | None, crops: bool
+    ) -> tuple[Image.Image, bool, tuple[Frame, str] | None]:
         with Image.open(BytesIO(f.jpeg)) as im:
             img = im if im.mode == "RGB" else im.convert("RGB")
-            screen = _SentScreen(f.jpeg, view, _thumbnail(img))
-            if prev is not None and not keepalive:
-                frac, box = _diff_thumbs(prev.thumb, screen.thumb, img.size)
+            thumb = _thumbnail(img)
+            if baseline is not None:
+                frac, box = _diff_thumbs(baseline, thumb, img.size)
                 if box is None:
-                    return None
-                if self.backend.prefers_crops and frac < self.crop_below:
-                    crop, note = self._crop(f, img, box)
-                    return crop, note, screen
-            return f, "", screen
+                    return thumb, False, None
+                if crops and frac < self.crop_below:
+                    return thumb, True, self._crop(f, img, box)
+            return thumb, True, None
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
         x0, y0, x1, y1 = box
@@ -678,7 +753,25 @@ class LiveAgent:
         self.trace.append(
             {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result}
         )
-        await self._reply(ev, result)
+        reply = asyncio.ensure_future(self._reply(ev, result))
+        try:
+            await asyncio.shield(reply)
+        except asyncio.CancelledError:
+            # A stop or barge-in landed while the answer was being sent (the
+            # backend waits on its send lock or a reconnect). The call ran,
+            # so the send goes on to the end, once: a backend that answers
+            # in two sends must not repeat the first. Not when the provider
+            # cancelled the call itself or Live is closing, also if that
+            # comes while the send is still going on.
+            while not reply.done():
+                if ev.call_id in self._cancelled_calls or self.closed:
+                    reply.cancel()
+                    break
+                try:
+                    await asyncio.shield(reply)
+                except asyncio.CancelledError:
+                    pass  # look again: a withdrawal or a close stops the send
+            raise
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
         if ev.call_id:
@@ -955,8 +1048,8 @@ class LiveAgent:
                     "note": (state.get("notes") or [""])[-1][:500] if state["outcome"] else "",
                 }
             watcher = asyncio.create_task(self._watch_delegate(t["task_id"]))
-            self.tasks.add(watcher)
-            watcher.add_done_callback(self.tasks.discard)
+            self.delegates.add(watcher)
+            watcher.add_done_callback(self.delegates.discard)
             return {
                 "ok": True,
                 "task_id": t["task_id"],
@@ -977,7 +1070,10 @@ class LiveAgent:
         if job is not None:
             await asyncio.gather(job, return_exceptions=True)
         d = self.s.describe_mcp(self.s.tasks.get(task_id))
-        if d["outcome"] is None:  # The task was activated again before this watcher woke up.
+        if self.s.stopping and self.s.current == task_id:
+            # Stop closes the task just after its planner job returns.
+            d["state"] = d["outcome"] = "stopped"
+        elif d["outcome"] is None:  # The task was activated again before this watcher woke up.
             return
         note = (d.get("notes") or [""])[-1]
         ending = "needs user input" if d["outcome"] == "needs_input" else f"ended ({d['state']})"

@@ -4,12 +4,13 @@ on the way shows a key or a full URL. Every key here is synthetic."""
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from freefall.brain import RunResult
-from freefall.config import Config
+from freefall.config import RAIXIS_SEED, Config
 from freefall.providers import _http, get_provider
 from freefall.providers.base import Message, ProviderError
 from freefall.redact import error_text
@@ -72,6 +73,42 @@ def test_responses_http_error_keeps_the_reason(key, responses, status, body, sho
     body = json.loads(json.dumps(body).replace("KEY", FAKE_KEY))
     msg = fail_with(responses(lambda r: httpx.Response(status, json=body)))
     assert msg == shown and FAKE_KEY not in msg
+
+
+@pytest.mark.parametrize("adapter, status", [("responses", 401), ("chat", 403), ("raixis", 402)])
+def test_a_refused_request_is_not_retried_if_the_error_body_is_cut_short(monkeypatch, key, responses, adapter, status):
+    requests = []
+
+    async def broken_body():
+        yield b'{"error": "unfinished'
+        raise httpx.ReadError("connection lost")
+
+    def reply(request):
+        requests.append(request)
+        return httpx.Response(status, content=broken_body())
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reply), trust_env=False) as client:
+            monkeypatch.setattr(_http, "client", lambda base_url: client)
+            brain, *_ = test_brain.make("", max_turns=1)
+            try:
+                if adapter == "raixis":
+                    monkeypatch.setenv("RAIXIS_ACCESS_TOKEN", FAKE_KEY)
+                    brain.provider = get_provider(RAIXIS_SEED)
+                else:
+                    brain.provider = responses(reply) if adapter == "responses" else get_provider("lmstudio:test")
+                return await brain.run("Read the report title")
+            finally:
+                brain.tasks.close()
+
+    result = asyncio.run(run())
+    assert len(requests) == 1 and b"data:image/" in requests[0].content
+    assert result.status == "error" and result.commands == 0
+    if status == 402:
+        assert "积分余额不足" in result.error and "充值" in result.error
+    else:
+        assert result.error.startswith("Re-enter the key") and f"HTTP {status}" in result.error
+    assert "unfinished" not in result.error
 
 
 def test_responses_reply_that_is_not_a_stream_says_so(key, responses):
@@ -196,6 +233,53 @@ def test_a_failure_outside_the_model_is_not_blamed_on_it(monkeypatch):
     result = run_failing(monkeypatch, provider_fails=False)
     assert result.status == "error" and result.failed_model == ""
     assert failure_message(result) == "Task failed: RuntimeError: executor went away"
+
+
+# What the Windows backend raises when SendInput is refused: an elevated
+# window, the lock screen or a UAC prompt took the input.
+SENDINPUT_REFUSED = "SendInput failed (0/1 events); the target window may be elevated (UIPI)"
+
+
+@pytest.mark.parametrize("model_fails", [True, False])
+def test_the_run_line_names_what_failed(monkeypatch, model_fails):
+    # The terminal said "provider error" for input Windows refused, though the
+    # model had answered; the result and History already named the right side.
+    brain, provider, backend, _ = test_brain.make("click 10 10\n")
+    if model_fails:
+
+        async def fail(*args, **kwargs):
+            raise httpx.ConnectError("refused", request=httpx.Request("POST", "https://llm.example/v1"))
+            yield  # an async generator, like a real adapter
+
+        async def no_wait(seconds):
+            pass
+
+        provider.stream = fail
+        brain._blip_sleep = no_wait
+    else:
+
+        def refused(event):
+            raise OSError(5, SENDINPUT_REFUSED)
+
+        backend.post = refused
+    shown, logged = [], []
+    brain.print = shown.append
+    brain.telemetry = SimpleNamespace(event=lambda type_, **fields: logged.append((type_, fields)))
+    result = asyncio.run(brain.run("search for Jev"))
+
+    assert result.status == "error"
+    errors = [(t, f["error"]) for t, f in logged if t in ("provider_error", "turn_retry", "action_error")]
+    if model_fails:
+        detail = "ConnectError: refused (llm.example)"
+        assert result.failed_model == "fake:scripted"
+        assert f"provider error: {detail}" in shown
+        assert errors == [("provider_error", detail), ("turn_retry", detail), ("provider_error", detail)]
+    else:
+        detail = f"OSError: [Errno 5] {SENDINPUT_REFUSED}"
+        assert result.failed_model == "" and result.error == detail
+        assert f"action failed: {detail}" in shown
+        assert not any("provider error" in line for line in shown), shown
+        assert errors == [("action_error", detail)]
 
 
 def test_without_verification_only_for_a_done_claim():

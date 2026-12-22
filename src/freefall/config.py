@@ -416,7 +416,11 @@ class Config:
                 return f"{api_env}/api/seeddive/v1"
             return (self.base_urls.get("raixis") or "").rstrip("/")
         env = os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL")
-        return (env or self.base_urls.get(vendor) or "").rstrip("/")
+        url = env or self.base_urls.get(vendor) or ""
+        # The compatible planner trims the path itself. A final slash can be part of a query value.
+        if vendor in ("openai-compatible", "ollama", "lmstudio", "vllm") and "?" in url:
+            return url
+        return url.rstrip("/")
 
     def ollama_think(self, model: str) -> bool:
         """True when config keeps Ollama thinking on for `model`."""

@@ -12,14 +12,13 @@ from test_brain import make
 ROLE = 'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
 BLANK = 'data: {"choices":[{"delta":{"content":" \\t\\n"}}]}\n\n'
 COMMAND = 'data: {"choices":[{"delta":{"content":"done \\"ready\\""}}]}\n\n'
-USAGE = 'data: {"choices":[],"usage":{"prompt_tokens":7}}\n\n'
+USAGE = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":7}}\n\n'
 EMPTY_AT_LIMIT = 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
 END = "data: [DONE]\n\n"
 
 
 def plan(monkeypatch, body, *, stop=False):
     brain, _, backend, _ = make("", verify_done=False)
-    brain.provider = OpenAICompatibleProvider("test", None, "https://example.invalid")
     requests = []
 
     def reply(request):
@@ -33,7 +32,11 @@ def plan(monkeypatch, body, *, stop=False):
             monkeypatch.setattr(_http, "client", lambda base_url: client)
             return await brain.run("read the label")
 
-    result = asyncio.run(run())
+    try:
+        brain.provider = OpenAICompatibleProvider("test", None, "https://example.invalid")
+        result = asyncio.run(run())
+    finally:
+        brain.tasks.close()
     assert len(requests) == 1
     assert not backend.posted
     return result

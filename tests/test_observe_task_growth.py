@@ -144,3 +144,52 @@ def test_observe_still_carries_the_screen_label_and_mode():
 
     data = with_session(body)
     assert data["jpeg"] and data["seq"] == 1 and data["mode"] and "label" in data
+
+
+def test_observe_skips_omitted_rows_in_the_store():
+    async def body(session):
+        ids = finish(session, 1000)
+        # A full scan takes more than 2,000 SQLite operations even if the
+        # caller discards everything except the eight visible tasks.
+        session.tasks.db.set_progress_handler(lambda: 1, 2000)
+        try:
+            observed = await session.call("observe")
+        finally:
+            session.tasks.db.set_progress_handler(None, 0)
+        assert [t["task_id"] for t in observed["tasks"]] == ids[-8:]
+        assert observed["tasks_omitted"] == 992
+
+    with_session(body)
+
+
+def test_observe_reads_only_visible_titles(monkeypatch):
+    async def body(session):
+        ids = finish(session, 20)
+        session.tasks.activate(ids[1])
+        session.tasks.activate(ids[4])
+        read = []
+        original = session.tasks._row
+
+        def record(row):
+            read.append(row[0])
+            return original(row)
+
+        monkeypatch.setattr(session.tasks, "_row", record)
+        observed = await session.call("observe")
+        assert read == [ids[1], ids[4], *ids[-8:]]
+        assert [t["task_id"] for t in observed["tasks"]] == read
+        assert observed["tasks_omitted"] == 10
+
+    with_session(body)
+
+
+def test_observe_extreme_limits_keep_the_unfinished_tasks():
+    async def body(session):
+        ids = finish(session, 12)
+        session.tasks.activate(ids[1])
+        all_tasks = await session.call("tasks")
+        for limit in (0, -1, -(10**60)):
+            assert session.observed_tasks(limit) == {"tasks": [all_tasks[1]], "tasks_omitted": 11}
+        assert session.observed_tasks(10**60) == {"tasks": all_tasks, "tasks_omitted": 0}
+
+    with_session(body)

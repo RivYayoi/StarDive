@@ -167,6 +167,16 @@ pub struct Envelope {
     pub data: Value,
 }
 
+impl Envelope {
+    fn parse(text: &str) -> Result<Self, String> {
+        // Serde also accepts structs as positional arrays. The wire schema requires an object.
+        if !text.trim_start().starts_with('{') {
+            return Err("bad envelope: expected an object".into());
+        }
+        serde_json::from_str(text).map_err(|e| format!("bad envelope: {e}"))
+    }
+}
+
 // ------------------------------------------------------------------ client -> brain
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -276,8 +286,28 @@ pub struct ClientState {
     pub drive_consent: Option<bool>,
 }
 
+/// The client's identity for a control's nearest enclosing row. Only
+/// equality matters. A row outside the frame may have a private ID.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalRowId(std::sync::Arc<str>);
+
+impl From<&str> for LocalRowId {
+    fn from(id: &str) -> Self {
+        Self(id.into())
+    }
+}
+
+impl std::fmt::Debug for LocalRowId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LocalRowId")
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct AxElement {
+    /// Local comparison only. Never send this ID or accept one from the wire.
+    #[serde(skip)]
+    pub local_row: Option<LocalRowId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n: Option<u32>,
     pub role: String,
@@ -302,6 +332,10 @@ pub struct AxElement {
     /// safety gate; omitted outside a dialog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialog: Option<String>,
+    /// The top-level window the element was read from, when the backend knows
+    /// it. For the client's own check before it acts: never on the wire.
+    #[serde(skip)]
+    pub window: Option<i64>,
     pub x: i64,
     pub y: i64,
     pub w: i64,
@@ -460,6 +494,8 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
@@ -478,7 +514,11 @@ pub enum BrainEvent {
 
 impl BrainEvent {
     pub fn parse(text: &str) -> Result<BrainEvent, String> {
-        let env: Envelope = serde_json::from_str(text).map_err(|e| format!("bad envelope: {e}"))?;
+        let env = Envelope::parse(text)?;
+        // Known events include Other. Leave unknown event names to the match below.
+        if !env.data.is_object() && BRAIN_TO_CLIENT.contains(&env.kind.as_str()) {
+            return Err(format!("bad {} data: expected an object", env.kind));
+        }
         fn data<T: serde::de::DeserializeOwned>(env: &Envelope) -> Result<T, String> {
             serde_json::from_value(env.data.clone()).map_err(|e| format!("bad {} data: {e}", env.kind))
         }

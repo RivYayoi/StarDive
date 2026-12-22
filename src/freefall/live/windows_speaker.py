@@ -63,10 +63,10 @@ class SpeakerConversation(ark.ArkConversation):
         self._cancel_job()
         self._action(clip, reason, cancelled=running and bool(self.job.cancelling()))
 
-    def _previewing(self):
-        return (
-            self._batch and self.speaker.reference is not None and self.confirmation is None and self.vad.in_utterance
-        )
+    def _preview_scope(self):
+        if self._batch and self.speaker.reference is not None and self.confirmation is None and self.vad.in_utterance:
+            return self.scope
+        return None
 
     async def _preview_audio(self, pcm):
         # Serialize use of the speaker extractor with final recognition. A
@@ -201,7 +201,7 @@ class SpeakerConversation(ark.ArkConversation):
             if ready == self.ready:
                 self._stage("recognizing")
             async with asyncio.timeout(self.timeout) as deadline:
-                text = clean_transcript(await ark.recognize(self.backend, pcm, self.rate))
+                text = clean_transcript(await self._recognize(pcm))
             if deadline.expired():
                 raise TimeoutError
             if not self._valid(generation):

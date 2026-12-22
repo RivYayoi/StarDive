@@ -193,3 +193,35 @@ private func doubaoLiveState(enabled: Bool = true) -> AppState {
     #expect(!state.live && state.overlay.model.state == .idle)
     #expect(!state.answerIsProblem && state.answer == "Previous answer")
 }
+
+@MainActor
+@Test func liveStartFailureSurvivesMicShutdownWithoutReplacingAnAnswer() {
+    let state = onboardingState()
+    let session = ClientSession(config: SessionConfig(), overlay: state.overlay)
+    state.session = session
+    state.wire(session)
+    let reason = "Add GEMINI_API_KEY in Settings > Models > API keys, then try Live again."
+    func stopped(_ error: String?) {
+        var data: [String: JSONValue] = ["on": false, "provider": .string(state.selectedLiveProvider)]
+        if let error { data["error"] = .string(error) }
+        session.handle(Envelope(type: EventType.liveState, ts: 1, data: .object(data)))
+    }
+
+    state.live = true
+    state.liveDetail = "Starting"
+    stopped(reason)
+    #expect(!state.live && !state.liveReady && state.liveDetail == nil)
+    #expect(state.overlay.model.state == .error)
+    #expect(state.answerIsProblem && state.answer == reason && state.problemSettingsPane == .models)
+
+    state.showAnswer("Keep this reply")
+    state.live = true
+    stopped(reason)
+    #expect(state.overlay.model.state == .error)
+    #expect(!state.answerIsProblem && state.answer == "Keep this reply")
+
+    state.live = true
+    stopped(nil)
+    #expect(!state.live && state.overlay.model.state == .idle)
+    #expect(!state.answerIsProblem && state.answer == "Keep this reply")
+}

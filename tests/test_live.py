@@ -5,6 +5,7 @@ import asyncio
 import base64
 import json
 import math
+from contextlib import aclosing
 from io import BytesIO
 from unittest.mock import AsyncMock, Mock
 
@@ -359,11 +360,146 @@ def test_openai_crops_cannot_outlive_their_screen(monkeypatch):
     ]
 
 
+def test_qwen_decodes_realtime_output_deltas():
+    async def run():
+        backend = QwenOmniBackend(api_key="fixture")
+        backend._ws = AsyncMock()
+        backend._ws.recv.side_effect = [
+            json.dumps(message)
+            for message in (
+                {"type": "response.text.delta", "delta": "typed reply"},
+                {"type": "response.audio_transcript.delta", "delta": "spoken reply"},
+                {"type": "response.audio.delta", "delta": "AQI="},
+                {"type": "response.done", "response": {"status": "completed"}},
+            )
+        ]
+        stream = backend.events()
+        async with aclosing(stream):
+            events = []
+            async for event in stream:
+                events.append((event.kind, event.text, event.audio))
+                if event.kind == "turn_complete":
+                    break
+            return events
+
+    assert asyncio.run(run()) == [
+        ("transcript_out", "typed reply", b""),
+        ("transcript_out", "spoken reply", b""),
+        ("audio_out", "", b"\x01\x02"),
+        ("turn_complete", "", b""),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("backend_type", "text_event", "transcript_event", "audio_event"),
+    [
+        (
+            OpenAIRealtimeBackend,
+            "response.output_text.delta",
+            "response.output_audio_transcript.delta",
+            "response.output_audio.delta",
+        ),
+        (QwenOmniBackend, "response.text.delta", "response.audio_transcript.delta", "response.audio.delta"),
+    ],
+)
+def test_realtime_ignores_late_output_from_cancelled_responses(backend_type, text_event, transcript_event, audio_event):
+    def call(response_id, call_id):
+        fields = dict(call_id=call_id, name="say", arguments='{"text":"hello"}')
+        if backend_type is QwenOmniBackend:
+            return dict(type="response.function_call_arguments.done", response_id=response_id, **fields)
+        item = dict(type="function_call", status="completed", **fields)
+        return dict(type="response.output_item.done", response_id=response_id, item=item)
+
+    messages = [
+        {"type": "response.done", "response": {"id": "first", "status": "cancelled"}},
+        {"type": "response.done", "response": {"id": "second", "status": "cancelled"}},
+        {"type": text_event, "response_id": "current", "delta": "new "},
+        {"type": text_event, "response_id": "first", "delta": "old text"},
+        {"type": transcript_event, "response_id": "second", "delta": "old transcript"},
+        {"type": audio_event, "response_id": "first", "delta": "CQA="},
+        call("second", "stale"),
+        call("current", "fresh"),
+        {"type": audio_event, "response_id": "current", "delta": "AgA="},
+        {"type": transcript_event, "delta": "reply"},
+        {"type": "response.done", "response": {"id": "current", "status": "completed"}},
+    ]
+
+    async def run():
+        backend = backend_type(api_key="fixture")
+        backend._ws = Mock(recv=AsyncMock(side_effect=map(json.dumps, messages)))
+        async with aclosing(backend.events()) as stream:
+            events = []
+            async for event in stream:
+                events.append(event)
+                if sum(e.kind == "turn_complete" for e in events) == 3:
+                    return events
+
+    assert asyncio.run(run()) == [
+        LiveEvent("interrupted"),
+        LiveEvent("turn_complete"),
+        LiveEvent("interrupted"),
+        LiveEvent("turn_complete"),
+        LiveEvent("transcript_out", text="new "),
+        LiveEvent("tool_call", call_id="fresh", name="say", args={"text": "hello"}),
+        LiveEvent("audio_out", audio=b"\x02\x00"),
+        LiveEvent("transcript_out", text="reply"),
+        LiveEvent("turn_complete"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("backend_type", "text_event", "audio_event"),
+    [
+        (OpenAIRealtimeBackend, "response.output_text.delta", "response.output_audio.delta"),
+        (QwenOmniBackend, "response.text.delta", "response.audio.delta"),
+    ],
+)
+def test_replayed_cancellation_does_not_interrupt_the_next_response(backend_type, text_event, audio_event):
+    cancelled = {
+        "type": "response.done",
+        "event_id": "e1",
+        "response": {"id": "A", "status": "cancelled", "usage": {"input_tokens": 3}},
+    }
+    messages = [
+        cancelled,
+        {"type": text_event, "response_id": "B", "delta": "new "},
+        {"type": audio_event, "response_id": "B", "delta": "AgA="},
+        cancelled,  # Replaying A must not flush B's audio or count A's usage twice.
+        {"type": text_event, "response_id": "B", "delta": "reply"},
+        {"type": audio_event, "response_id": "B", "delta": "AwA="},
+        {"type": "response.done", "response": {"id": "B", "status": "completed", "usage": {"input_tokens": 5}}},
+        {"type": "input_audio_buffer.speech_stopped"},
+    ]
+
+    async def run():
+        backend = backend_type(api_key="fixture")
+        backend._ws = Mock(recv=AsyncMock(side_effect=map(json.dumps, messages)))
+        async with aclosing(backend.events()) as stream:
+            events = []
+            async for event in stream:
+                if event.kind == "activity":
+                    return events
+                events.append(event)
+
+    assert asyncio.run(run()) == [
+        LiveEvent("interrupted"),
+        LiveEvent("usage", usage=Usage(in_text=3)),
+        LiveEvent("turn_complete"),
+        LiveEvent("transcript_out", text="new "),
+        LiveEvent("audio_out", audio=b"\x02\x00"),
+        LiveEvent("transcript_out", text="reply"),
+        LiveEvent("audio_out", audio=b"\x03\x00"),
+        LiveEvent("usage", usage=Usage(in_text=5)),
+        LiveEvent("turn_complete"),
+    ]
+
+
 def local_session():
     cfg = Config(provider="fake:scripted", decider="local", grounder="", live_provider="fake:fixture")
+    image = jpeg()
     s = Session(cfg)
     s.capabilities = {"ax.query"}
-    s.ring.push(Frame(jpeg(), 1280, 831, s.clock.now()))
+    s.ring.push(Frame(image, 1280, 831, s.clock.now()))
     seen = []
 
     async def ax_query():
@@ -372,6 +508,18 @@ def local_session():
 
     s.ax_query = ax_query
     return s, seen
+
+
+def run_with_session(check, *args):
+    # live_stop() leaves the SQLite task store open so Live can restart.
+    async def run():
+        s, seen = local_session()
+        try:
+            return await check(s, seen, *args)
+        finally:
+            await s.close()
+
+    return asyncio.run(run())
 
 
 @pytest.mark.parametrize("in_flight", [False, True])
@@ -440,28 +588,24 @@ def test_live_start_keeps_a_command_started_during_connect(monkeypatch):
 
 
 def test_provider_disconnect_releases_live_session_for_restart():
-    async def run():
-        s, _ = local_session()
+    async def check(s, _):
         s.emit = AsyncMock()
         await s.live_start()
         old = s.live
         old.backend.close = AsyncMock(wraps=old.backend.close)
-        try:
-            await old.backend.q.put(LiveEvent("closed"))
-            await asyncio.wait_for(old.loops[0], 2)
-            assert s.live is None
-            assert all(task.done() for task in old.loops)
-            old.backend.close.assert_awaited_once()
-            await s.live_stop()  # A late client stop must not notify twice.
-            await s.live_start()
-            assert s.live is not None and s.live is not old
-            states = [c.kwargs for c in s.emit.await_args_list if c.args[0] == "live.state"]
-            assert [state["on"] for state in states] == [True, False, True]
-            assert states[1]["error"] == "live session closed"
-        finally:
-            await s.live_stop()
+        await old.backend.q.put(LiveEvent("closed"))
+        await asyncio.wait_for(old.loops[0], 2)
+        assert s.live is None
+        assert all(task.done() for task in old.loops)
+        old.backend.close.assert_awaited_once()
+        await s.live_stop()  # A late client stop must not notify twice.
+        await s.live_start()
+        assert s.live is not None and s.live is not old
+        states = [c.kwargs for c in s.emit.await_args_list if c.args[0] == "live.state"]
+        assert [state["on"] for state in states] == [True, False, True]
+        assert states[1]["error"] == "live session closed"
 
-    asyncio.run(run())
+    run_with_session(check)
 
 
 @pytest.mark.parametrize("text", ["draft notes", "scroll down"])
@@ -540,8 +684,7 @@ def test_live_ax_poll_still_finds_a_target_missing_from_the_table():
 
 
 def test_late_disconnect_cleanup_does_not_turn_off_replacement():
-    async def run():
-        s, _ = local_session()
+    async def check(s, _):
         s.emit = AsyncMock()
         await s.live_start()
         old = s.live
@@ -565,14 +708,12 @@ def test_late_disconnect_cleanup_does_not_turn_off_replacement():
             assert states[-1] is True and states.count(False) <= 1
         finally:
             release.set()
-            await s.live_stop()
 
-    asyncio.run(run())
+    run_with_session(check)
 
 
 def test_live_agent_end_to_end_with_fake_backend():
-    async def run():
-        s, seen = local_session()
+    async def check(s, seen):
         await s.live_start()
         assert isinstance(s.live.backend, FakeLiveBackend)
         # utterance 1, pause, utterance 2, pause: sent like a client mic
@@ -584,12 +725,9 @@ def test_live_agent_end_to_end_with_fake_backend():
             if len(s.live.backend.results) >= 3:
                 break
             await asyncio.sleep(0.05)
-        results = s.live.backend.results
-        trace = s.live.trace
-        await s.live_stop()
-        return results, trace, seen
+        return s.live.backend.results, s.live.trace, seen
 
-    results, trace, seen = asyncio.run(run())
+    results, trace, seen = run_with_session(check)
     acts = [r for n, r in results if n == "act"]
     assert len(acts) == 2 and all(a["ok"] for a in acts), results
     assert acts[0]["done"][0].startswith("click 1036 568")  # search field center
@@ -598,8 +736,7 @@ def test_live_agent_end_to_end_with_fake_backend():
 
 
 def test_act_rejects_raw_coordinates_and_unknown_refs():
-    async def run():
-        s, _ = local_session()
+    async def check(s, _):
         await s.live_start()
         a = s.live
         raw = await a.tool_act(["click 100 100"])
@@ -607,10 +744,9 @@ def test_act_rejects_raw_coordinates_and_unknown_refs():
         found = await a.tool_find("Search button")
         by_ref = await a.tool_act([f"click @{found['ref']}"])
         near = await a.tool_act(["click 1200 567"])  # within 16 px of a find result
-        await s.live_stop()
         return raw, ref, found, by_ref, near
 
-    raw, ref, found, by_ref, near = asyncio.run(run())
+    raw, ref, found, by_ref, near = run_with_session(check)
     assert not raw["ok"] and "raw coordinates" in raw["error"]
     assert not ref["ok"] and "unknown ref" in ref["error"]
     assert found["found"] and found["via"] == "ax"
@@ -618,17 +754,15 @@ def test_act_rejects_raw_coordinates_and_unknown_refs():
 
 
 def test_draw_tool_draws_at_found_targets_and_never_acts():
-    async def run():
-        s, _ = local_session()
+    async def check(s, _):
         await s.live_start()
         a = s.live
         circle = await a.tool_draw(['circle @"Search button" 30'])
         click = await a.tool_draw(["click 10 10"])
         boxed = await a.tool_draw(["box 1 1 5 5 @x"])  # this local session has no overlay to draw it
-        await s.live_stop()
         return circle, click, boxed, s.acted
 
-    circle, click, boxed, acted = asyncio.run(run())
+    circle, click, boxed, acted = run_with_session(check)
     assert circle["ok"] and circle["done"][0].startswith("circle ") and circle["done"][0].split()[3] == "30"
     assert not click["ok"] and "not a draw line" in click["error"]
     assert not boxed["ok"] and "not drawn" in boxed["done"][0]
@@ -636,17 +770,15 @@ def test_draw_tool_draws_at_found_targets_and_never_acts():
 
 
 def test_frame_pacing_fast_when_speaking_slow_when_idle():
-    async def run():
-        s, _ = local_session()
+    async def check(s, _):
         await s.live_start()
         a = s.live
         idle = a.frame_gap()
         a.last_voice_t = s.clock.now()
         talking = a.frame_gap()
-        await s.live_stop()
         return idle, talking
 
-    idle, talking = asyncio.run(run())
+    idle, talking = run_with_session(check)
     assert idle == 3.0 and talking == 1.0
 
 
@@ -658,8 +790,7 @@ def test_live_protocol_events_route_audio_and_stop():
         async def send(self, m):
             self.sent.append(m)
 
-    async def run():
-        s, _ = local_session()
+    async def check(s, _):
         s.ws, s.local = WS(), False
         await s.receive(json.dumps({"type": "live.start", "data": {}}))
         s.media(bytes([2]) + b"\0" * 12 + tone(0.04))
@@ -671,7 +802,7 @@ def test_live_protocol_events_route_audio_and_stop():
         types = [json.loads(m)["type"] for m in s.ws.sent if isinstance(m, str)]
         return heard, s.live, types, len(s.audio)
 
-    heard, live, types, buffered = asyncio.run(run())
+    heard, live, types, buffered = run_with_session(check)
     assert heard > 0 and buffered == 0  # live audio is not buffered for push-to-talk
     assert live is None  # Esc twice ends the live session
     assert types.count("live.state") == 2
@@ -691,22 +822,18 @@ def test_live_voice_reaches_the_client_only_when_it_asked_for_it(data, voiced):
         async def send(self, m):
             self.sent.append(m)
 
-    async def run():
-        s, _ = local_session()
+    async def check(s, _):
         s.ws, s.local = WS(), False
         await s.receive(json.dumps({"type": "live.start", "data": data}))
-        try:
-            await s.live.backend.q.put(LiveEvent("audio_out", audio=b"\x01\x02" * 8))
-            await s.live.backend.q.put(LiveEvent("transcript_out", text="Done."))
-            for _ in range(100):
-                if any(isinstance(m, str) and json.loads(m)["type"] == "live.transcript" for m in s.ws.sent):
-                    break
-                await asyncio.sleep(0.01)
-            return [m[0] for m in s.ws.sent if isinstance(m, bytes)], s.ws.sent
-        finally:
-            await s.live_stop()
+        await s.live.backend.q.put(LiveEvent("audio_out", audio=b"\x01\x02" * 8))
+        await s.live.backend.q.put(LiveEvent("transcript_out", text="Done."))
+        for _ in range(100):
+            if any(isinstance(m, str) and json.loads(m)["type"] == "live.transcript" for m in s.ws.sent):
+                break
+            await asyncio.sleep(0.01)
+        return [m[0] for m in s.ws.sent if isinstance(m, bytes)], s.ws.sent
 
-    voice, sent = asyncio.run(run())
+    voice, sent = run_with_session(check)
     assert any(isinstance(m, str) and json.loads(m)["type"] == "live.transcript" for m in sent)
     assert voice == ([3] if voiced else [])
 
@@ -802,8 +929,7 @@ def test_live_discarded_reply_never_runs_or_reaches_the_gate(monkeypatch, comple
 
 
 def test_scripted_models_need_dry_run_or_a_declared_target_app():
-    async def run():
-        s, _ = local_session()
+    async def check(s, _):
         s.local = False
         s.modes = {"dry-run", "background", "drive"}
         s.mode = "background"
@@ -814,10 +940,9 @@ def test_scripted_models_need_dry_run_or_a_declared_target_app():
         out["bg_target"] = s.scripted_ok("background")
         s.consent = True
         out["drive_target"] = s.scripted_ok("drive")
-        await s.live_stop()
         return out
 
-    out = asyncio.run(run())
+    out = run_with_session(check)
     assert out["dry"] and not out["bg_no_target"] and out["bg_target"] and not out["drive_target"]
     assert out["live_act_no_target"][0].startswith("denied")
 
@@ -897,8 +1022,7 @@ def test_a_repeat_guard_skip_counts_as_not_run():
 
 
 def test_tool_act_stops_after_a_refused_confirm_on_a_name_that_says_ok():
-    async def run(name):
-        s, _ = local_session()
+    async def check(s, _, name):
         agent = LiveAgent.__new__(LiveAgent)
         agent.s = s
         agent.refs = {}
@@ -918,14 +1042,13 @@ def test_tool_act_stops_after_a_refused_confirm_on_a_name_that_says_ok():
         return out, seen
 
     for name in NAMES_THAT_LOOK_OK:
-        out, seen = asyncio.run(run(name))
+        out, seen = run_with_session(check, name)
         assert not out["ok"] and "not confirmed" in out["error"], name
         assert seen == ['type "pay"'], name  # the rest of the batch did not run
 
 
 def test_tool_act_does_not_stop_after_typing_those_words():
-    async def run():
-        s, _ = local_session()
+    async def check(s, _):
         agent = LiveAgent.__new__(LiveAgent)
         agent.s = s
         agent.refs = {}
@@ -945,15 +1068,14 @@ def test_tool_act_does_not_stop_after_typing_those_words():
         denied = await agent.tool_act(['type "hello"', "press return", 'type "after"'])
         return typed, denied, seen
 
-    typed, denied, seen = asyncio.run(run())
+    typed, denied, seen = run_with_session(check)
     assert typed["ok"] and len(typed["done"]) == 2
     assert not denied["ok"] and "denied:" in denied["error"]
     assert seen == ['type "busy"', 'type "error log"', 'type "hello"', "press return"]
 
 
 def test_live_act_blocks_another_turn_until_it_finishes():
-    async def run():
-        s, _ = local_session()
+    async def check(s, _):
         entered = asyncio.Event()
         release = asyncio.Event()
 
@@ -963,23 +1085,22 @@ def test_live_act_blocks_another_turn_until_it_finishes():
 
         s.fresh = fresh
         first = asyncio.create_task(s.live_act(["press escape"]))
-        await entered.wait()
-        assert s.acting
-        second = await s.live_act(["press tab"])
-        with pytest.raises(ValueError, match="busy"):
-            await s.start("scroll down")
-        release.set()
-        done = await first
+        try:
+            await entered.wait()
+            assert s.acting
+            second = await s.live_act(["press tab"])
+            with pytest.raises(ValueError, match="busy"):
+                await s.start("scroll down")
+        finally:
+            release.set()
+            done = await first
         assert not s.acting
         s.idle()
         s.job = asyncio.create_task(asyncio.Event().wait())
-        try:
-            busy = await s.live_act(["press escape"])
-        finally:
-            s.job.cancel()
+        busy = await s.live_act(["press escape"])
         return second, done, busy
 
-    second, done, busy = asyncio.run(run())
+    second, done, busy = run_with_session(check)
     assert second[0].startswith("busy")
     assert done[-1].startswith("press escape") and "(ok" in done[-1]
     assert busy[0].startswith("busy") and not busy[0].startswith("press")
@@ -1400,8 +1521,7 @@ def test_live_agent_cancels_inflight_tool_on_tool_cancel():
             cancelled.set()
             raise
 
-    async def run():
-        s, _ = local_session()
+    async def check(s, _):
         await s.live_start()
         agent: LiveAgent = s.live
         agent.tool_act = slow_act  # type: ignore[method-assign]
@@ -1412,34 +1532,48 @@ def test_live_agent_cancels_inflight_tool_on_tool_cancel():
         await asyncio.wait_for(cancelled.wait(), 1)
         await asyncio.sleep(0)
         assert agent.backend.send_tool_result.await_count == 0
-        await s.live_stop()
 
-    asyncio.run(run())
+    run_with_session(check)
 
 
-def test_live_missing_key_keeps_session_available_for_retry(monkeypatch, capsys):
+@pytest.mark.parametrize(
+    ("spec", "key_account"),
+    [
+        ("gemini-live:gemini-live-1", "GEMINI_API_KEY"),
+        ("gemini-duplex:gemini-live-duplex-1", "GEMINI_API_KEY"),
+        ("openai-realtime:gpt-realtime-2.1", "OPENAI_API_KEY"),
+        ("qwen:qwen3.8-omni-flash-realtime", "DASHSCOPE_API_KEY"),
+    ],
+)
+def test_live_missing_key_keeps_session_available_for_retry(monkeypatch, capsys, spec, key_account):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
 
     async def run():
         s, _ = local_session()
+        if spec.startswith("qwen:"):
+            s.cfg.bailian_workspace = "fixture"  # The app uses the workspace backend.
         s.owner = True  # the app that started the brain names the user's Live choice
         s.emit = AsyncMock()
         try:
-            spec = "gemini-live:gemini-4-live"
             await s.receive(json.dumps({"type": "live.start", "data": {"provider": spec}}))
             assert s.live is None
             event = s.emit.await_args
             assert event.args == ("live.state",) and event.kwargs["on"] is False
             assert event.kwargs["provider"] == spec
-            assert "GEMINI_API_KEY" in event.kwargs["error"]
+            assert "Settings > Models > API keys" in event.kwargs["error"]
+            assert key_account in event.kwargs["error"]
             await s.receive(json.dumps({"type": "live.start", "data": {}}))
             assert s.live is not None
         finally:
             await s.close()
 
     asyncio.run(run())
-    assert "GEMINI_API_KEY" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert key_account in err
+    assert err.count("Live startup failed (") == 1
 
 
 def test_live_connection_failure_closes_backend_and_redacts_error(monkeypatch, capsys):
@@ -1495,3 +1629,104 @@ def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, ca
     for text in (shown, log):
         assert "InvalidProxy" in text and "127.0.0.1:9" in text
         assert "Pr0xy" not in text and "S3cret" not in text, text
+
+
+@pytest.mark.parametrize(
+    "platform, mode, scope, target, local, opens",
+    [
+        ("macos", "drive", "screen", None, False, True),
+        ("macos", "background", "screen", None, False, True),
+        ("macos", "guide", "screen", None, False, False),
+        ("macos", "dry-run", "screen", None, False, False),
+        ("macos", "drive", "app", "Fixture", False, False),
+        ("macos", "background", "app", None, False, False),
+        ("macos", "drive", "screen", None, True, False),
+        ("windows", "drive", "screen", None, False, False),
+        ("linux", "background", "screen", None, False, False),
+    ],
+)
+def test_live_prompt_uses_the_clients_keyboard_and_scope(platform, mode, scope, target, local, opens):
+    async def run():
+        s = Session(Config(provider="fake", decider="local"), ws=None if local else AsyncMock())
+        s.mode, s.platform, s.capture_mode, s.target_app = mode, platform, scope, target
+        backend = FakeLiveBackend()
+        agent = LiveAgent(s, backend, None, None)
+        try:
+            await agent.start()
+            computer = {"macos": "Mac", "windows": "Windows", "linux": "Linux"}[platform]
+            key = "cmd" if platform == "macos" else "ctrl"
+            assert computer in backend.system and f"press {key}+a" in backend.system
+            assert ('open "Name"' in backend.system) == opens
+            assert ("Spotlight" in backend.system and "cmd+tab" in backend.system) == opens
+            assert set(backend.tools) == {"act", "find", "check", "say", "draw", "task"}
+            if opens:
+                line = 'open "Fixture"'
+                s.live_act = AsyncMock(return_value=[f"{line} (denied: not confirmed)"])
+                result = await agent.tool_act([line, "press enter"])
+                assert not result["ok"]
+                s.live_act.assert_awaited_once_with([line])
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "client, platform, key, opens",
+    [
+        ("StarDive.app/0.0", None, "cmd+a", True),
+        ("StarDive.app/0.0", "windows", "ctrl+a", False),
+        ("StarDive.app/0.0", "linux", "ctrl+a", False),
+        ("StarDive.app/0.0-extra", None, "tab", False),
+        ("StarDive.app/", None, "tab", False),
+        ("StarDive.app/0.0.12", None, "tab", False),
+        ("Freefall.app/0.0", None, "tab", False),
+        ("unrelated/0.0", None, "tab", False),
+        (None, None, "tab", False),
+    ],
+)
+def test_live_keyboard_hint_never_changes_session_authority(client, platform, key, opens):
+    async def run():
+        s = Session(Config(provider="fake", decider="local"), ws=AsyncMock())
+        s.emit = AsyncMock()
+        backend = FakeLiveBackend()
+        agent = LiveAgent(s, backend, None, None)
+        try:
+            data = {"mode": "background", "modes": ["background"], "capture": "screen"}
+            if client is not None:
+                data["client"] = client
+            if platform is not None:
+                data["platform"] = platform
+            await s.create(data)
+            await agent.start()
+            assert f"press {key}" in backend.system
+            assert ('open "Name"' in backend.system) == opens
+            assert s.platform == platform
+            assert s.confirmations and not s.owner and not s.consent and not s.pending
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("host, key", [("win32", "ctrl+a"), ("linux", "ctrl+a"), ("darwin", "cmd+a")])
+def test_local_live_session_keeps_its_own_keyboard_without_open(monkeypatch, host, key):
+    from types import SimpleNamespace
+
+    async def run():
+        monkeypatch.setattr("freefall.live.agent.sys", SimpleNamespace(platform=host))
+        s = Session(Config(provider="fake", decider="local"), ws=None)
+        s.mode = "background"
+        backend = FakeLiveBackend()
+        agent = LiveAgent(s, backend, None, None)
+        try:
+            await agent.start()
+            assert f"press {key}" in backend.system
+            assert 'open "Name"' not in backend.system
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())

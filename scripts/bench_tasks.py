@@ -22,7 +22,7 @@ GOALS = {
     "scroll": {"scrolled": 1},
     "find": {"find_open": True},
     "undo": {"query": "Original"},
-    "answer": {"answer": "No search yet"},
+    "answer": None,  # Read the label present at the start of this attempt.
 }
 INSTRUCTIONS = {
     "search": ("Search for Jev.", "搜索 Jev。"),
@@ -37,8 +37,21 @@ INSTRUCTIONS = {
 MAX_STEPS = 12
 
 
-def same(a, b):
-    return type(a) is type(b) and a == b
+def same(a, b, *, nested=False):
+    if type(a) is not type(b):
+        # Keep numeric equality inside containers, but never equate a boolean with a number.
+        return nested and type(a) in (int, float) and type(b) in (int, float) and a == b
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k], nested=True) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(same(x, y, nested=True) for x, y in zip(a, b, strict=True))
+    return a == b
+
+
+def unchanged(a, b):
+    if a is None or b is None:
+        return a is b
+    return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
 
 
 def score(trace):
@@ -47,6 +60,10 @@ def score(trace):
     steps = trace["steps"]
     if not isinstance(initial, dict) or not isinstance(steps, list) or type(trace["claimed"]) is not bool:
         raise ValueError("expected initial state, ordered steps and a completion flag")
+    if goal is None:
+        if not isinstance(initial.get("result"), str):
+            raise ValueError("expected the initial result label")
+        goal = {"answer": initial["result"]}
     if not goal.keys() <= initial.keys() or all(same(initial[k], v) for k, v in goal.items()):
         raise ValueError("incomplete or already satisfied initial state")
     protected = initial.keys() - goal.keys()
@@ -71,10 +88,10 @@ def score(trace):
         observed = step.get("observed")
         if observed is not None and not isinstance(observed, dict):
             raise ValueError("invalid observation")
-        signature = (step.get("action"), observed)
-        if signature == previous and ack is not None:
+        action = step.get("action")
+        if ack is not None and previous is not None and action == previous[0] and unchanged(previous[1], observed):
             repeated += 1
-        previous = signature
+        previous = (action, observed)
         if (
             observed is not None
             and changed is None
@@ -100,7 +117,7 @@ def score(trace):
         task=trace["task"],
         status=outcome,
         claimed=trace["claimed"],
-        false_completion=trace["claimed"] and outcome in {"wrong_state", "side_effect"},
+        false_completion=trace["claimed"] and (changed is not None or outcome == "wrong_state"),
         first_verified_ms=first_verified,
         first_protected_change=changed,
         steps=min(len(steps), MAX_STEPS),

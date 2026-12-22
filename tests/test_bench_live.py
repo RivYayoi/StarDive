@@ -168,6 +168,83 @@ def test_bench_picks_bundled_native_client_or_override(monkeypatch, tmp_path, ov
         asyncio.run(bench_live.bench_live(args, Config()))
 
 
+@pytest.mark.parametrize(
+    "search_s, open_s, trip_on, reads, ok",
+    [
+        (0, 0.9996, None, 2, True),  # rounds to 1000 ms in the report
+        (1, 0, None, 1, False),
+        (1.225, 0, None, 1, False),
+        (0.25, 0.75, None, 2, False),
+        (0, 1.0004, None, 2, False),  # also rounds to 1000 ms
+        (0.9496, None, None, 3, False),  # still closed after a full poll and a 0.4 ms remainder
+        (0, 0, "result-label", 1, False),
+        (0, 0, "opened-label", 2, False),
+    ],
+)
+def test_only_timely_labels_from_an_uninterrupted_run_count(
+    monkeypatch, tmp_path, search_s, open_s, trip_on, reads, ok
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from freefall.privacy import FrameGuard
+
+    now = 0.0
+    clock = SimpleNamespace(now=lambda: now, monotonic=lambda: now)
+    monkeypatch.setattr(bench_live, "time", clock)  # Leave asyncio's clock alone.
+    bench = make_bench(tmp_path)
+    guard = FrameGuard()
+    session = Mock(clock=clock, live=None, job=None, acted=[], action_times=[], receive=AsyncMock(), stop=AsyncMock())
+    session.ring.newest.return_value.jpeg = b"fixture"
+    proc = Mock(returncode=None, wait=AsyncMock())
+    monkeypatch.setattr(bench, "fixture_up", AsyncMock())
+    monkeypatch.setattr(bench, "client_up", AsyncMock(return_value=(proc, session, Mock())))
+    monkeypatch.setattr(bench_live, "assert_private", AsyncMock(return_value=guard))
+    labels = []
+    waits = []
+
+    async def sleep(delay):
+        nonlocal now
+        assert 0 < delay <= 0.05 and len(waits) < 2
+        waits.append(delay)
+        now += delay
+
+    if open_s is None:
+        # Only the polling task should advance the clock.
+        monkeypatch.setattr(bench_live, "guard_watchdog", AsyncMock())
+        monkeypatch.setattr(bench_live.asyncio, "sleep", sleep)
+
+    async def read(ident):
+        nonlocal now
+        labels.append(ident)
+        if ident == "opened-label" and open_s is None:
+            return "Nothing opened"
+        now += search_s if ident == "result-label" else open_s
+        if ident == trip_on:
+            guard.tripped = "fixture changed"
+        return bench_live.EXPECT_SEARCH if ident == "result-label" else bench_live.EXPECT_OPEN
+
+    monkeypatch.setattr(bench, "read_label", read)
+    try:
+        result = asyncio.run(
+            bench.run_one("planner", 7, b"", 24000, (0, 0), live_provider="fake", planner="fake", timeout_s=1)
+        )
+    finally:
+        session.telemetry.close()  # The mock session has no disconnect cleanup.
+
+    row = bench_live.summary([result])[0]
+    assert labels == ["result-label"] + ["opened-label"] * (reads - 1)
+    if open_s is None:
+        assert waits == pytest.approx([0.05, 0.0004])
+    assert result.search_done == (search_s if reads > 1 else None)
+    assert result.guard_tripped == ("fixture changed" if trip_on else None)
+    assert result.ok is ok and result.verified == (now if ok else None)
+    assert row["runs"] == 1 and row["verified"] == int(ok)
+    assert row["failed_runs"] == ([] if ok else [7])
+    assert row["end_to_verified_ms"]["n"] == int(ok)
+    assert result.end_to_verified_ms == (1000 if ok else None)
+
+
 # ------------------------------------------------------- latency reporting (#72)
 def run(mode="planner", i=1, client="headless", ok=True, **ms):
     r = bench_live.RunResult(mode, i, client, ok=ok)
@@ -198,6 +275,46 @@ def test_first_action_marks_split_where_the_time_went():
     r = run()
     bench_live.first_marks(r, [dict(line="click 1 2", frame_t=10.0, decided_t=11.0, posted_t=None, acked_t=11.5)])
     assert r.frame_to_decided_ms == 1000 and r.decided_to_posted_ms is None and r.posted_to_acked_ms is None
+
+
+@pytest.mark.parametrize("posted", [10.9999, 11.0341, 11.05])
+def test_inconsistent_first_post_keeps_the_run_but_neither_split(posted):
+    r = run(i=2, ok=False, end_to_first_ms=-120)
+    bench_live.first_marks(r, [dict(frame_t=10.0, decided_t=11.0, posted_t=posted, acked_t=11.034)])
+    assert r.first_posted == posted and r.frame_to_decided_ms == 1000
+    assert r.decided_to_posted_ms is None and r.posted_to_acked_ms is None
+    assert r.notes
+    valid = run(i=1, decided_to_posted_ms=30, posted_to_acked_ms=4)
+    row = bench_live.summary([valid, r])[0]
+    assert row["failed_runs"] == [2] and row["end_to_first_ms"]["median"] == -120
+    assert row["decided_to_posted_ms"] == {"n": 1, "median": 30, "p95": 30}
+    assert row["posted_to_acked_ms"] == {"n": 1, "median": 4, "p95": 4}
+
+
+def test_first_post_tied_with_ack_after_clock_conversion():
+    # Subtracting two client-clock readings can put an exact tie a fraction of a nanosecond past the ack.
+    r = run()
+    posted = 10.630 + (0.104 - 10.100)
+    bench_live.first_marks(r, [dict(frame_t=0.104, decided_t=0.6, posted_t=posted, acked_t=0.634)])
+    assert (r.decided_to_posted_ms, r.posted_to_acked_ms) == (34, 0)
+    assert not r.notes
+
+
+def test_first_action_round_trip_uses_the_session_clock_even_without_a_usable_post_time():
+    results = []
+    for i, posted in enumerate((11.031, 11.048, 11.095, None), 1):
+        r = run(i=i)
+        bench_live.first_marks(r, [dict(frame_t=10.0, decided_t=11.0, posted_t=posted, acked_t=11.079)])
+        results.append(r)
+    row = bench_live.summary(results)[0]
+    assert row["decided_to_acked_ms"] == {"n": 4, "median": 79, "p95": 79}
+    assert row["posted_to_acked_ms"]["n"] == 2
+    table = bench_live.table(results)
+    assert "| First action decision to acknowledgement (ms) | 79 / 79 (4) |" in table
+    assert table.count("(estimated ms)") == 2
+    raw = bench_live.asdict(results[0])
+    assert "decided_to_acked_ms" not in raw
+    assert bench_live.RunResult(**raw).decided_to_acked_ms == 79
 
 
 def test_summary_and_table_report_runs_success_rate_median_p95_and_failures():
@@ -244,7 +361,8 @@ def test_bench_runs_each_client_and_writes_the_summary(monkeypatch, tmp_path):
     (tmp_path / "app/build/FixtureApp.app").mkdir(parents=True)
     (tmp_path / "app/build/stardive-client").touch()
     monkeypatch.setattr(bench_live, "read_wav", lambda _path: (b"\x00\x00" * 480, 24000))
-    monkeypatch.setattr(bench_live.subprocess, "run", lambda *a, **k: None)
+    monkeypatch.setattr(bench_live.subprocess, "run", lambda *a, **kw: pytest.fail("blocking FixtureApp command"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=StubProcess()))
     seen = []
 
     class FakeBench(bench_live.Bench):
@@ -319,3 +437,175 @@ def test_bench_refuses_an_unknown_client_before_any_run(monkeypatch, tmp_path):
         ]
     )
     assert asyncio.run(bench_live.bench_live(args, Config())) == 2
+
+
+@pytest.mark.parametrize("command", ["pkill", "open"])
+@pytest.mark.parametrize("repeat", [False, True])
+def test_cancelled_fixture_command_is_reaped(monkeypatch, tmp_path, command, repeat):
+    calls = []
+    waiting, reaping, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    killed, reaped = [], []
+
+    class Child:
+        def kill(self):
+            killed.append(command)
+
+        async def wait(self):
+            if not killed:
+                waiting.set()
+                await asyncio.Event().wait()
+            reaping.set()
+            await finish.wait()
+            reaped.append(command)
+            return -9
+
+    async def launch(*argv):
+        calls.append(argv)
+        return Child() if argv[0] == command else StubProcess(returncode=1)
+
+    tick = asyncio.sleep
+    monkeypatch.setattr(bench_live.subprocess, "run", lambda *a, **kw: pytest.fail("blocking FixtureApp command"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    async def run():
+        task = asyncio.create_task(make_bench(tmp_path).fixture_up())
+        ready = asyncio.create_task(waiting.wait())
+        try:
+            async with asyncio.timeout(3):
+                await asyncio.wait([task, ready], return_when=asyncio.FIRST_COMPLETED)
+                if task.done():
+                    await task
+                task.cancel()
+                if repeat:
+                    await reaping.wait()
+                    task.cancel()
+                    await tick(0)
+                    assert not task.done()
+                finish.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        finally:
+            finish.set()
+            task.cancel()
+            ready.cancel()
+            await asyncio.gather(task, ready, return_exceptions=True)
+
+    asyncio.run(run())
+    assert killed == reaped == [command]
+    expected = [("pkill", "-x", "FixtureApp")]
+    if command == "open":
+        expected.append(("open", "-g", "-n", str(tmp_path / "fixture")))
+    assert calls == expected
+
+
+def test_fixture_open_failure_is_still_reported(monkeypatch, tmp_path):
+    launch = AsyncMock(side_effect=[StubProcess(returncode=1), StubProcess(returncode=2)])
+    monkeypatch.setattr(bench_live.subprocess, "run", lambda *a, **kw: pytest.fail("blocking FixtureApp command"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    with pytest.raises(bench_live.subprocess.CalledProcessError) as error:
+        asyncio.run(make_bench(tmp_path).fixture_up())
+    assert error.value.returncode == 2
+    assert list(error.value.cmd) == ["open", "-g", "-n", str(tmp_path / "fixture")]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_failed_fixture_cleanup_closes_the_listener_and_preserves_cancellation(monkeypatch, tmp_path, cancel):
+    from unittest.mock import Mock
+
+    from freefall.cli import build_parser
+
+    fixture = tmp_path / "fixture"
+    fixture.mkdir()
+    client = tmp_path / "client"
+    client.touch()
+    args = build_parser().parse_args(
+        [
+            "bench",
+            "live",
+            "--fixture",
+            str(fixture),
+            "--freefall",
+            str(client),
+            "--out-dir",
+            str(tmp_path),
+            "--wav",
+            "fake.wav",
+            "--planner",
+            "fake:other",
+            "--runs",
+            "1",
+            "--modes",
+            "planner",
+            "--pause",
+            "0",
+        ]
+    )
+    listener = Mock()
+
+    async def start(self):
+        self.server = listener
+
+    async def trial(*args, **kwargs):
+        if cancel:
+            raise asyncio.CancelledError("interrupted")
+        return run()
+
+    monkeypatch.setattr(bench_live.Bench, "start_brain", start)
+    monkeypatch.setattr(bench_live.Bench, "run_one", trial)
+    monkeypatch.setattr(bench_live, "read_wav", lambda p: (bytes(960), 24000))
+    monkeypatch.setattr(bench_live.subprocess, "run", Mock(side_effect=OSError("fixture cleanup")))
+    launch = AsyncMock(side_effect=OSError("fixture cleanup"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    with pytest.raises(asyncio.CancelledError if cancel else OSError):
+        asyncio.run(bench_live.bench_live(args, Config()))
+    listener.close.assert_called_once_with()
+    launch.assert_awaited_once_with("pkill", "-x", "FixtureApp")
+
+
+@pytest.mark.parametrize("failure", [asyncio.CancelledError("second"), OSError("late cleanup")])
+def test_the_first_cancellation_survives_final_cleanup(monkeypatch, tmp_path, failure):
+    from unittest.mock import Mock
+
+    from freefall.cli import build_parser
+
+    client = tmp_path / "client"
+    client.touch()
+    args = build_parser().parse_args(
+        [
+            "bench",
+            "live",
+            "--fixture",
+            str(tmp_path),
+            "--freefall",
+            str(client),
+            "--out-dir",
+            str(tmp_path),
+            "--wav",
+            "synthetic.wav",
+            "--planner",
+            "fake:other",
+            "--runs",
+            "1",
+            "--modes",
+            "planner",
+            "--pause",
+            "0",
+        ]
+    )
+    first = asyncio.CancelledError("first")
+    listener = Mock()
+
+    async def start(self):
+        self.server = listener
+
+    monkeypatch.setattr(bench_live.Bench, "start_brain", start)
+    monkeypatch.setattr(bench_live.Bench, "run_one", AsyncMock(side_effect=first))
+    monkeypatch.setattr(bench_live, "read_wav", lambda p: (bytes(960), 24000))
+    monkeypatch.setattr(bench_live.subprocess, "run", Mock(side_effect=failure))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(side_effect=failure))
+    with pytest.raises(asyncio.CancelledError) as error:
+        asyncio.run(bench_live.bench_live(args, Config()))
+    assert error.value is first
+    listener.close.assert_called_once_with()

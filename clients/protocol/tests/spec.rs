@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use freefall_protocol::brain::*;
-use freefall_protocol::{BRAIN_TO_CLIENT, CLIENT_TO_BRAIN};
+use freefall_protocol::{BRAIN_TO_CLIENT, BrainEvent, CLIENT_TO_BRAIN};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -203,6 +203,18 @@ fn brain_payloads_round_trip_with_every_field() {
 }
 
 #[test]
+fn client_envelope_must_be_an_object() {
+    assert!(Incoming::parse(r#"  {"type":"live.stop","data":{}}"#).is_ok());
+    assert!(Incoming::parse(r#"  ["live.stop",null,null,0,{}]"#).is_err());
+}
+
+#[test]
+fn brain_envelope_must_be_an_object() {
+    assert!(BrainEvent::parse(r#" {"type":"computer.label.updated","data":{"label":"Ready"}}"#).is_ok());
+    assert!(BrainEvent::parse(r#" ["computer.label.updated",null,null,0,{"label":"Ready"}]"#).is_err());
+}
+
+#[test]
 fn unknown_fields_and_wrong_directions_are_refused() {
     let bad = ClientEvent::decode(
         "confirm.reply",
@@ -219,6 +231,42 @@ fn unknown_fields_and_wrong_directions_are_refused() {
             task_id: TaskId::Str("7".into())
         })
     );
+}
+
+#[test]
+fn brain_event_data_must_be_an_object() {
+    let label = r#"{"type":"computer.label.updated","data":{"label":"Listening"}}"#;
+    assert!(matches!(BrainEvent::parse(label), Ok(BrainEvent::Label(v)) if v.label == "Listening"));
+    assert!(BrainEvent::parse(r#"{"type":"computer.label.updated","data":["Listening"]}"#).is_err());
+}
+
+#[test]
+fn other_brain_events_still_require_object_data() {
+    assert_eq!(
+        BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"0001"}}"#).unwrap(),
+        BrainEvent::Other("clock.report".into())
+    );
+    assert!(BrainEvent::parse(r#"{"type":"clock.report","data":[]}"#).is_err());
+}
+
+#[test]
+fn an_unknown_event_keeps_its_diagnostic_even_with_array_data() {
+    let text = r#"{"type":"future.event","data":[]}"#;
+    assert_eq!(BrainEvent::parse(text).unwrap_err(), "unknown event future.event");
+    assert_eq!(Incoming::parse(text).unwrap_err(), "not a client event: future.event");
+}
+
+#[test]
+fn client_event_data_must_be_an_object() {
+    assert_eq!(
+        ClientEvent::decode("live.stop", json!({})).unwrap(),
+        ClientEvent::LiveStop
+    );
+    assert!(ClientEvent::decode("live.stop", json!([])).is_err());
+
+    let frame = Incoming::parse(r#"{"type":"media.frame.meta","data":{"seq":1}}"#).unwrap();
+    assert!(matches!(frame.event, ClientEvent::FrameMeta(meta) if meta.seq == 1));
+    assert!(Incoming::parse(r#"{"type":"media.frame.meta","data":[1]}"#).is_err());
 }
 
 #[test]

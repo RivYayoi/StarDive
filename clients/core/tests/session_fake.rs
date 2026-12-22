@@ -296,6 +296,59 @@ fn private_background_session_acts_on_the_target_without_the_pointer() {
 }
 
 #[test]
+fn an_element_command_cannot_follow_an_ok_button_into_another_dialog() {
+    let tree = |dialog: Option<&str>, x| {
+        let ok = button("OK", [x, 300, 80, 30], true);
+        match dialog {
+            Some(title) => AxNode {
+                role: "window".into(),
+                title: Some(title.into()),
+                owner: Some(APP),
+                rect: [0, 0, 800, 480],
+                dialog: true,
+                children: vec![ok],
+                ..Default::default()
+            },
+            None => ok,
+        }
+    };
+    let open = Some("Open document?");
+    let discard = Some("Discard changes?");
+    for (before, after, x, stale) in [
+        (open, open, 600, false),
+        (open, open, 605, true),
+        (open, discard, 600, true),
+        (None, discard, 600, true),
+        (open, None, 600, true),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        h.tree.borrow_mut().push(tree(before, 600));
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(table["elements"][0]["dialog"], json!(before));
+
+        h.tree.borrow_mut()[0] = tree(after, x);
+        let result = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": "press #1", "frame_seq": 1, "mode": "background",
+                    "element": {"table": table["table"], "n": 1}}]),
+        );
+        if stale {
+            assert_eq!(result[0]["error"], "stale_target", "{before:?} -> {after:?}");
+            assert!(h.acted.borrow().is_empty());
+            assert!(h.posted.borrow().is_empty());
+            assert!(!c.stopped());
+        } else {
+            assert_eq!(result[0]["observed"]["via"], "ax-press");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
 fn background_refuses_focus_stealing_element_lines_and_says_why() {
     // #747: in Background mode a focus line, or a press on a text field (which
     // focuses it), would pull the target to the front. The client refuses it
@@ -346,6 +399,193 @@ fn background_refuses_focus_stealing_element_lines_and_says_why() {
     let acted = h.acted.borrow();
     assert_eq!(acted.len(), 2, "the refused lines never reached the backend: {acted:?}");
     assert!(acted.iter().all(|(_, a)| *a != AxAction::Focus));
+}
+
+fn item_row(id: Option<&str>) -> AxNode {
+    let mut remove = button("Remove", [450, 120, 100, 26], true);
+    remove.id = Some("remove".into());
+    AxNode {
+        role: "row".into(),
+        owner: Some(APP),
+        enabled: true,
+        title: Some("Item".into()),
+        id: id.map(str::to_owned),
+        rect: [20, 100, 550, 60],
+        children: vec![remove],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn numbered_button_rechecks_its_enclosing_row() {
+    for (before, after, child_id, stale) in [
+        (Some("A"), Some("B"), "remove", true),
+        (Some("A"), None, "remove", true),
+        (Some("A"), Some("A"), "remove", false),
+        (Some("A"), Some("A"), "other", true),
+        (None, Some("B"), "remove", false),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        h.tree.borrow_mut().push(item_row(before));
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(table["elements"][0]["id"], json!(before));
+        assert_eq!(table["elements"][1]["title"], "Remove");
+
+        let mut row = item_row(after);
+        row.children[0].id = Some(child_id.into());
+        h.tree.borrow_mut()[0] = row;
+        let result = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id":"c1", "line":"press #2", "frame_seq":1, "mode":"background", "element":{"table":"t1","n":2}}]),
+        );
+        assert_eq!(h.ax_reads.borrow().len(), 2);
+        if stale {
+            assert_eq!(result[0]["error"], "stale_target", "{before:?} -> {after:?}");
+            assert!(h.acted.borrow().is_empty());
+        } else {
+            assert_eq!(result[0]["observed"]["via"], "ax-press");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn nested_button_uses_the_nearest_row_with_an_id() {
+    for (inner_id, stale) in [(Some("child"), false), (None, true), (Some(""), true)] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        let mut outer = item_row(Some("A"));
+        outer.rect = [10, 80, 580, 100];
+        outer.children = vec![item_row(inner_id)];
+        h.tree.borrow_mut().push(outer);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(table["elements"][2]["title"], "Remove");
+
+        h.tree.borrow_mut()[0].id = Some("B".into());
+        let result = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id":"c1", "line":"press #3", "frame_seq":1, "mode":"background", "element":{"table":"t1","n":3}}]),
+        );
+        assert_eq!(h.ax_reads.borrow().len(), 2);
+        if stale {
+            assert_eq!(result[0]["error"], "stale_target", "inner ID {inner_id:?}");
+            assert!(h.acted.borrow().is_empty());
+        } else {
+            assert_eq!(result[0]["observed"]["via"], "ax-press");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_private_row_id_never_crosses_the_wire() {
+    let mut row = item_row(Some("offscreen-row"));
+    row.rect[2] = 4000;
+    let (elements, _) = freefall_client_core::privacy::element_table(&[row], APP, [640, 400]);
+    assert_eq!(elements.len(), 1);
+    let button = &elements[0];
+    assert!(button.local_row.is_some());
+    assert!(!format!("{button:?}").contains("offscreen-row"));
+    let mut wire = json!(button);
+    assert!(wire.get("local_row").is_none());
+    wire["local_row"] = json!("foreign-row");
+    let decoded: AxElement = serde_json::from_value(wire).unwrap();
+    assert!(decoded.local_row.is_none());
+}
+
+#[test]
+fn changing_only_a_local_row_id_issues_a_fresh_table() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let mut row = item_row(Some("local-row-A"));
+    // Only the button is in frame. Its row's centre is outside the capture.
+    row.rect = [20, 100, 4000, 60];
+    h.tree.borrow_mut().push(row);
+    let mut capture = || {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements")
+    };
+    let first = capture();
+    assert_eq!(first["elements"].as_array().unwrap().len(), 1);
+    assert_eq!(first["elements"][0]["title"], "Remove");
+    assert!(!first.to_string().contains("local-row-A"));
+    assert_eq!(capture()["unchanged"], true);
+    h.tree.borrow_mut()[0].id = Some("B".into());
+    let next = capture();
+    assert_ne!(first["table"], next["table"]);
+    assert_eq!(first["elements"], next["elements"]);
+    assert_eq!(capture()["unchanged"], true);
+}
+
+#[test]
+fn typing_requires_a_fresh_table_after_a_field_value_changes() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().push(AxNode {
+        role: "field".into(),
+        value: Some("1".into()),
+        ..button("Quantity", [20, 20, 80, 30], true)
+    });
+    for (seq, value) in [(1, "1"), (2, "10")] {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(table["elements"][0]["value"], value);
+        // Only the value changes between capture and the first insert.
+        h.tree.borrow_mut()[0].value = Some("10".into());
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": format!("c{seq}"), "line": "type #1 \"0\"", "frame_seq": seq,
+                    "mode": "background", "element": {"table": table["table"], "n": 1}}]),
+        );
+        if seq == 1 {
+            assert_eq!(r[0]["error"], "stale_target");
+            assert!(h.acted.borrow().is_empty());
+        } else {
+            assert_eq!(r[0]["observed"]["via"], "ax-insert");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn an_insert_must_reconfirm_a_value_the_planner_saw() {
+    for before in [Some("1"), Some(""), None] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        h.tree.borrow_mut().push(AxNode {
+            role: "field".into(),
+            value: before.map(str::to_owned),
+            ..button("Quantity", [20, 20, 80, 30], true)
+        });
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        h.tree.borrow_mut()[0].value = None;
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": "type #1 \"0\"", "frame_seq": 1,
+                    "mode": "background", "element": {"table": table["table"], "n": 1}}]),
+        );
+        assert_eq!(h.ax_reads.borrow().len(), 2);
+        if before.is_some() {
+            assert_eq!(r[0]["error"], "stale_target");
+            assert!(h.acted.borrow().is_empty());
+        } else {
+            assert_eq!(r[0]["observed"]["via"], "ax-insert");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
 }
 
 #[test]
@@ -608,8 +848,15 @@ fn session_create_carries_the_platform() {
 }
 
 fn drive_session() -> (Client<MemTransport>, Brain, FakeHandles) {
+    drive_session_with(std::convert::identity)
+}
+
+fn drive_session_with(
+    wrap: impl FnOnce(Box<dyn Input>) -> Box<dyn Input>,
+) -> (Client<MemTransport>, Brain, FakeHandles) {
     let (client_end, brain_end) = mem_pair();
-    let (backends, handles) = fakes::backends(None);
+    let (mut backends, handles) = fakes::backends(None);
+    backends.input = wrap(backends.input);
     let mut cfg = ClientConfig::new("freefall-test/0.1");
     cfg.mode = Mode::Drive;
     cfg.drive_consent = true;
@@ -644,6 +891,111 @@ fn esc(t: f64) -> UserEvent {
         kind: UserEventKind::KeyDown { escape: true },
         tag: 0,
         t,
+    }
+}
+
+#[test]
+fn bare_mouse_release_uses_the_held_button_across_batches() {
+    for button in ["left", "right", "middle"] {
+        let (mut c, mut brain, h) = drive_session();
+        let down = cmd("down", &format!("hold mouse {button}"));
+        let start = json!([cmd("key", "hold shift"), cmd("start", "move 10 70"), down]);
+        assert!(command(&mut brain, &mut c, start).iter().all(|r| r["ok"] == true));
+        let end = json!([cmd("end", "move 20 80"), cmd("up", "release mouse")]);
+        let r = command(&mut brain, &mut c, end);
+        assert_eq!(r[1]["cmd_id"], "up");
+        assert_eq!(r[1]["observed"]["via"], "hid-events");
+        let up = h.posted.borrow().last().unwrap().1.to_string();
+        assert_eq!(up, format!("mouse_up {button}"));
+        assert_eq!(h.held.borrow().names(), ["shift"]);
+        assert_eq!(c.release_input(), ["shift"]);
+    }
+}
+
+#[test]
+fn bare_mouse_release_does_not_post_an_unheld_button() {
+    let (mut c, mut brain, h) = drive_session();
+    let batch = json!([cmd("key", "hold shift"), cmd("none", "release mouse")]);
+    let r = command(&mut brain, &mut c, batch);
+    assert_eq!(r[1]["ok"], true);
+    assert_eq!(r[1]["observed"]["via"], "noop");
+    assert_eq!(h.posted.borrow().len(), 1);
+    assert_eq!(h.held.borrow().names(), ["shift"]);
+}
+
+#[test]
+fn bare_mouse_release_never_guesses_between_buttons() {
+    let (mut c, mut brain, h) = drive_session();
+    let batch = json!([
+        cmd("a", "hold mouse middle"),
+        cmd("b", "hold mouse right"),
+        cmd("unknown", "release mouse"),
+        cmd("right", "release mouse right"),
+        cmd("middle", "release mouse")
+    ]);
+    let r = command(&mut brain, &mut c, batch);
+    assert_eq!(r[2]["ok"], false);
+    assert!(r[2]["error"].as_str().unwrap().starts_with("bad_command:"));
+    let posts: Vec<_> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    assert_eq!(
+        posts,
+        [
+            "mouse_down middle",
+            "mouse_down right",
+            "mouse_up right",
+            "mouse_up middle"
+        ]
+    );
+    assert!(h.held.borrow().is_empty());
+}
+
+/// A backend with either no report or only the generic "mouse" name.
+struct NoNamedButtons(Box<dyn Input>, bool);
+
+impl Input for NoNamedButtons {
+    fn name(&self) -> &'static str {
+        "unreported"
+    }
+
+    fn held(&self) -> Vec<String> {
+        if self.1 && self.0.held().iter().any(|s| s.starts_with("mouse_")) {
+            vec!["mouse".into()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn post(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        self.0.post(events, mode, target)
+    }
+}
+
+#[test]
+fn bare_mouse_release_without_a_report_needs_a_successful_hold_in_this_session() {
+    for generic in [false, true] {
+        let (mut c, mut brain, h) = drive_session_with(|input| Box::new(NoNamedButtons(input, generic)));
+        for button in ["left", "middle", "right"] {
+            let down = cmd("down", &format!("hold mouse {button}"));
+            command(&mut brain, &mut c, json!([down]));
+            let up = json!([cmd("up", "release mouse"), cmd("again", "release mouse")]);
+            let r = command(&mut brain, &mut c, up);
+            assert_eq!(r[0]["observed"]["via"], "hid-events");
+            assert_eq!(r[1]["observed"]["via"], "noop");
+            let last = h.posted.borrow().last().unwrap().1.to_string();
+            assert_eq!(last, format!("mouse_up {button}"));
+            assert!(h.held.borrow().is_empty());
+        }
+        *h.fail_after.borrow_mut() = Some(0);
+        let failed = json!([cmd("failed", "hold mouse right"), cmd("none", "release mouse")]);
+        let r = command(&mut brain, &mut c, failed);
+        assert_eq!(r[0]["ok"], false);
+        assert_eq!(r[1]["observed"]["via"], "noop");
+        assert_eq!(h.posted.borrow().len(), 6);
     }
 }
 
@@ -836,6 +1188,28 @@ fn a_failed_post_releases_and_so_do_release_all_and_exit() {
     drop(c);
     assert_eq!(h.released.borrow().last().unwrap(), &vec!["option".to_string()]);
     assert!(h.held.borrow().is_empty());
+}
+
+#[test]
+fn windows_open_only_reaches_backend_for_owner_drive_on_full_display() {
+    for (private, owner, consent, reaches_backend) in [
+        (false, true, true, true),
+        (false, false, true, false),
+        (false, true, false, false),
+        (true, true, true, false),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::Drive, private);
+        c.cfg.platform = Some("windows".into());
+        c.cfg.owner_token = owner.then(|| "test".into());
+        c.cfg.drive_consent = consent;
+        let open = json!([{"cmd_id":"c1","line":"open \"FixtureApp\"","frame_seq":1,"mode":"drive"}]);
+        let result = command(&mut brain, &mut c, open);
+        // FakeInput uses the trait default. Reaching it is distinct from
+        // being refused by the mode/scope checks before app resolution.
+        assert_eq!(result[0]["error"] == "unsupported_app", reaches_backend);
+        assert_eq!(result[0]["ok"], false);
+        assert!(h.posted.borrow().is_empty());
+    }
 }
 
 #[test]
@@ -1089,4 +1463,27 @@ fn unsupported_directory_queries_do_not_expand_to_a_private_tree() {
     let reply = brain.expect("ax.result");
     assert_eq!(reply["elements"], json!([]));
     assert_eq!(h.ax_reads.borrow().len(), count);
+}
+
+#[test]
+fn a_nearby_twin_on_either_read_refuses_the_element_action() {
+    let one = button("Next", [10, 20, 30, 40], true);
+    let twin = button("Next", [11, 20, 30, 40], true);
+    for appeared in [false, true] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        let lone = vec![one.clone()];
+        let both = vec![one.clone(), twin.clone()];
+        let (before, after) = if appeared { (lone, both) } else { (both, lone) };
+        *h.tree.borrow_mut() = before;
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        *h.tree.borrow_mut() = after;
+        let cmd = json!({"cmd_id":"c1","line":"press #1","frame_seq":1,"mode":"background",
+            "element":{"table":table["table"],"n":1}});
+        let result = command(&mut brain, &mut c, json!([cmd]));
+        assert_eq!(result[0]["error"], "off_target_element: more than one element matches");
+        assert!(h.acted.borrow().is_empty() && h.posted.borrow().is_empty());
+    }
 }

@@ -60,7 +60,13 @@ pub fn disclosure(a: &Args) -> String {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = match runner::args_from_env() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
     let island = args.first().is_some_and(|arg| arg == "--island-task");
     let request_background = args.first().is_some_and(|arg| arg == "--desktop-background");
     if args
@@ -76,8 +82,9 @@ pub fn main() -> i32 {
     if runner::local_help(&args, "stardive-windows", "Windows", None) {
         return 0;
     }
-    let mut a = match runner::parse_args(&args) {
-        Ok(a) => a,
+    let mut a = match runner::parse_cli(&args, "stardive-windows", "Windows", None) {
+        Ok(Some(a)) => a,
+        Ok(None) => return 0,
         Err(e) => {
             eprintln!("{e}");
             return 2;
@@ -415,7 +422,8 @@ mod tests {
         let explained = explain(refused.clone());
         assert!(explained.starts_with(&refused));
         assert!(explained.contains("stardive-brain.cmd"), "{explained}");
-        assert!(explained.contains("--port"), "{explained}");
+        assert!(explained.contains("stardive serve"), "{explained}");
+        assert!(explained.contains("--host ::1 --port"), "{explained}");
         let other = "handshake failed: bad response".to_string();
         assert_eq!(explain(other.clone()), other);
     }

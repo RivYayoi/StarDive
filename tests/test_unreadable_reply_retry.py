@@ -43,8 +43,11 @@ def run(*replies, max_turns=4):
     brain, _, backend, _ = _live(
         "", decider=FakeDecider({"risk": 0, "step_done": 0.99}), max_turns=max_turns, early_done_threshold=None
     )
-    brain.provider = Planner(*replies)
-    result = asyncio.run(brain.run("open the report"))
+    try:
+        brain.provider = Planner(*replies)
+        result = asyncio.run(brain.run("open the report"))
+    finally:
+        brain.tasks.close()
     return result, brain.provider, backend
 
 

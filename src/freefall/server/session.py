@@ -27,7 +27,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.completion import FolderGoal, navigation_target, result_only_navigation
+from ..brain.completion import FolderGoal, navigation_target, result_only_navigation, unresolved_folder
 from ..open_links import SCHEME
 from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
@@ -236,6 +236,35 @@ def timed_out(text: str) -> bool:
     return "Timeout" in text or "timed out" in text or "time limit" in text
 
 
+# The client may append private details to a code. Only fixed hints reach
+# the task note and the Mac's 40-character overlay.
+_COMMAND_STOP_HINTS = {
+    "open_not_found": "check app or folder name",
+    "off_target_app": "use the shared app",
+    "off_target_window": "check the target window",
+    "no_target_app": "no target app",
+    "background_focus": "cannot focus in Background",
+}
+
+
+def _stopped_summary(result) -> str:
+    if result.summary != "command failed or denied" or not result.timings:
+        return result.summary
+    # Never guess from an earlier failure or the cleanup after Stop (turn 0).
+    last = result.timings[-1]
+    step = last.extra
+    if last.turn != result.turns or last.turn <= 0 or not step.get("cmd_id"):
+        return result.summary
+    if step.get("skipped") or step.get("repeat_skipped"):
+        return result.summary
+    if step.get("verdict") == "deny":
+        return "step not approved"
+    error = step.get("error")
+    if isinstance(error, str):
+        return _COMMAND_STOP_HINTS.get(error.partition(":")[0].strip(), result.summary)
+    return result.summary
+
+
 def failure_message(result) -> str:
     """What the user sees when a planned task ends without `done`: the
     status in plain words, plus the error when there is one (keys scrubbed,
@@ -278,7 +307,8 @@ def failure_message(result) -> str:
         # text the model typed: never echoed to the overlay, History or log.
         text = "Stopped: the same actions kept repeating without progress"
     elif result.status == "stopped":
-        text = "Task stopped" + (f": {result.summary}" if result.summary and result.summary != "stopped" else "")
+        summary = _stopped_summary(result)
+        text = "Task stopped" + (f": {summary}" if summary and summary != "stopped" else "")
     else:
         text = "Task ended without verification" + (f": {reason}" if reason else "")
     return text[:300]
@@ -381,7 +411,9 @@ class Session:
         # Unlike held, Paused and Listening keep it: the terminal keeps the line.
         self.typed_line = TypedLine()
         self.status = "Listening"
+        self.thinking_questions = set()  # MCP questions sharing the Thinking label
         self._fresh_cutoff: tuple[float, int] | None = None
+        self._history_after: tuple[float, int] | None = None
         self.capture = None
         self._local_retry: asyncio.TimerHandle | None = None  # the next try after a lost local grab
         self._local_retries = 0  # tries since the last local frame
@@ -435,6 +467,7 @@ class Session:
         # The client's OS from session.create (macos, windows, linux); None
         # until a client names one: the brain's own OS (platforms.py).
         self.platform = None
+        self.live_mac_client = False
         self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
@@ -453,6 +486,9 @@ class Session:
         self.ax_windows = []  # target window rects from the last ax.result, frame px
         self.ax_frame = None  # [w, h] of the frame those rects belong to
         self.elements = ElementStore()  # accessibility element tables (ax.elements)
+        self._first_table_wait_used = False
+        self._observe_epoch = 0
+        self._observe_after = -1
         # Acting modes: earlier tasks and how they ended, oldest first, so
         # "make it bigger" or "go back to the game" means something. Part of
         # the user's Memory: kept only while memory is on (memory.set with
@@ -474,7 +510,8 @@ class Session:
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
-        self.request_pointer = None  # {x, y} global points sent with the current request
+        self.request_pointer = None  # the most recent talk-key release for on-device transcription
+        self._start_pointer = None  # handed to start() once, immediately before the call
         self.telemetry = None  # also set by the bench for planner runs
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
@@ -616,6 +653,8 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
+        # The current Mac app omits platform. This label is a prompt hint only, never an authority check.
+        self.live_mac_client = data.get("client") == "StarDive.app/0.0"
         if platform == "windows" and self.owner:
             from . import windows_ui
 
@@ -749,6 +788,17 @@ class Session:
             self._validated_jpeg = (payload, w, h)
         prev = self.ring.newest()
         meta = {"client_ts": ts, "display": self.display}
+        if self.target_app:
+            if prev and self._frame_ready(prev, self._fresh_cutoff):
+                meta["tables_from"] = prev.meta.get("tables_from", 0)
+            else:
+                # An AX update may arrive before its JPEG. At a capture
+                # boundary it cannot prove anything about the resumed image.
+                meta["tables_from"] = seq
+                invalidated = self.frame_hold(prev) is not None or self.fresh_after is not None
+                table = self.elements.latest
+                if invalidated and table is not None and table.frame_seq >= seq:
+                    self.elements.clear()
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
         pushed = self.ring.push(
@@ -764,6 +814,11 @@ class Session:
         )
         if isinstance(self.live, SeedRealtimeAgent):
             self.live.record_frame(pushed)
+
+    async def wait_for_frame_meta(self, frame):
+        """Native clients send the JPEG first, then its mapping in a separate message."""
+        ready = await self.ring.wait_for(lambda f: f is frame and f.meta.get("meta_received"), timeout=0.05)
+        return ready is not None
 
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
@@ -871,7 +926,7 @@ class Session:
         """A transcript the app made on device after this brain could not
         transcribe the recording: the same path as this brain's own (noise
         tags dropped, a stop word stops, anything else is the user's task)."""
-        await self.listen(b"", transcript=text)
+        await self.listen(b"", transcript=text, pointer=self.request_pointer)
 
     async def _spoken_display_hint(self, text: str, pcm: bytes) -> DisplayRequest | None:
         """Local SenseVoice can miss a leading direction. A second reading
@@ -901,7 +956,7 @@ class Session:
             return None
         return DisplayRequest(location.sources, read_only=True, unresolved=True)
 
-    async def listen(self, pcm, early=None, transcript: str | None = None, *, selection=None):
+    async def listen(self, pcm, early=None, transcript: str | None = None, *, selection=None, pointer=None):
         try:
             failure = None
             text = transcript
@@ -929,6 +984,7 @@ class Session:
                 return
             if not self.guard_tripped():
                 hint = await self._spoken_display_hint(text, pcm) if self.display_inbox and not selection else None
+                self._start_pointer = pointer
                 if hint is not None:
                     await self.start(text, user=True, display_hint=hint)
                 else:
@@ -1089,10 +1145,12 @@ class Session:
                     return
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
-                self.request_pointer = _point(d.get("pointer"))
+                pointer = self.request_pointer = _point(d.get("pointer"))
                 early, self.early = self.early, None
                 selection = self._guide_selection(d.get("guide_points"))
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early, selection=selection))
+                self.transcription = asyncio.create_task(
+                    self.listen(bytes(self.audio), early, selection=selection, pointer=pointer)
+                )
                 self.drop_audio()
             case "input.text.append":
                 replay = d.get("replay", False)
@@ -1112,7 +1170,8 @@ class Session:
                     # as speech, with the pointer from its input.audio.end.
                     await self.heard(d["text"])
                 else:
-                    self.request_pointer = _point(d.get("pointer"))
+                    self.request_pointer = None
+                    pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
                     selection = None if replay or required else self._guide_selection(d.get("guide_points"))
@@ -1121,6 +1180,7 @@ class Session:
                         if not selection:
                             raise ValueError("所选点不在共享窗口中，请清除标记后重新定位。")
                     await self.acknowledge_manual_input()
+                    self._start_pointer = pointer
                     await self.start(d["text"], user=not replay, **({"selection": selection} if selection else {}))
             case "client.state":
                 held = d.get("held", [])
@@ -1197,7 +1257,7 @@ class Session:
                 # that app's elements and nothing else (PROTOCOL.md).
                 if not self.target_app or self.local:
                     raise ValueError("element tables need a client with a target app")
-                self.elements.receive(d)
+                self.elements.receive(d, ordered=True)
             case "task.activate" | "task.dismiss" | "task.finish":
                 task = self._lookup_task(d["task_id"])
                 if task is None:
@@ -1273,13 +1333,8 @@ class Session:
         each observation grow with every finished task. `tasks_omitted`
         counts the finished ones left out; freefall_tasks and task_status
         still read them."""
-        listed = self.tasks.list()
-        finished = [t.id for t in listed if t.status == "done"]
-        dropped = set(finished[: max(0, len(finished) - finished_kept)])
-        return dict(
-            tasks=[self.describe_mcp(t) for t in listed if t.id not in dropped],
-            tasks_omitted=len(dropped),
-        )
+        visible, omitted = self.tasks.for_observe(finished_kept)
+        return dict(tasks=[self.describe_mcp(t) for t in visible], tasks_omitted=omitted)
 
     async def publish_tasks(self, completed=None, candidate=None):
         if self.ws is None:
@@ -1323,11 +1378,12 @@ class Session:
             return None
         from ..point import get_pointer
 
-        return get_pointer(self.cfg.pointer, self.cfg)
+        return get_pointer(self.cfg.pointer, self.cfg, platform=resolve_platform(self.platform))
 
-    def brain(self, provider=None, decider=None, planning=False, model=None):
+    def brain(self, provider=None, decider=None, planning=False, model=None, *, direct=False):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
-        model: a provider object to use instead of building one (instant commands)."""
+        model: a provider object to use instead of building one (instant commands).
+        direct: these lines are already provided and will only go through raw()."""
         cfg = self.cfg
         if model is None:
             decision = get_decider(decider or cfg.decider, cfg)
@@ -1336,8 +1392,17 @@ class Session:
                 decision = get_decider(decider or cfg.decider, cfg)
             except Exception:
                 decision = None  # no key yet: the gate's offline checker answers
+        # Direct commands supply their own lines. Keep the normal decider
+        # above, but avoid a synchronous Codex lookup per line. Both use pixels.
+        if (
+            direct
+            and not planning
+            and model is None
+            and split_spec(provider or cfg.provider)[0] in ("chatgpt", "codex")
+        ):
+            model = NoModel()
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
-        sink.held.keys = list(self.state.get("held", []))
+        sink.sync_held()
         guide = self.mode == "guide"
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
@@ -1377,6 +1442,7 @@ class Session:
                 app_client=not self.local,
                 background=self.mode == "background",
                 private_drive=self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),
+                private_capture=self.private_capture,
                 # Drawing is a client feature: only a client that says it
                 # draws (capability `draw`) gets shapes, cards and ink.
                 draw="draw" in self.capabilities and not self.local,
@@ -1398,6 +1464,19 @@ class Session:
                     )
                     b.hints.append(hint)
                     b.private_hints.append(hint)
+        if (
+            planning
+            and self.desktop
+            and self.owner
+            and self.platform == "windows"
+            and self.mode == "drive"
+            and not self.private_capture
+        ):
+            b.hints.append(
+                'To launch or activate an installed Windows app, use open "Exact display name" alone. '
+                "Never give paths, links or arguments. End the turn there and check the new foreground window. "
+                "If activation is uncertain, check the new screen before considering any further action."
+            )
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
@@ -1607,7 +1686,11 @@ class Session:
         goal, issue = FolderGoal.resolve(text, table)
         # Conflicting or non-directory rows are not evidence to open the
         # shortened app name either. Preserve the request for disambiguation.
-        return goal is not None or issue in {"target_ambiguous", "target_disabled", "folder_kind_missing"}
+        return (
+            goal is not None
+            or issue in {"target_ambiguous", "target_disabled", "folder_kind_missing"}
+            or unresolved_folder(text, table, issue)
+        )
 
     async def start(
         self,
@@ -1625,6 +1708,8 @@ class Session:
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
+        # Take the request's point before waiting or checking for a busy session.
+        pointer, self._start_pointer = self._start_pointer, None
         await self.wait_finishing_job()
         self.idle()
         if selection and (self.mode != "guide" or self._closed):
@@ -1662,9 +1747,26 @@ class Session:
             ):
                 raise ValueError("share the routine's target app in an acting mode or dry-run")
         # Instant commands ("scroll down", "next tab", ...) run without a model.
-        # A task re-activated from the list or sent to a named provider is
-        # always planned by the model.
-        if selection is None and routine is None and key is None and provider is None and not screen_request.read_only:
+        # A named provider normally forces planning. Only the owner's active
+        # gateway turn may take the local app/scroll path after transcription.
+        local_voice = (
+            linked_voice
+            and self.owner
+            and self.desktop is not None
+            and self.platform == "windows"
+            and (mode or self.mode) == "drive"
+            and not self.private_capture
+            and provider is not None
+            and provider == self.cfg.provider
+            and provider.startswith("raixis:")
+        )
+        if (
+            selection is None
+            and routine is None
+            and key is None
+            and not screen_request.read_only
+            and (provider is None or local_voice)
+        ):
             # Browser shortcuts need the app input goes to: the target, else
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
@@ -1676,6 +1778,18 @@ class Session:
                 intent = None
             self.idle()  # another task may have started during the table read
             validate_voice()
+            if intent and local_voice and intent.kind not in ("open", "scroll", "repeat"):
+                intent = None
+            if intent and intent.kind == "open" and self.platform == "windows" and self.desktop:
+                # Leave links, paths, private and background interactions to the
+                # regular planner. Never launch outside the selected desktop.
+                if (
+                    not self.owner
+                    or self.private_capture
+                    or (mode or self.mode) not in ("drive", "dry-run")
+                    or any(c in intent.text for c in (":", "/", "\\"))
+                ):
+                    intent = None
             # Linux Background acts on elements only, so pointer/key instant
             # lines are always refused there. Let the planner use type #N /
             # press #N instead; `open` keeps its instant path.
@@ -1684,7 +1798,12 @@ class Session:
                 and (mode or self.mode) == "background"
                 and resolve_platform(self.platform) == "linux"
             ):
-                started = self.start_instant(text, intent, mode, decider, user=user or voice_turn is not None)
+                from ..windows_timing import mark
+
+                mark("instant_match", verb=intent.kind)
+                started = self.start_instant(
+                    text, intent, mode, decider, user=user or voice_turn is not None, pointer=pointer
+                )
                 if hosted and (user or voice_turn is not None):
                     if user:
                         self.voice_context.remember("typed", text)
@@ -1802,11 +1921,18 @@ class Session:
             inbox.served(frame)
         return details + ([summary] if summary is not None else [])
 
+    def _invalidate_observations(self):
+        self._observe_epoch += 1
+        latest = self.ring.newest()
+        self._observe_after = latest.seq if latest is not None else -1
+
     def note_frames_held(self, reason):
         """client.state's frames_held: a short reason while the client holds
         frames, absent once they flow again. Frames that arrived before now
         (brain time) may be stale."""
         if reason is None:
+            if self.frames_held is not None:
+                self._invalidate_observations()
             self.frames_held = None
             self.ring.notify()
             return
@@ -1935,6 +2061,8 @@ class Session:
         if self.frame_hold(frame) is not None:
             return False
         if after is None:
+            after = self._history_after
+        if after is None:
             return True
         # A heartbeat can share Stop's clock tick. Its sequence must still
         # be newer than the last frame in the ring when Stop ran.
@@ -1967,6 +2095,9 @@ class Session:
             # Another hold or Stop can land while this wait is pending.
             if self.frames_held is not None or self._frame_generation != generation or self._fresh_cutoff != after:
                 continue
+            # Stop's wait is satisfied, but pre-Stop history is still in the ring.
+            if after is not None:
+                self._history_after = after
             self.fresh_after = None
             return
 
@@ -1979,9 +2110,11 @@ class Session:
         self.tasks.done(t.id)
         self.current = None
         self.tasks.requeue_active()
+        # Publish the stopped task before idle, even if the planner marked it done earlier.
         with suppress(Exception):  # a disconnected client must not mask cancellation
-            await self.label("Listening")
             await self.publish_tasks()
+        with suppress(Exception):
+            await self.label("Listening")
 
     async def plan(self, b, t, routine=None, *, options=None):
         candidate = None
@@ -2167,7 +2300,7 @@ class Session:
         "unchecked": "scroll sent, but no new screen frame came to check that anything moved.",
     }
 
-    def start_instant(self, text, intent, mode=None, decider=None, user=False):
+    def start_instant(self, text, intent, mode=None, decider=None, user=False, *, pointer=None):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
         self.mode = mode or self.mode
         t = self.tasks.add(text, activate=True)
@@ -2178,17 +2311,35 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
-        self.job = asyncio.create_task(self.run_instant(t, intent, decider))
+        self.job = asyncio.create_task(self.run_instant(t, intent, decider, pointer=pointer))
         return self.describe(t)
 
-    def pointer_px(self, frame):
+    async def pointer_px(self, frame, p):
         """The pointer sent with this request (push to talk), in `frame`
         pixels, or None: typed text carries none, so its scrolls land at the
         frame centre and a typed "click" asks the user to point and say it."""
-        p = self.request_pointer
-        return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
+        if not p:
+            return None
+        if self.private_capture:
+            # A JPEG can arrive before its window position. Map this request
+            # only after this exact frame's metadata, never a later frame's.
+            if not frame.meta.get("meta_received"):
+                ready = await self.ring.wait_for(lambda f: f is frame and f.meta.get("meta_received"), timeout=0.05)
+                if ready is None:
+                    raise instant.InstantError("No window position yet. Please try again.")
+            # A masked but uncropped display can legitimately omit the region.
+            region = frame.meta.get("region")
+            if region is not None and (
+                not isinstance(region, list)
+                or len(region) != 4
+                or not all(type(v) in (int, float) and math.isfinite(v) for v in region)
+                or region[2] <= 0
+                or region[3] <= 0
+            ):
+                raise instant.InstantError("Invalid window position. Please try again.")
+        return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays)
 
-    async def run_instant(self, t, intent, decider=None):
+    async def run_instant(self, t, intent, decider=None, *, pointer=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
         b = None
@@ -2197,15 +2348,26 @@ class Session:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 b = self.brain(decider=decider, model=NoModel())
+                b.user_instant = t.id in self.user_tasks
                 # Frames held by the app: the newest is from before the hold.
                 if (why := await b._wait_frames()) is not None:
                     raise instant.InstantError(f"Nothing was done: the app stopped sending the screen ({why}).")
+                # Guide refuses this named open before acting. No table can change that
+                # decision. Leave the session's table available to later commands.
+                if b.cfg.guide and self.private_capture and t.id in self.user_tasks and intent.kind == "open":
+                    b.elements = None
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: StarDive needs Screen Recording to act.")
-                lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
+                pointed = pointer is not None and intent.kind in ("click", "scroll", "repeat")
+                point = await self.pointer_px(frame, pointer) if pointed else None
+                lines = instant.plan(intent, frame.width, frame.height, point)
+                # An out-of-window scroll uses the centre of that same crop.
+                mapped = point is not None or (pointed and self.private_capture)
+                if mapped:
+                    b.executor.instant_mapping = b.executor.pointer_mapping(frame)
                 await self.publish_tasks()
-                await b.raw(lines)
+                await b.raw(lines, frame=frame if mapped else None)
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
                 ran = not failed and len(b.timings) >= len(lines)
                 # A scroll the client accepted can still move nothing (the
@@ -2238,6 +2400,19 @@ class Session:
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
             else:
                 status = "done"
+                if (
+                    self.desktop
+                    and self.platform == "windows"
+                    and self.owner
+                    and isinstance(self.live, ArkConversation)
+                    and self.live.job is asyncio.current_task()
+                    and self.cfg.provider.startswith("raixis:")
+                    and not self.stopping
+                    and not b.cfg.dry_run
+                ):
+                    answer = f"已打开{intent.text}。" if intent.kind == "open" else "已滚动。"
+                    await self.emit("say", text=answer)
+                    self.desktop.send("live", kind="turn", state="done")
         except AgentActing as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
@@ -2290,6 +2465,7 @@ class Session:
 
     async def live_start(self, provider=None, speak=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
+        from ..live.base import MissingLiveKey
 
         # Finish the mode change, including the previous off acknowledgement,
         # before counting a new attempt. Release the lock before connecting.
@@ -2386,11 +2562,19 @@ class Session:
                         agent.vad.min_db = -58.0
                     if cand_vendor == "raixis" and self.desktop and os.environ.get("STARDIVE_LIVE") == "1":
                         agent.vad.guard_quiet_onsets = True
+                        if "STARDIVE_WINDOWS_ASR" in os.environ:
+                            from ..audio.windows_asr import recognizer
+
+                            agent.local_asr = recognizer(
+                                os.environ["STARDIVE_WINDOWS_ASR"], os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
+                            )
                         if microphone is not None:
                             from ..audio.local_speech import LocalTranscription, preload
 
-                            # Only a local caption. Never change the gateway's task or approval input.
-                            agent.captioner = LocalTranscription("sensevoice:small")
+                            # Lightweight preview only. Never use a partial result for a task or approval.
+                            agent.captioner = LocalTranscription(
+                                "sensevoice:small", os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
+                            )
                             preload(agent.captioner.name)
                     break
                 if cand_vendor in ("seed-realtime", "raixis-realtime"):
@@ -2436,12 +2620,14 @@ class Session:
                 # Say why (no key, a dead proxy) instead of a bare "cannot start".
                 # redact() scrubs URL credentials and the proxy passwords in use.
                 reason = " ".join(redact(f"{type(exc).__name__}: {exc}").split())[:300]
+                if self.owner and isinstance(exc, MissingLiveKey):
+                    reason = f"Add {exc.account} in Settings > Models > API keys, then try Live again."
                 first_reason = first_reason or reason
                 print(f"Live startup failed ({redact(candidate)}): {reason}", file=sys.stderr, flush=True)
                 if backend is not None:
                     with suppress(Exception):  # keep the original startup error
                         await backend.close()
-                if n + 1 < len(candidates):
+                if not isinstance(exc, MissingLiveKey) and n + 1 < len(candidates):
                     continue
                 name = redact(spec)
                 await self.emit("live.state", on=False, provider=name, error=first_reason)
@@ -2471,6 +2657,7 @@ class Session:
                 agent.end_reason = "disconnected"
             self._last_seed_metrics = agent.diagnostics()
         starts = self.live_starts
+        delegated = getattr(agent, "_delegated_job", None)
         try:
             await agent.close()
         finally:
@@ -2483,6 +2670,20 @@ class Session:
                 reason = getattr(agent.backend, "terminal_error", None) or "live session closed"
                 detail = {"error": reason} if disconnected else {}
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
+                if (
+                    delegated is not None
+                    and self.job is delegated
+                    and delegated.cancelled()
+                    and self.live_starts == starts
+                    and not self._closed
+                    and not self.turn_busy()
+                    and self.status in ("Thinking", "Working")
+                ):
+                    # A synchronous delegate was stopped silently by LiveAgent.close.
+                    # Restore its final status only if nothing else took over the turn.
+                    await self.label("Listening")
+                    if not self._closed:
+                        await self.publish_tasks()
                 if isinstance(agent, ArkConversation) and not self.turn_busy() and self.status == "Thinking":
                     await self.label("Listening")
 
@@ -2560,7 +2761,7 @@ class Session:
                 action = current_action.get()
                 if action and not action.valid():
                     return ["denied: stale_view"]
-                brain = self.brain()
+                brain = self.brain(direct=True)
                 if action:
                     # The user's confirmation covers this line alone. Never
                     # extend the lifetime of the model's VIEW or the batch.
@@ -2596,7 +2797,7 @@ class Session:
             result = []
             try:
                 await self.fresh()
-                result = await self.brain().raw(["type " + quote(text)])
+                result = await self.brain(direct=True).raw(["type " + quote(text)])
                 return result
             except AgentActing as exc:
                 # Say why first; the insert error below still closes the app's note.
@@ -2615,6 +2816,7 @@ class Session:
     async def stop(self, notify=True):
         async with self._stop_lock:
             self.stopping = True
+            self._invalidate_observations()
             if self.display_inbox:
                 self.display_inbox.clear()
             try:
@@ -2652,8 +2854,11 @@ class Session:
                 # cancelled while waiting.
                 self.stopping = False
             if notify:
-                await self.label("Paused")
-                await self.publish_tasks()
+                # A failed task update must not prevent clients from releasing held input.
+                try:
+                    await self.publish_tasks()
+                finally:
+                    await self.label("Paused")
 
     def _capture_active(self) -> bool:
         return (
@@ -2761,7 +2966,30 @@ class Session:
                 # with no target app reports no key, not an empty list an
                 # agent could read as "this app has no controls" (#1685).
                 if self.target_app and not self.local:
-                    table = await self.elements.wait_for(f.seq, f.width, f.height)
+                    # The client sends the JPEG before it reads the first table.
+                    # Use the existing timeout once if that table never arrives.
+                    scope = self.target_app, self.capture_mode, self._observe_epoch
+                    advertised = "ax.elements" in self.capabilities
+                    first = (
+                        self.elements.received == 0
+                        and not self._first_table_wait_used
+                        and self.private_capture
+                        and advertised
+                    )
+                    table = await self.elements.wait_for(f.seq, f.width, f.height, wait_first=first)
+                    if self.frame_hold(f) is not None:
+                        raise ValueError(self.held_message())
+                    # Stop can finish and another reader can clear fresh_after while we wait.
+                    if self._closed or scope != (self.target_app, self.capture_mode, self._observe_epoch):
+                        raise ValueError("capture changed during observation")
+                    if first:
+                        self._first_table_wait_used = True
+                    # Clients advertising per-frame tables can confirm an unchanged
+                    # table. Keep the legacy fallback only within this capture.
+                    if table is not None and (
+                        table.frame_seq <= self._observe_after or (advertised and table.frame_seq != f.seq)
+                    ):
+                        table = None
                     out["elements"] = table.lines() if table else []
                 return out
             case "tasks":
@@ -2825,7 +3053,7 @@ class Session:
 
                 async def act():
                     await self.fresh()
-                    return await self.brain().raw(args["lines"])
+                    return await self.brain(direct=True).raw(args["lines"])
 
                 self.job = asyncio.create_task(act())
                 try:
@@ -2839,19 +3067,31 @@ class Session:
             case "decide":
                 # The newest frames go to the decider's model: the menu bar
                 # shows Thinking meanwhile, not idle (#108). A running task
-                # keeps its own label.
+                # keeps its own label. Overlapping questions share one
+                # Thinking: the last of them to end takes it down.
+                question = object()
                 before = self.status
+                if before == "Thinking" and self.thinking_questions:
+                    before = "Listening"
                 thinking = before == "Listening"
                 if thinking:
-                    await self.label("Thinking")
+                    # Registered before the label is sent, so a question that
+                    # starts during that send joins this Thinking.
+                    self.thinking_questions.add(question)
                 try:
+                    if thinking:
+                        await self.label("Thinking")
                     await self.fresh()
                     answers = await get_decider(self.cfg.decider, self.cfg).decide(
                         [Question(**q) for q in args["questions"]],
                         images=self.ring.latest(),
                     )
                 finally:
-                    if thinking and self.status == "Thinking":
+                    self.thinking_questions.discard(question)
+                    # A running task may show its own Thinking, and every job
+                    # sets its own label when it ends. A Live turn shows none.
+                    job_running = self.job is not None and not self.job.done()
+                    if thinking and self.status == "Thinking" and not self.thinking_questions and not job_running:
                         await self.label(before)
                 return [asdict(a) for a in answers]
             case _:

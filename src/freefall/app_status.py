@@ -85,7 +85,13 @@ def report(status: dict | None, app: Path | None, now: float | None = None) -> t
         ]
     where = status.get("app_path") or (str(app) if app else "StarDive.app")
     lines = [f"StarDive.app's own permissions (recorded by the app {_age(status['checked_at'], now)}, {where}):"]
-    lines.append(f"  {'Screen Recording':<17} {'ok' if status['screen_recording'] else 'MISSING'}")
+    # InputReadiness records whether a frame arrived in the five seconds before the check.
+    # A frame proves capture worked then, even if preflight could not confirm the grant.
+    screen_ok = status["screen_recording"] or status.get("screen_frames_seen") is True
+    screen = "ok" if screen_ok else "MISSING"
+    if screen_ok and not status["screen_recording"]:
+        screen = "capture ok at last check (frame received, permission unconfirmed)"
+    lines.append(f"  {'Screen Recording':<17} {screen}")
     lines.append(f"  {'Accessibility':<17} {'ok' if status['accessibility'] else 'MISSING'}")
     lines.append(f"  {'Microphone':<17} {MIC_WORDS.get(status['microphone'], status['microphone'])}")
     talk = status.get("talk_shortcut_problem")
@@ -93,7 +99,7 @@ def report(status: dict | None, app: Path | None, now: float | None = None) -> t
 
     fixes = []
     tail = "turn on StarDive (not this terminal), then quit and reopen StarDive."
-    if not status["screen_recording"]:
+    if not screen_ok:
         fixes.append(
             "StarDive.app cannot see the screen: Screen Recording is off for StarDive. Open "
             f"{SETTINGS} > Screen & System Audio Recording, {tail}"
@@ -108,6 +114,11 @@ def report(status: dict | None, app: Path | None, now: float | None = None) -> t
         fixes.append(
             f"StarDive.app cannot hear you: the microphone is off for StarDive. Open {SETTINGS} > Microphone and "
             "turn on StarDive, or type your request instead."
+        )
+    elif status["microphone"] == "restricted":
+        fixes.append(
+            "StarDive.app cannot hear you: the microphone is restricted on this Mac (by a profile or Screen Time). "
+            "Type your request instead."
         )
     if talk:
         fixes.append(

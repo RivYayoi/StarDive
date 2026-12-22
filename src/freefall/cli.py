@@ -12,7 +12,7 @@ import socket
 import sys
 import textwrap
 import time
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -76,9 +76,20 @@ def report_lines(text: str, first: str = "", rest: str | None = None) -> list[st
     return out or [first]
 
 
+def emit(text: str, *, file: TextIO | None = None) -> None:
+    # Redirected Windows streams can have a narrower encoding than the stored text.
+    if file is None:
+        file = sys.stdout
+    try:
+        print(text, file=file)
+    except UnicodeEncodeError:
+        safe = text.encode(file.encoding, errors="backslashreplace").decode(file.encoding)
+        print(safe, file=file)
+
+
 def print_report(text: str, first: str = "", rest: str | None = None) -> None:
     for line in report_lines(text, first, rest):
-        print(line)
+        emit(line)
 
 
 def _apply_key_envs(cfg: Config, pairs: list[str] | None) -> None:
@@ -100,7 +111,7 @@ def _enforce_cli_raixis(args, cfg: Config, *, allow_self_test_demo: bool = False
 def _require_cli_login() -> bool:
     if raixis_auth.is_logged_in():
         return True
-    print(f"error: {raixis_auth.LOGIN_REQUIRED_ERROR}", file=sys.stderr)
+    emit(f"error: {raixis_auth.LOGIN_REQUIRED_ERROR}", file=sys.stderr)
     return False
 
 
@@ -369,7 +380,10 @@ def _ping_specs(cfg: Config) -> list[str]:
 
 
 async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
+    import httpx
+
     from .providers import get_provider
+    from .providers._http import aclose_all
     from .providers.base import Message
 
     try:
@@ -387,6 +401,11 @@ async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
         return True, f"ok  first token {first or 0:.0f} ms, total {total:.0f} ms, reply {text.strip()[:20]!r}"
     except Exception as exc:
         return False, f"FAIL {type(exc).__name__}: {str(exc)[:160]}"
+    finally:
+        # Doctor and bench give each ping its own asyncio.run(). Close the
+        # pool before that loop ends, without masking the result on disconnect.
+        with suppress(httpx.CloseError, OSError):
+            await aclose_all()
 
 
 def _is_loopback(url: str) -> bool:
@@ -930,11 +949,11 @@ def cmd_doctor(args) -> int:
         )
         for spec in specs:
             if not raixis_auth.is_raixis_provider(spec):
-                print(f"  {spec:<40} FAIL {raixis_auth.RAIXIS_ONLY_ERROR}")
+                emit(f"  {spec:<40} FAIL {raixis_auth.RAIXIS_ONLY_ERROR}")
                 failed_pings.append(spec)
                 continue
             ok, message = asyncio.run(_ping(spec, cfg))
-            print(f"  {spec:<40} {message}")
+            emit(f"  {spec:<40} {message}")
             if not ok:
                 failed_pings.append(spec)
     point_line, point_fix = pointer_check(cfg)
@@ -987,6 +1006,13 @@ def watch_user_input(brain, executor, loop):
 
 
 async def _run_async(args, cfg: Config) -> int:
+    from contextlib import AsyncExitStack
+
+    async with AsyncExitStack() as cleanup:
+        return await _run_session(args, cfg, cleanup)
+
+
+async def _run_session(args, cfg: Config, cleanup) -> int:
     from .act.backend import make_input_backend
     from .act.executor import Executor
     from .brain import Brain, BrainConfig, Printer, timing_table
@@ -1007,6 +1033,8 @@ async def _run_async(args, cfg: Config) -> int:
     clock = SessionClock()
     out = Printer(clock)
     tele = Telemetry(cfg.runs_dir, clock)
+    cleanup.callback(tele.close)
+    cleanup.push_async_callback(aclose_all)
     mode = "LIVE" if live else "dry-run (nothing is injected)"
     out(f"stardive {__version__} | mode={mode} | session {tele.session_id}")
 
@@ -1036,7 +1064,6 @@ async def _run_async(args, cfg: Config) -> int:
         backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
     except Exception as exc:
         out(f"capture unavailable: {exc}")
-        tele.close()
         return 2
     killswitch = KillSwitch()
     exec_backend = make_input_backend(live)
@@ -1066,8 +1093,6 @@ async def _run_async(args, cfg: Config) -> int:
         f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
         f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated"
     )
-    capturer.start()
-
     gate = SafetyGate(
         decider,
         threshold=cfg.risk_threshold,
@@ -1079,6 +1104,7 @@ async def _run_async(args, cfg: Config) -> int:
         fast_path=cfg.risk_fast_path,
     )
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
+    cleanup.callback(tasks.close)
     from .act.ax import element_chain
     from .act.focus import make_front_app
 
@@ -1111,7 +1137,16 @@ async def _run_async(args, cfg: Config) -> int:
         ),
     )
 
-    monitor = None
+    # A cancelled transcription may release the last user of a retired pool.
+    # Drain it before closing HTTP, even if a different teardown step fails.
+    voice_task = None
+
+    async def stop_voice() -> None:
+        if voice_task is not None:
+            voice_task.cancel()
+            await asyncio.gather(voice_task, return_exceptions=True)
+
+    cleanup.push_async_callback(stop_voice)
     if not args.no_tap:
         from .act.interrupt import UserInputMonitor
 
@@ -1121,17 +1156,14 @@ async def _run_async(args, cfg: Config) -> int:
             killswitch,
             on_user_input=on_user_input if live else None,
             on_kill=lambda: loop.call_soon_threadsafe(out, "KILL SWITCH: Esc x2, stopping"),
-        ).start()
+        )
+        cleanup.callback(monitor.stop)
+        monitor.start()
         brain.user_idle = monitor.idle_for
         if monitor.error:
             out(f"warning: {monitor.error}; Esc x2 and user-input interruption are OFF")
             if live:
                 out("refusing --live without the input monitor")
-                monitor.stop()
-                tasks.close()
-                tele.close()
-                await aclose_all()
-                capturer.stop()
                 return 2
         else:
             out(
@@ -1139,8 +1171,12 @@ async def _run_async(args, cfg: Config) -> int:
                 + ("; your input pauses the agent" if live else "")
             )
 
+    # Do not start collecting frames until the store, planner and input
+    # monitor are ready. Register stop before starting the worker.
+    cleanup.callback(capturer.stop)
+    cleanup.callback(executor.release_all)
+    capturer.start()
     task_text = args.text
-    voice_task = None
     try:
         if args.voice or args.voice_file:
             from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
@@ -1181,20 +1217,9 @@ async def _run_async(args, cfg: Config) -> int:
         # The planner can activate another task or finish this one explicitly.
         if result.status == "done" and (record := tasks.get(request.id)) and record.status != "done":
             tasks.done(request.id)
-    finally:
-        executor.release_all()
-        capturer.stop()
-        if monitor:
-            monitor.stop()
-        if voice_task:
-            voice_task.cancel()
-            # A canceled transcription can release the last user of a retired pool.
-            await asyncio.gather(voice_task, return_exceptions=True)
-        try:
-            await aclose_all()
-        finally:
-            tele.close()
-            tasks.close()
+
+    # Release held input and stop capture before printing a potentially long report.
+    await cleanup.aclose()
 
     if result.status == "unverified":
         out(
@@ -1398,14 +1423,6 @@ def cmd_replay(args) -> int:
     from .clock import ActionTiming
     from .telemetry import RunRecordError, iter_run
 
-    def emit(text: str, *, file: TextIO = sys.stdout) -> None:
-        # Redirected Windows streams may use a code page that can't represent the log.
-        try:
-            print(text, file=file)
-        except UnicodeEncodeError:
-            safe = text.encode(file.encoding, errors="backslashreplace").decode(file.encoding)
-            print(safe, file=file)
-
     path = Path(args.run)
     if path.exists() and not path.is_dir() and not path.is_file():
         emit(f"cannot replay {path}: not a regular file", file=sys.stderr)
@@ -1510,14 +1527,14 @@ def cmd_bench(args) -> int:
     if args.provider:
         for _ in range(args.provider_n):
             _, message = asyncio.run(_ping(args.provider, cfg))
-            print(f"{args.provider}: {message}")
+            emit(f"{args.provider}: {message}")
     return 0
 
 
 # ---------------------------------------------------------------------- models
 def cmd_models(args) -> int:
     """Third-party provider catalog listing is retired on the Raixis-only CLI."""
-    print(
+    emit(
         f"error: {raixis_auth.RAIXIS_ONLY_ERROR}（默认模型为 {RAIXIS_SEED}，请运行 `stardive whoami` 查看锐识账号与可用模型。）",
         file=sys.stderr,
     )
@@ -1777,6 +1794,9 @@ def cmd_notes(args) -> int:
     except AppNotesError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except OSError as exc:
+        print(f"error: cannot change app notes: {exc.strerror or exc}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -1787,7 +1807,7 @@ def _notes_json(args, cfg, store) -> int:
     which Swift decodes): the output survives any locale's stdout encoding."""
     from .app_notes import AppNotesError
 
-    out = {"ok": True, "error": None, "app": None, "apps": {}, "enabled": bool(cfg.app_notes)}
+    out: dict[str, object] = {"ok": True, "error": None, "app": None, "apps": {}, "enabled": bool(cfg.app_notes)}
     try:
         match args.notes_cmd or "list":
             case "add":
@@ -1800,6 +1820,8 @@ def _notes_json(args, cfg, store) -> int:
                 store.clear()
     except AppNotesError as exc:
         out.update(ok=False, error=str(exc))
+    except OSError as exc:
+        out.update(ok=False, error=f"cannot change app notes: {exc.strerror or exc}")
     try:
         out["apps"] = store.all()  # what is stored now, also after a refused change
     except AppNotesError as exc:
@@ -1910,7 +1932,16 @@ def interpreter_line(executable: str | None = None, prefix: str | None = None, b
     prefix = prefix or sys.prefix
     base_prefix = base_prefix or sys.base_prefix
     p = Path(prefix)
-    if p.name == "python" and p.parent.name == "brain" and (p.parent / "manifest.json").exists():
+    # The Windows desktop installer extends the MSI stage. Both ship
+    # the same launcher next to brain/, even if a manifest is present.
+    if (
+        prefix == base_prefix
+        and p.name == "python"
+        and p.parent.name == "brain"
+        and (p.parent.parent / "stardive-brain.cmd").is_file()
+    ):
+        origin = "bundled in StarDive for Windows"
+    elif p.name == "python" and p.parent.name == "brain" and (p.parent / "manifest.json").exists():
         origin = "bundled in StarDive.app"
     elif prefix != base_prefix:
         origin = f"venv {prefix}"
@@ -2061,12 +2092,17 @@ def cmd_serve(args):
     if not 0 <= args.port <= 65535:
         print(f"error: port must be 0-65535, got {args.port}", file=sys.stderr)
         return 2
-    print(
-        f"brain listening on ws://{args.host}:{args.port}/v1/session (provider={cfg.provider} decider={cfg.decider})",
-        flush=True,
-    )
+
+    def announce(host: str, port: int) -> None:
+        # An IPv6 literal needs brackets in the client's URL, but not in the bind address.
+        url_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        print(
+            f"brain listening on ws://{url_host}:{port}/v1/session (provider={cfg.provider} decider={cfg.decider})",
+            flush=True,
+        )
+
     try:
-        asyncio.run(until_terminated(serve(args.host, args.port, cfg)))
+        asyncio.run(until_terminated(serve(args.host, args.port, cfg, on_ready=announce)))
     except OSError as exc:
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
         if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", 10048)):
@@ -2080,7 +2116,7 @@ def cmd_serve(args):
         if exc.errno is None and "AF_UNIX" in str(exc):
             print("error: unable to bind the local control socket. Check the home directory path.", file=sys.stderr)
             return 2
-        if isinstance(exc, socket.gaierror):
+        if isinstance(exc, socket.gaierror) or exc.errno == errno.EADDRNOTAVAIL:
             print(f"error: cannot listen on {args.host}:{args.port}: {exc.strerror or exc}", file=sys.stderr)
             return 2
         raise
@@ -2189,20 +2225,20 @@ def _print_raixis_account(account: dict[str, Any], *, heading: str | None = None
         if display and email and display != email
         else (display or email or str(account.get("user_id") or "unknown"))
     )
-    print(f"{heading}: {who}" if heading else f"Account: {who}")
+    emit(f"{heading}: {who}" if heading else f"Account: {who}")
     if tier := account.get("tier"):
-        print(f"Tier: {tier}")
+        emit(f"Tier: {tier}")
     if account.get("credits") is not None:
         credits_line = str(account["credits"])
         sub = account.get("subscription_credits")
         perm = account.get("permanent_credits")
         if sub is not None and perm is not None:
             credits_line += f" (subscription {sub}, permanent {perm})"
-        print(f"Credits: {credits_line}")
+        emit(f"Credits: {credits_line}")
     if model := account.get("default_model"):
-        print(f"Default model: {model}")
+        emit(f"Default model: {model}")
     if recharge := account.get("recharge_url"):
-        print(f"Recharge: {recharge}")
+        emit(f"Recharge: {recharge}")
 
 
 def cmd_login(args) -> int:
@@ -2258,7 +2294,7 @@ def cmd_whoami(args) -> int:
         if args.json:
             print(json.dumps({"ok": False, "authenticated": False, "error": str(exc)}, ensure_ascii=True))
         else:
-            print(f"error: {exc}", file=sys.stderr)
+            emit(f"error: {exc}", file=sys.stderr)
         return 3
     if args.json:
         print(json.dumps({**account, "ok": True, "authenticated": True}, ensure_ascii=True))
@@ -2305,7 +2341,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args) or 0)
     except ConfigError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        emit(f"error: {exc}", file=sys.stderr)
         return 2
 
 

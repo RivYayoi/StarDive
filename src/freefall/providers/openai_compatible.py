@@ -21,6 +21,15 @@ OLLAMA_PORT = 11434
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
 
 
+def _chat_completions_url(base_url: str) -> str:
+    """Accept an API base or a full gateway route, keeping the query intact."""
+    parts = urlsplit(base_url)
+    path = parts.path.rstrip("/")
+    if not path.endswith("/chat/completions"):
+        path += "/chat/completions"
+    return parts._replace(path=path).geturl()
+
+
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
     out: list[dict] = [{"role": m.role, "content": m.content} for m in messages]
     if images:
@@ -40,6 +49,22 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         "temperature": 0.2,
         "stream_options": {"include_usage": True},
     }
+
+
+def delta_text(delta: dict) -> str:
+    """Keep only visible text from a chat-completions delta, in wire order."""
+    content = delta.get("content")
+    if isinstance(content, list):
+        return "".join(
+            part["text"]
+            for part in content
+            if isinstance(part, dict)
+            and part.get("type") == "text"
+            and not part.get("thought")
+            and not part.get("thinking")
+            and isinstance(part.get("text"), str)
+        )
+    return content if isinstance(content, str) else ""
 
 
 class OpenAICompatibleProvider:
@@ -96,33 +121,45 @@ class OpenAICompatibleProvider:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
         desktop_deepseek = self.vendor == "deepseek" and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
+        truncated = False
         self.timing = StreamTiming()
+        received = False
         async for ev in sse_json(
-            f"{self.base_url}/chat/completions",
+            _chat_completions_url(self.base_url),
             headers=self.headers(),
             payload=self.payload(messages, images, max_tokens),
             timing=self.timing,
+            finish="finish_reason",
             base_url=self.base_url,
             model_spec=self.name,
             map_http_error=_deepseek_error if desktop_deepseek else None,
         ):
+            # Even a tool fragment or an unfinished line is already output.
+            received = received or bool(ev.get("choices") or ev.get("usage"))
             if "error" in ev:
-                if desktop_deepseek:
-                    raise ProviderError("DeepSeek stream failed")
                 err = ev["error"]
-                msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
+                if desktop_deepseek:
+                    message = "DeepSeek stream failed"
+                else:
+                    msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                    message = f"{self.vendor} error: {redact_provider_text(msg)[:200]}"
+                raise ProviderError.from_stream(
+                    message,
+                    err.get("code") if isinstance(err, dict) else None,
+                    received=received,
+                )
             for choice in ev.get("choices") or []:
-                text = (choice.get("delta") or {}).get("content")
+                text = delta_text(choice.get("delta") or {})
                 if text:
                     self.timing.mark_token()
                     yield text
-                if choice.get("finish_reason") == "length":
-                    self.timing.truncated = True
+                if choice.get("finish_reason") in ("length", "max_tokens"):
+                    truncated = True
             usage = ev.get("usage")
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+        self.timing.truncated = truncated
         self.timing.mark_done()
 
 

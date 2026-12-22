@@ -149,7 +149,10 @@ public final class ClientSession {
     public let overlay: OverlayController?
     public private(set) var sessionID: String?
     public private(set) var busy = false
-    public private(set) var stopped = false
+    public private(set) var stopped = false {
+        didSet { if !stopped { announcedStopHint = false } }
+    }
+    private var announcedStopHint = false
     private var planning = false
     private enum SeedReply { case idle, active, playbackCanceled, takingOver, interrupted, manual }
     private var seedReply = SeedReply.idle
@@ -207,6 +210,12 @@ public final class ClientSession {
         set { generationLock.withLock { _generation = newValue } }
     }
     private var _generation = UUID()
+    // Listening also halts input. Only a cancelled or superseded recording invalidates speech.
+    private var speechGeneration: UUID {
+        get { generationLock.withLock { _speechGeneration } }
+        set { generationLock.withLock { _speechGeneration = newValue } }
+    }
+    private var _speechGeneration = UUID()
     private let generationLock = NSLock()
 
     func backend(for command: WireCommand) -> Executor? {
@@ -237,6 +246,8 @@ public final class ClientSession {
     /// held, or Live on). The app owns the microphone, so it answers; nil
     /// counts Live alone. Read on the main thread, where brain events land.
     public var microphoneOpen: (() -> Bool)?
+    /// The app can stop Live or replace this session before the last caption arrives.
+    public var acceptsLiveCaption: (() -> Bool)?
     lazy var voice: any LiveVoiceOutput = VoicePlayer()
     private var reports = ClientStateReports()
     var lastFocus: (role: String, title: String, context: String)?
@@ -416,6 +427,7 @@ public final class ClientSession {
             self?.events.confirmationAnswered(id, ok)
             self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok))
         }
+        overlay?.drawing.store.hasDrawingTask = { [weak self] in self?.activeTaskID != nil }
         overlay?.drawing.store.onEvent = { [weak self] e in
             guard let self, !self.stopped else { return }
             self.send(EventType.drawEvent, e)
@@ -423,11 +435,13 @@ public final class ClientSession {
     }
 
     public func close() {
+        closed = true
         guidePointsEnabled = false
         canDiscardAudio = false
         captureEpoch = UUID()
         tableEpoch = UUID()
         stopped = true
+        speechGeneration = UUID()
         linkedCapture?.stop()
         linkedCapture = nil
         Self.clearCurrentIf(self)
@@ -442,9 +456,11 @@ public final class ClientSession {
         connection.onOpen = nil
         connection.onClose = nil
         halt(nack: nil)
-        appObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        (appObservers + screenObservers).forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         appObservers.removeAll()
+        screenObservers.removeAll()
         capturing = true  // no more retries
+        cancelCaptureRestart()
         capturer?.stop()
         // Electron apps and browsers asked for their accessibility tree go
         // back as they were: here, not on a capture restart inside the session.
@@ -535,6 +551,7 @@ public final class ClientSession {
     public static let unverifiedBrain = "Another program is answering on the brain's port and could not prove it is the brain StarDive started. Nothing was sent to it."
 
     func startLinkedCapture(_ selection: LinkedDisplays) {
+        permissionFrames.reset(at: clock.now())
         let group = LinkedDisplayCapture(selection, options: configCapture(), clock: clock)
         linkedCapture = group
         group.inventory = inventory
@@ -547,7 +564,7 @@ public final class ClientSession {
         }
         group.foreground = { [weak self, weak group] frame in
             guard let self, let group, self.linkedCapture === group, !self.stopped else { return }
-            self.noteScreenFrame()
+            self.noteScreenFrame(frame)
             self.recordFrame(frame)
         }
         group.onHold = { [weak self, weak group] why, since in
@@ -678,7 +695,7 @@ public final class ClientSession {
                     else { self.endDisplaySharing("display_changed") }
                     return
                 }
-                self.noteScreenFrame()
+                self.noteScreenFrame(f)
                 self.sendFrame(f)
             }
         }
@@ -693,6 +710,7 @@ public final class ClientSession {
     }
 
     func startCapture() {
+        permissionFrames.reset(at: clock.now())
         let c = newCapturer()
         c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
         c.onHold = { [weak self] why, since in
@@ -700,6 +718,7 @@ public final class ClientSession {
         }
         c.onError = { [weak self] e in
             DispatchQueue.main.async {
+                self?.initialRequest?.preview = false
                 self?.events.log(e)
                 if e.contains("target app exited") { self?.capturing = false }
                 if e == ScreenCapturer.needsAccessibility {
@@ -708,6 +727,13 @@ public final class ClientSession {
                 }
             }
         }
+        c.onStop = { [weak self, weak c] _ in
+            DispatchQueue.main.async {
+                guard let self, let c else { return }
+                self.captureStopped(c)
+            }
+        }
+        cancelCaptureRestart()  // this start replaces it (Private mode's own retry)
         capturer = c
         capturing = true
         Task {
@@ -718,6 +744,101 @@ public final class ClientSession {
             }
         }
         watchTargetApp()
+        watchScreens()
+    }
+
+    /// `close()` ran. Unlike `stopped`, which the user's Stop and Escape set
+    /// too, it never clears.
+    private var closed = false
+
+    /// Restarts since the system stopped capture, until a frame gets through;
+    /// sets the next one's delay.
+    var captureRestarts = 0
+    var captureRestart: DispatchWorkItem?
+    /// The displays sleep: a capture cannot start until they wake.
+    var screensAsleep = false
+    private var screenObservers: [NSObjectProtocol] = []
+
+    /// One second after the first stop in a row, doubling up to 30 seconds.
+    static func captureRestartDelay(after restarts: Int) -> TimeInterval {
+        min(30, pow(2, Double(min(restarts, 5))))
+    }
+
+    /// The system stopped a running capture: its display went to sleep, was
+    /// unplugged, or was replaced (a closed MacBook puts a stand-in display in
+    /// place of a sleeping monitor). Without a restart the brain keeps the
+    /// last frame for good and the model acts on a picture of the lock
+    /// screen.
+    func captureStopped(_ source: ScreenCapturer) {
+        guard restartsCapture(source), captureRestart == nil else { return }
+        scheduleCaptureRestart(of: source, why: "capture: stopped by the system")
+    }
+
+    /// A restart runs while the session is open and `source` is still its
+    /// capture. The user's Stop pauses input, not capture: a restart goes
+    /// ahead during it, so the user resumes onto the current screen.
+    func restartsCapture(_ source: ScreenCapturer) -> Bool {
+        // The source can stop locally after scheduling, for example on target exit.
+        !closed && config.captureEnabled && config.linkedDisplays == nil && capturer === source && !source.stopped
+    }
+
+    func cancelCaptureRestart() {
+        captureRestart?.cancel()
+        captureRestart = nil
+    }
+
+    /// A frame got through: the last interruption is over, and the next one
+    /// starts from the shortest wait and may report its failure again. Not
+    /// while a restart waits: that frame is the stopped stream's last one,
+    /// and forgetting the stop would make a failed restart give up.
+    func captureRecovered() {
+        guard captureRestart == nil else { return }
+        captureRestarts = 0
+        lastCaptureFailure = nil
+    }
+
+    /// Restart the same sharing scope once the display system has settled.
+    /// Each try in a row waits longer unless `delay` says otherwise.
+    /// A newer schedule replaces a waiting one.
+    func scheduleCaptureRestart(of source: ScreenCapturer, after delay: TimeInterval? = nil, why: String) {
+        guard restartsCapture(source) else { return }
+        cancelCaptureRestart()
+        let wait = delay ?? Self.captureRestartDelay(after: captureRestarts)
+        captureRestarts += 1
+        events.log("\(why); restarting in \(Int(wait)) s")
+        let work = DispatchWorkItem { [weak self, weak source] in
+            guard let self else { return }
+            self.captureRestart = nil
+            guard let source, self.connection.isOpen, self.restartsCapture(source) else { return }
+            source.stop()
+            self.startCapture()
+        }
+        captureRestart = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+    }
+
+    /// A restart while the displays sleep fails (there is nothing to capture),
+    /// and the system stops no stream when they wake. So: know when they
+    /// sleep, and restart as soon as they wake.
+    func watchScreens() {
+        guard screenObservers.isEmpty else { return }
+        let ws = NSWorkspace.shared.notificationCenter
+        screenObservers = [
+            ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async { self?.screensAsleep = true }
+            },
+            ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async { self?.screensWoke() }
+            },
+        ]
+    }
+
+    /// The displays woke: a capture the system stopped, waiting or failed,
+    /// starts again after a second, not after its next wait.
+    func screensWoke() {
+        screensAsleep = false
+        guard captureRestarts > 0, captureRestart != nil || !capturing, let c = capturer else { return }
+        scheduleCaptureRestart(of: c, after: 1, why: "capture: the displays woke")
     }
 
     private var lastCaptureFailure: String?
@@ -730,6 +851,9 @@ public final class ClientSession {
         let cause = error as NSError
         let message: String
         if !permitted {
+            // A later wake must not retry a stream that no longer has permission.
+            cancelCaptureRestart()
+            captureRestarts = 0
             message = "Check Screen Recording permission"
         } else if cause.domain == "StarDive", cause.code == 2 {
             message = source.options.targetApp == nil ? "Choose an app to share" : "Show the shared app's window"
@@ -737,6 +861,17 @@ public final class ClientSession {
             message = "Screen capture failed. Try reconnecting."
         }
         events.log("capture failed: \(cause.domain) (\(cause.code))")
+        if captureRestarts > 0, permitted, !closed {
+            // Restarting after a system stop: the display may sleep or not be
+            // back yet. Try again instead of reporting what the user cannot
+            // fix, and report only after about a minute of tries.
+            if screensAsleep {
+                events.log("capture: waiting for the displays to wake")
+                return
+            }
+            scheduleCaptureRestart(of: source, why: "capture: restart failed")
+            guard captureRestarts > 6 else { return }
+        }
         // Launching any app can trigger a retry in Private mode.
         guard lastCaptureFailure != message else { return }
         lastCaptureFailure = message
@@ -769,12 +904,14 @@ public final class ClientSession {
         ]
     }
 
-    func configCapture() -> CaptureOptions {
+    func configCapture(pointerDisplay: () -> UInt32? = { Displays.containing(Displays.pointer)?.id }) -> CaptureOptions {
         var o = config.capture
         if o.targetApp == nil { o.targetApp = config.targetApp }
         o.mode = config.captureMode
         if o.mode == .screen {
-            o.displayID = config.sharedDisplayID ?? Displays.containing(Displays.pointer)?.id ?? o.displayID
+            // “Pointer screen at start” selects once. A restart must wait for
+            // that display if missing, even if the pointer moved during sleep.
+            o.displayID = config.sharedDisplayID ?? capturer?.options.displayID ?? pointerDisplay() ?? o.displayID
         }
         return o
     }
@@ -811,6 +948,7 @@ public final class ClientSession {
     }
 
     public func resumeInput() {
+        if stopped { permissionFrames.reset(at: clock.now()) }
         let resuming = stopped
         stopped = false
         if resuming, let group = linkedCapture {
@@ -821,6 +959,40 @@ public final class ClientSession {
             refreshElements(seq: frame.seq, mapping: latest)
         }
         tap?.resetKillSwitch()
+    }
+
+    // The headless client's --text is one request. For a preview, a state
+    // report can start it before the fallback if the screen context is ready.
+    var reportedTableFrame: UInt32?
+    struct InitialTextFocus: Equatable {
+        let frame: UInt32
+        let app: ProcessIdentity
+
+        func matches(_ previous: Self?, pid: pid_t?, invalidThrough: UInt32?) -> Bool {
+            previous == self && app.pid == pid && (invalidThrough.map { frame > $0 } ?? true)
+        }
+    }
+    private var initialRequest: (preview: Bool, focus: InitialTextFocus?, submit: () -> Void)?
+
+    package func afterInitialContext(live: Bool, submit: @escaping () -> Void) {
+        guard !stopped, !takeoverPending else { return }
+        let preview = !live && config.captureEnabled && (config.mode == .guide || config.mode == .dryRun)
+        initialRequest = (preview, nil, submit)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.submitInitialRequest() }
+    }
+
+    func submitInitialRequest(after state: ClientState? = nil) {
+        guard let request = initialRequest else { return }
+        if let state {
+            guard request.preview, let frame = history.latest, framesHeld == nil,
+                  connection.droppedFrames == 0, lastCaptureFailure == nil, state.ax_focus != nil else { return }
+            if config.targetApp != nil {
+                guard reportedTableFrame == frame.seq else { return }
+            } else if state.frontmost_app == nil { return }
+        }
+        initialRequest = nil
+        guard !stopped, !takeoverPending else { return }
+        request.submit()
     }
 
     /// `replay: true` (History's replay) asks the brain to start it as a
@@ -883,20 +1055,24 @@ public final class ClientSession {
     /// Apple's on-device speech tries the copy kept on this Mac. The text goes
     /// to the brain like a typed request; when nothing on this Mac can
     /// transcribe it, the brain's message (which says what to set up) shows.
-    func transcribeOnDevice(_ pcm: Data, after e: ErrorEvent) async {
+    func transcribeOnDevice(_ pcm: Data, after e: ErrorEvent, token: UUID? = nil) async {
+        let token = token ?? speechGeneration
+        guard speechGeneration == token else { return }
         let recognizer = config.onDeviceSpeech
         let locale = config.speechLocale
         let choice = await SpeechFallback.choose(brainAsked: e.speech_fallback == true, recognizer: recognizer,
                                                  locale: locale, hasAudio: !pcm.isEmpty)
+        guard speechGeneration == token else { return }
         var text: String?
         if choice == .appleOnDevice, let recognizer {
             text = try? await recognizer.transcribe(pcm, locale: locale)
         }
         let heard = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        await MainActor.run { self.finishOnDevice(heard, after: e) }
+        await MainActor.run { self.finishOnDevice(heard, after: e, token: token) }
     }
 
-    func finishOnDevice(_ text: String, after e: ErrorEvent) {
+    func finishOnDevice(_ text: String, after e: ErrorEvent, token: UUID) {
+        guard speechGeneration == token, !stopped else { return }
         guard !text.isEmpty else {
             overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
             events.error(e)
@@ -915,6 +1091,7 @@ public final class ClientSession {
 
     /// Push to talk pressed (not Live, which streams continuously).
     public func beginTalk() {
+        speechGeneration = UUID()
         talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
@@ -979,7 +1156,7 @@ public final class ClientSession {
 
     func targetFrontmost() -> Bool {
         if let check = targetFrontmostCheck { return check() }
-        guard let t = config.targetApp, let pid = Apps.find(t)?.processIdentifier else { return false }
+        guard let t = config.targetApp, let pid = Apps.find(t)?.processIdentifier, pid > 0 else { return false }
         return Apps.frontmost?.processIdentifier == pid
     }
 
@@ -1155,7 +1332,7 @@ public final class ClientSession {
     }
 
     func recordFrame(_ f: CapturedFrame) {
-        lastCaptureFailure = nil
+        captureRecovered()
         lastFrameSeq = max(lastFrameSeq, f.seq)
         if latest != f.mapping { invalidateSharedSurface() }
         history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
@@ -1170,7 +1347,15 @@ public final class ClientSession {
 
     // Direct Seed commands use pixels. A delegated planner still needs numbered
     // controls, and the safety gate can check pixel hits in both acting modes.
-    private var activeTaskID: String?
+    private var activeTaskID: String? {
+        didSet {
+            guard activeTaskID != oldValue else { return }
+            // Queue this with opens. A completed or stopped task cannot choose
+            // a browser for a later direct command or for a resumed task.
+            let opens = activeTaskID == nil ? nil : Executor.TaskOpens()
+            work.async { [executor] in executor.taskOpens = opens }
+        }
+    }
     private var skipsElementTables: Bool {
         seedLive && !hostedVoice && activeTaskID == nil && (config.mode == .dryRun || config.mode == .guide)
     }
@@ -1238,6 +1423,7 @@ public final class ClientSession {
 
     func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool) {
         guard connection.isOpen else { return }
+        reportedTableFrame = seq
         let size = [mapping.shotW, mapping.shotH]
         // Adding or removing a row beyond the limit can change only the truncation flag.
         if let last = lastTable, last.size == size, last.truncated == truncated,
@@ -1271,7 +1457,7 @@ public final class ClientSession {
     /// app's; on the whole screen, whichever app is in front.
     static func reportedFrontmost(name: String?, pid: pid_t?, hasTarget: Bool, targetPID: pid_t?) -> String? {
         guard hasTarget else { return name }
-        guard let pid, let targetPID, pid == targetPID else { return nil }
+        guard let pid, pid > 0, let targetPID, pid == targetPID else { return nil }
         return name
     }
 
@@ -1281,7 +1467,7 @@ public final class ClientSession {
     /// in front: a Return for a chat window behind must not borrow the
     /// exemption of the editor in front. Unknown or over 255 characters: nil.
     static func reportedBundle(_ bundle: String?, frontPID: pid_t?, keysPID: pid_t?) -> String? {
-        guard let bundle, bundle.count <= 255, let frontPID, let keysPID, frontPID == keysPID else { return nil }
+        guard let bundle, bundle.count <= 255, let frontPID, frontPID > 0, let keysPID, frontPID == keysPID else { return nil }
         return bundle
     }
 
@@ -1298,12 +1484,31 @@ public final class ClientSession {
     /// `CGPreflightScreenCaptureAccess()` says it does not.
     public private(set) var lastScreenFrameAt: Date?
 
+    private var permissionFrames = PermissionFrameEvidence()
+
+    private func noteScreenFrame(_ frame: CapturedFrame) {
+        let received = Date()
+        noteScreenFrame(at: received)
+        permissionFrames.record(seq: frame.seq, captured: frame.captured ?? frame.ts, received: received)
+    }
+
+    /// Only for the permission UI. Task readiness keeps its existing checks.
+    public var screenFrameForPermissionUI: Date? {
+        permissionFrames.recent(now: clock.now(), date: Date(), connected: connection.isOpen && brainVerified,
+                                capturing: config.captureEnabled && capturing && capturer?.stopped == false,
+                                stopped: stopped, held: framesHeld != nil, bound: !config.isPrivate || capturer?.bound != nil,
+                                frame: history.latest, seq: lastFrameSeq, display: latest?.display.id,
+                                foreground: config.linkedDisplays?.foreground,
+                                linkedReady: linkedCapture.map { !$0.paused && !$0.stream.stopped } ?? false)
+    }
+
     /// Called on the main queue for every captured screen frame.
     public func noteScreenFrame(at date: Date = Date()) {
         lastScreenFrameAt = date
     }
 
     func heldFrames(_ why: SecureFieldMask.Hold?, since: Double) {
+        if why != nil { permissionFrames.reset(at: clock.now()) }
         framesHeld = why.map { ($0, since) }
         if let why {
             events.log("frames held for \(Int(clock.now() - since)) s: \(why.rawValue)")
@@ -1333,12 +1538,19 @@ public final class ClientSession {
         // command may have made stale, however late the read arrives.
         let trusted = AXPermission.trusted
         let mayRefresh = trusted && !stopped && framesHeld == nil
+        var currentPreview: InitialTextFocus?
         if trusted, !readingFocus, linkedSelection == nil || mayRefresh {
             readingFocus = true
             let app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
             let after = reports.command
             let began = clock.now()
-            let identity = reports.needsIdentity(at: began) && mayRefresh ? app.flatMap { ProcessIdentity.of($0.processIdentifier) } : nil
+            // A focus read finishes asynchronously. The next state may belong
+            // to another process or to another screen.
+            let previewFrame = initialRequest?.preview == true && mayRefresh && !force ? history.latest?.seq : nil
+            let identity = (previewFrame != nil || reports.needsIdentity(at: began)) && mayRefresh
+                ? app.flatMap { ProcessIdentity.of($0.processIdentifier) } : nil
+            let preview = previewFrame.flatMap { seq in identity.map { InitialTextFocus(frame: seq, app: $0) } }
+            currentPreview = preview
             let ticket = generation
             let session = sessionID
             DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -1352,6 +1564,7 @@ public final class ClientSession {
                     self.linkedFocusPID = scoped ? app?.processIdentifier : nil
                     self.lastFocusAfter = after
                     self.reports.read(started: began, app: identity)
+                    self.initialRequest?.focus = preview
                 }
             }
         }
@@ -1366,7 +1579,7 @@ public final class ClientSession {
         s.frontmost_bundle = allowedFront ? Self.reportedBundle(
             Self.reportedFrontmost(name: front?.bundleIdentifier, pid: front?.processIdentifier,
                                    hasTarget: config.isPrivate, targetPID: targetPID),
-            frontPID: front?.processIdentifier, keysPID: executor.targetPID(at: nil)) : nil
+            frontPID: front?.processIdentifier, keysPID: executor.targetPID(at: nil, waitForLaunch: false)) : nil
         s.frames_held = framesHeld?.why.rawValue
         s.frames_held_since = framesHeld?.since
         // Only on change, and the pointer only coarsely, to keep traffic low.
@@ -1380,6 +1593,10 @@ public final class ClientSession {
             data = .object(o)
         }
         connection.send(Envelope(type: EventType.clientState, session: sessionID, ts: clock.now(), data: data))
+        if let currentPreview, lastFocusAfter == reports.command, capturer?.stopped == false,
+           currentPreview.matches(initialRequest?.focus, pid: focusPID, invalidThrough: invalidThrough) {
+            submitInitialRequest(after: s)
+        }
     }
 
     // MARK: - Incoming
@@ -1405,10 +1622,11 @@ public final class ClientSession {
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
                 if l.label == "Paused" || l.label == "Listening" {
+                    if l.label == "Paused" { speechGeneration = UUID() }
                     ordinaryTakeover = false
                     halt(nack: nil)
                 }
-                // The brain can acknowledge a local stop with Paused. Keep the hint on the pill only.
+                // A Paused acknowledgement restores the local hint without changing the label event.
                 if stopped && l.label == AgentLabel.paused.rawValue {
                     showStoppedHint()
                 } else {
@@ -1450,15 +1668,18 @@ public final class ClientSession {
                 if s.outcome == "block" { overlay?.model.showError(s.reason ?? "Blocked for safety") }  // showError fits it in 40
             }
         case EventType.confirmRequest:
+            readingAnswerID = nil
             guard !takeoverPending || canAskManuallyAfterInterrupt else { return }
             if let r = try? env.payload(ConfirmRequest.self) { confirm(r) }
         case EventType.inkDraw:
             guard !seedBlocked else { return }
             if let i = try? env.payload(InkDraw.self) { ink(i) }
         case EventType.say:
+            readingAnswerID = nil
             guard !seedBlocked else { return }
             if let s = try? env.payload(SayEvent.self) { say(s.text) }
         case EventType.taskUpdated:
+            readingAnswerID = nil
             if let t = try? env.payload(TaskUpdated.self) {
                 if t.state == "active" {
                     if t.task_id != activeTaskID {
@@ -1507,7 +1728,11 @@ public final class ClientSession {
                     return
                 }
                 if t.role == "user", t.final == true { linkedCapture?.prioritize(t.text) }
-                if t.role == "user" { overlay?.model.transcript(t.text) } else { overlay?.model.say(t.text) }
+                if t.role == "user" {
+                    if acceptsLiveCaption?() != false { overlay?.model.showLiveCaption(t.text) }
+                } else {
+                    overlay?.model.say(t.text)
+                }
                 events.liveTranscript(t)
             }
         case EventType.liveActivity:
@@ -1557,8 +1782,11 @@ public final class ClientSession {
             if let e = try? env.payload(ErrorEvent.self) {
                 if e.code == "audio", e.speech_fallback == true, config.onDeviceSpeech != nil {
                     let pcm = talk.take()
+                    if stopped { return }
                     if !pcm.isEmpty {
-                        Task { await self.transcribeOnDevice(pcm, after: e) }
+                        let token = UUID()
+                        speechGeneration = token
+                        Task { [weak self] in await self?.transcribeOnDevice(pcm, after: e, token: token) }
                         return
                     }
                 }
@@ -1621,7 +1849,8 @@ public final class ClientSession {
             }
             events.confirmationShown(r)
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
-                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown), voice: spoken)
+                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown), voice: spoken,
+                                   requestWindow: r.countdown_s)
         } else {
             let ok = config.autoConfirm ?? false
             events.log("confirmation \(ok ? "approved" : "denied") by --confirm policy")
@@ -1743,6 +1972,8 @@ public final class ClientSession {
         }
     }
 
+    private var readingAnswerID: String?
+
     /// A draw line: place it, check it (drawing paused, password fields,
     /// limits), show it, then acknowledge. A refusal is an ordinary error
     /// (draw_secure_field, draw_limit, draw_paused); the brain only tells the
@@ -1786,8 +2017,9 @@ public final class ClientSession {
         }
         let target = config.targetApp
         let free = spec.shape == .answer && spec.nums.isEmpty && element == nil
+        let task = activeTaskID
         let center = CGPoint(x: place.rect.midX, y: place.rect.midY)
-        axWork.async { [weak self] in
+        let prepare = { [weak self] (target: String?, onMain: Bool) in
             // The window it sits on (it follows that window), and that app's
             // password fields: frames only, never values, never sent.
             guard let self else { return }
@@ -1795,7 +2027,7 @@ public final class ClientSession {
             let found = free ? (window: nil, fields: []) : self.drawLookup(center, pid, element == nil)
             let win = found.window
             let covers = SecureFields.covers(place, shape: spec.shape, fields: found.fields)
-            DispatchQueue.main.async {
+            let display = {
                 guard self.generation == ticket else { return }
                 if covers {
                     done(ExecOutcome(ok: false, error: "draw_secure_field: never drawn over a password field", via: "none"))
@@ -1810,7 +2042,14 @@ public final class ClientSession {
                 let item = DrawItem(spec: spec, place: place, start: start, drawTime: drawTime, window: win?.id,
                                     onElement: element != nil)
                 do {
-                    try store.add(item, element: element?.node)
+                    if free, spec.id == nil, let task, task == self.activeTaskID {
+                        self.readingAnswerID = try store.showAnswer(item, previous: self.readingAnswerID) { rect in
+                            o.drawing.panels.contains { $0.isVisible && OverlayGeometry.frame(of: $0.display).intersects(rect) }
+                        }
+                    } else {
+                        self.readingAnswerID = nil
+                        try store.add(item, element: element?.node)
+                    }
                 } catch DrawError.limit(let why) {
                     done(ExecOutcome(ok: false, error: why, via: "none"))
                     return
@@ -1824,6 +2063,21 @@ public final class ClientSession {
                                             rect: place.rect, label: spec.text))
                 done(ExecOutcome(ok: true, via: "overlay", postedAt: self.clock.now(), cursor: place.anchor))
             }
+            if onMain { display() } else { DispatchQueue.main.async { display() } }
+        }
+        // An unanchored Guide answer needs nothing from a pending table read.
+        // Keep it in flight and defer display so a stop still invalidates its ticket.
+        if free, cmd.mode == InputMode.guide.rawValue, readingElements, framesHeld == nil {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == ticket else { return }
+                if self.framesHeld == nil {
+                    prepare(nil, true)
+                } else {
+                    self.axWork.async { prepare(target, false) }
+                }
+            }
+        } else {
+            axWork.async { prepare(target, false) }
         }
     }
 
@@ -1928,6 +2182,7 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
             return
         }
+        if command.verb != "answer" && command.verb != "done" { readingAnswerID = nil }
         let frameDeadline: Double?
         let surface = surfaceEpoch
         let windowCheck: ((ProcessIdentity) -> Executor.WindowCheck)?
@@ -2107,7 +2362,7 @@ public final class ClientSession {
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
             let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
-                                             axOnly: cmd.ax_only == true)
+                                             axOnly: cmd.ax_only == true, isCurrent: { self.generation == ticket })
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 if out.ok, case .draw(let d) = command, let area = out.area {
@@ -2140,7 +2395,10 @@ public final class ClientSession {
         // it then shows the error without the name.
         if let note = out.localNote {
             events.log("cmd \(cmd.cmd_id): \(note)")
-            overlay?.model.showError(config.capture.includeOwnWindows ? "Blocked by another app" : note)
+            let sharedNote = out.error == "read_only_display"
+                ? tr("请指定操作屏。参考屏只能读取。", "Choose the input display.")
+                : "Blocked by another app"
+            overlay?.model.showError(config.capture.includeOwnWindows ? sharedNote : note)
         }
         events.commandDone(cmd, out)
         if !queue.isEmpty {
@@ -2151,7 +2409,11 @@ public final class ClientSession {
     // MARK: - Stop paths
 
     private func showStoppedHint() {
-        overlay?.model.set(state: .paused, text: "Stopped. Talk or type a new request.")
+        // The pill can change during one stop, or stay the same across two stops.
+        guard let model = overlay?.model else { return }
+        let announce = !announcedStopHint
+        announcedStopHint = true
+        model.showStoppedHint(announce: announce)
     }
 
     func userInput(_ d: InputArbiter.Decision) {
@@ -2182,9 +2444,11 @@ public final class ClientSession {
     /// Never blocks the main thread indefinitely if `work` is stuck in a slow AX IPC call:
     /// waits briefly for in-flight execution to drain, then falls back to thread-safe direct release.
     func halt(nack scope: NackScope?, forceNack: Bool = false) {
+        if scope != nil { initialRequest = nil }
         decisionAudio.removeAll()
         let interruptPlan = scope == .userInput && config.interruptsOnInput && (planning || seedResponding) && !takeoverPending
         planning = false
+        if scope == nil { overlay?.drawing.store.endDrawingRun() }
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop
         let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
         queue.removeAll()
@@ -2197,6 +2461,7 @@ public final class ClientSession {
                 clearLinkedHistory()
             }
             events.stoppedInput()
+            speechGeneration = UUID()
             talk.begin(keeping: false)
             flushVoice()
             escapePressed()
@@ -2205,6 +2470,7 @@ public final class ClientSession {
         busy = false
         generation = UUID()
         windowProofs.removeAll()
+        readingAnswerID = nil
         reports.discardRead()
         screenDirectory?.backend.cancel()
         screenDirectory = nil
@@ -2333,10 +2599,38 @@ struct ClientStateReports {
             // Retire the check even for a non-text result. Idle sessions
             // should not keep looking up the process on every timer tick.
             refreshAfter = nil
-            if let role = state.ax_focus?.role, ["AXTextField", "AXTextArea", "AXSearchField"].contains(role) {
+            if let role = state.ax_focus?.role, AXNode.textRoles.contains(role) {
                 return true
             }
         }
         return state != last
+    }
+}
+
+/// Keeps a recent capture separate from the system's permission result.
+/// A retry, a hold or a resumed session must supply its own frame.
+struct PermissionFrameEvidence {
+    private var started = Double.infinity
+    private var sample: (seq: UInt32, captured: Double, received: Date)?
+
+    mutating func reset(at time: Double) {
+        started = time
+        sample = nil
+    }
+
+    mutating func record(seq: UInt32, captured: Double, received: Date) {
+        sample = (seq, captured, received)
+    }
+
+    func recent(now: Double, date: Date, connected: Bool, capturing: Bool, stopped: Bool, held: Bool,
+                bound: Bool, frame: FrameHistory.Entry?, seq: UInt32, display: UInt32?,
+                foreground: UInt32?, linkedReady: Bool) -> Date? {
+        guard connected, capturing, !stopped, !held, bound, display != nil,
+              let sample, let frame, frame.seq == seq, sample.seq == seq,
+              sample.captured > started, sample.captured <= frame.ts, frame.ts <= now,
+              now - sample.captured <= InputReadiness.framesSeenWindow,
+              InputReadiness.framesSeen(lastFrame: sample.received, now: date) else { return nil }
+        if let foreground, !linkedReady || display != foreground { return nil }
+        return sample.received
     }
 }

@@ -190,6 +190,38 @@ def test_install_reuses_a_verified_copy(files, tmp_path):
     assert local_speech.installed(SPEC) and [u.rsplit("/", 1)[-1] for u in seen] == ["vocab.txt"]
 
 
+def test_repair_leaves_a_verified_file_in_place(files, monkeypatch):
+    folder = local_speech.model_dir(SPEC)
+    folder.mkdir(parents=True)
+    existing = folder / "a.onnx"
+    existing.write_bytes(files["a.onnx"])
+    seen, steps = [], []
+    mkstemp = local_speech.tempfile.mkstemp
+
+    def stage(*, prefix, **kwargs):
+        assert not prefix.startswith("a.onnx.")
+        return mkstemp(prefix=prefix, **kwargs)
+
+    monkeypatch.setattr(local_speech.tempfile, "mkstemp", stage)
+    with web(files, seen) as client:
+        local_speech.install(SPEC, steps.append, http=client)
+    assert existing.read_bytes() == files["a.onnx"]
+    assert [url.rsplit("/", 1)[-1] for url in seen] == ["vocab.txt"]
+    assert steps == sorted(steps) and steps[-1] == 1.0
+
+
+def test_repair_replaces_a_same_size_corrupt_file(files):
+    folder = local_speech.model_dir(SPEC)
+    folder.mkdir(parents=True)
+    (folder / "a.onnx").write_bytes(b"z" * len(files["a.onnx"]))
+    (folder / "vocab.txt").write_bytes(files["vocab.txt"])
+    seen = []
+    with web(files, seen) as client:
+        local_speech.install(SPEC, http=client)
+    assert (folder / "a.onnx").read_bytes() == files["a.onnx"]
+    assert [url.rsplit("/", 1)[-1] for url in seen] == ["a.onnx"]
+
+
 def test_speech_model_command(files, monkeypatch, capsys):
     monkeypatch.setattr(local_speech, "python_supported", lambda: True)
     monkeypatch.setattr(local_speech, "runtime_available", lambda spec=None: True)
@@ -237,6 +269,41 @@ def test_bundled_model_status_and_remove_protection(files, monkeypatch, tmp_path
     assert main(["speech-model", "remove", SPEC]) == 0
     assert capsys.readouterr().out == "bundled\n"
     assert local_speech.resolved_model_dir(SPEC) == bundled_folder
+
+
+@pytest.mark.parametrize("status", [404, 410, 503])
+def test_only_missing_model_files_suggest_an_update(files, status):
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(status))) as client:
+        with pytest.raises(local_speech.LocalSpeechError) as error:
+            local_speech.install(SPEC, copies=[], http=client)
+    message = str(error.value)
+    assert f"a.onnx (HTTP {status} from Hugging Face)" in message
+    assert ("Check for an app update" in message) == (status in (404, 410))
+    assert not local_speech.installed(SPEC)
+
+
+@pytest.mark.parametrize(
+    "statuses, suggest_update",
+    [((404, 410), True), ((410, 404), True), ((503, 404), False), ((404, 503), False), ((403, 410), False)],
+)
+def test_install_suggests_an_update_only_if_every_source_lacks_the_file(files, monkeypatch, statuses, suggest_update):
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.host)
+        return httpx.Response(statuses[len(seen) - 1])
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(local_speech.httpx, "Client", lambda **kw: client)
+    with pytest.raises(local_speech.LocalSpeechError) as error:
+        local_speech.install(SPEC, copies=[])
+
+    assert seen == ["huggingface.co", "hf-mirror.com"]
+    message = str(error.value)
+    assert f"a.onnx (HTTP {statuses[-1]}" in message
+    assert "from Hugging Face" not in message  # the last response was from the mirror
+    assert ("Check for an app update" in message) == suggest_update
+    assert client.is_closed and not local_speech.installed(SPEC)
 
 
 def test_install_falls_back_to_hf_mirror(files):
@@ -387,8 +454,8 @@ def test_preload_checks_the_runtime_in_the_background(monkeypatch):
         if local_speech.NO_RUNTIME in line:
             warned.set()
 
-    async def serve(*args):
-        pass
+    async def serve(*args, on_ready):
+        on_ready(args[0], 49152)
 
     monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
     monkeypatch.setattr(local_speech, "problem", problem)

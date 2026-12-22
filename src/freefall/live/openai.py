@@ -24,7 +24,7 @@ from websockets.exceptions import ConnectionClosed
 from ..config import ws_proxy
 from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
-from .base import LiveEvent, Usage
+from .base import LiveEvent, MissingLiveKey, Usage
 
 
 def usage_from(u: dict[str, Any]) -> Usage:
@@ -53,7 +53,10 @@ class OpenAIRealtimeBackend:
     prefers_crops = True
     keep_images = 2
     vendor = "openai"
+    key_account = "OPENAI_API_KEY"
     function_call_event = "response.output_item.done"
+    text_delta_events = ("response.output_text.delta", "response.output_audio_transcript.delta")
+    audio_delta_events = ("response.output_audio.delta",)
 
     def __init__(
         self,
@@ -66,7 +69,7 @@ class OpenAIRealtimeBackend:
         transcribe: str | None = "gpt-4o-mini-transcribe",
     ):
         if not api_key:
-            raise ProviderError(f"no {self.vendor} API key")
+            raise MissingLiveKey(self.vendor, self.key_account)
         self.model = model
         self.name = f"{self.vendor}-realtime:{model}"
         self._key = api_key
@@ -193,6 +196,9 @@ class OpenAIRealtimeBackend:
         # One current caption, even when an earlier transcription finishes
         # later. Keep only recent speech IDs, never any audio or text.
         speech_items: deque[str] = deque(maxlen=64)
+        cancelled_responses: set[str] = set()
+        recent_cancellations: deque[tuple[str, str]] = deque(maxlen=64)
+        output_events = (*self.text_delta_events, *self.audio_delta_events, self.function_call_event)
         while True:
             try:
                 ev = json.loads(await self._ws.recv())
@@ -212,9 +218,14 @@ class OpenAIRealtimeBackend:
                 ):
                     if speech_items and item != speech_items[-1] and item in speech_items:
                         continue
-            if kind in ("response.output_text.delta", "response.output_audio_transcript.delta"):
+            # A late tool call can have a new call_id even after its response was cancelled.
+            if kind in output_events:
+                response_id = ev.get("response_id")
+                if isinstance(response_id, str) and response_id in cancelled_responses:
+                    continue
+            if kind in self.text_delta_events:
                 yield LiveEvent("transcript_out", text=ev.get("delta", ""))
-            elif kind == "response.output_audio.delta":
+            elif kind in self.audio_delta_events:
                 yield LiveEvent("audio_out", audio=base64.b64decode(ev.get("delta", "")))
             elif kind == "conversation.item.input_audio_transcription.delta":
                 yield LiveEvent("transcript_in", text=ev.get("delta", ""))
@@ -238,6 +249,16 @@ class OpenAIRealtimeBackend:
             elif kind == "response.done":
                 resp = ev.get("response") or {}
                 if resp.get("status") == "cancelled":
+                    response_id = resp.get("id")
+                    if isinstance(response_id, str) and response_id:
+                        # A replay can interrupt the next reply and count usage twice.
+                        event_id = ev.get("event_id")
+                        if isinstance(event_id, str) and event_id:
+                            key = (response_id, event_id)
+                            if key in recent_cancellations:
+                                continue
+                            recent_cancellations.append(key)
+                        cancelled_responses.add(response_id)
                     yield LiveEvent("interrupted")
                 if resp.get("usage"):
                     yield LiveEvent("usage", usage=usage_from(resp["usage"]))

@@ -137,6 +137,14 @@ enum TaskBook {
         return tasks.firstIndex { $0.state == "active" && ($0.run?.hasPrefix(prefix) ?? false) }
     }
 
+    /// Stop, step updates and approvals belong to the connected session.
+    /// Offline previews have neither a session ID nor a run key.
+    static func current(status: ConnectionStatus, session: String?, in tasks: [TaskRecord]) -> TaskRecord? {
+        guard status == .connected else { return nil }
+        guard let session else { return tasks.first { $0.run == nil && $0.state == "active" } }
+        return activeIndex(session: session, in: tasks).map { tasks[$0] }
+    }
+
     /// Records a finished command as a step of the active task, matching
     /// command ids within that record only.
     static func record(_ step: Step, session: String?, in tasks: inout [TaskRecord]) {
@@ -548,6 +556,16 @@ final class AppState: ObservableObject {
         listeningPaused = true
         setLive(false)
     }
+
+    // Ephemeral feedback for Live actions without a task in Recent. Never retain the prompt text.
+    private enum LiveConfirmation: Equatable { case pending(String), unconfirmed }
+    @Published private var liveConfirmation: LiveConfirmation?
+
+    var liveConfirmationNote: String? {
+        guard live, status == .connected, current == nil, !answerIsProblem,
+              label == .idle || label == .listening, liveConfirmation == .unconfirmed else { return nil }
+        return tr("上一步未获确认", "Step not confirmed")
+    }
     let speechModels = SpeechModels()
     /// The model that transcribes on this Mac (LocalSpeechModel id); "" = in the cloud.
     @Published var speechModel: String {
@@ -705,6 +723,7 @@ final class AppState: ObservableObject {
             HistoryStore.shared.save(tasks, session: brainSession)
         }
         brainSession = nil
+        brainReportsTranscriptionOff = false
     }
 
     private var canRestoreDraft: Bool {
@@ -818,6 +837,7 @@ final class AppState: ObservableObject {
     }
     /// Onboarding's "Signed in on this Mac": each agent CLI's own status check (category only).
     @Published var agentAccounts: [AgentCLI: AgentAccount] = [:]
+    var agentAccountCheckID: UUID?
     /// The onboarding page a first run left off on (`OnboardingStep.key`), so a
     /// relaunch (macOS asks to quit and reopen after Screen Recording) resumes there.
     var onboardingResumeStep: String? {
@@ -893,7 +913,11 @@ final class AppState: ObservableObject {
         }
     }
     var forcedMode: InputMode?
-    var session: ClientSession?
+    var session: ClientSession? {
+        didSet {
+            if oldValue !== session && brainReportsTranscriptionOff { brainReportsTranscriptionOff = false }
+        }
+    }
     let mic: any MicrophoneStreaming
     var audioSeq: UInt32 = 0
     /// Monotonic clock for the microphone arrival watchdog; replaced in tests.
@@ -1078,6 +1102,8 @@ final class AppState: ObservableObject {
     /// What the connected brain says about its speech-to-text
     /// (`session.created.voice_local`); nil before it says so or for an older brain.
     @Published var brainReportsVoiceLocal: Bool?
+    /// Only the primary push-to-talk transcriber. Local fallback and Live are separate.
+    @Published private(set) var brainReportsTranscriptionOff = false
     /// A same-service override can change the planner without changing the disclosure.
     private var reportedPlanner: String?
     /// The planner, safety check and speech-to-text the connected brain
@@ -1105,7 +1131,8 @@ final class AppState: ObservableObject {
     /// safety check), and whoever the connected brain reported it uses.
     func recipients(includeLive: Bool) -> [String] {
         Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? selectedLiveProvider : nil,
-                              openAIKey: edition.supportsOpenAI && !singlePlatform && KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
+                              openAIKey: edition.supportsOpenAI && !singlePlatform && KeychainStore.has(account: "OPENAI_API_KEY"),
+                              localBaseURL: singlePlatform ? nil : localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: singlePlatform ? nil : deciderSpec,
                               brainSpecs: brainReportsSpecs + (includeLive && usesJev ? jevRecipients : []),
                               baseURL: { self.brainBaseURL(vendor: $0) })
@@ -1214,29 +1241,50 @@ final class AppState: ObservableObject {
     }
 
     var menuBarAccessibilityLabel: String {
+        menuBarAccessibilityLabel(sending: nil)
+    }
+
+    func menuBarAccessibilityLabel(sending detail: String?) -> String {
         // A reconnect can leave the mic open. Don't announce Listening during a stall.
         if status != .connected && audioWarningShowing { return "StarDive" }
         let label = menuBarActivity.displayLabel
         let word = menuBarMicWarning ?? (label == .idle ? "" : label.localizedWord)
         let name = word.isEmpty ? "StarDive" : "StarDive, \(word)"
-        return status == .connected ? "\(name). \(sendingText)" : name
+        return status == .connected ? "\(name). \(detail ?? sendingText)" : name
     }
 
     /// The streaming indicator line, while connected.
-    var sendingText: String {
-        if captureMode == .screen, reviewDisplays { return tr("请重新确认共享显示器", "Review the shared displays") }
-        if SeedLanguage.chinese {
-            if needsTarget { return "请选择要共享的应用" }
-            let scope = sharingScope
-            let recipients = recipients(includeLive: live)
-            if recipients.isEmpty { return "\(scope)，仅在本机处理" }
-            let target = recipients.map(Self.recipientLabel).joined(separator: "、")
-            let when = menuBarActivity.isActive ? "正在发送给" : "请求时发送给"
-            return "\(scope)，\(when)\(target)" + (voiceStaysLocal ? "。语音留在本机" : "")
+    var sendingText: String { menuBarText.detail }
+
+    /// One recipient list for the title, tooltip and accessibility label.
+    var menuBarText: (title: String, detail: String) { menuBarText(recipients: recipients) }
+
+    func menuBarText(recipients resolve: (Bool) -> [String]) -> (title: String, detail: String) {
+        if captureMode == .screen, reviewDisplays {
+            return (tr("共享已暂停", "Sharing paused"), tr("请重新确认共享显示器", "Review the shared displays"))
         }
-        let indicator = Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
-                             active: menuBarActivity.isActive, voiceLocal: voiceStaysLocal)
-        return linkedDisplays == nil ? indicator : "\(sharingScope) · \(indicator)"
+        if SeedLanguage.chinese, needsTarget { return ("未选择共享应用", "请选择要共享的应用") }
+        let names = resolve(live)
+        let active = menuBarActivity.isActive
+        if SeedLanguage.chinese {
+            let scope = sharingScope
+            let target = names.map(Self.recipientLabel).joined(separator: "、")
+            let title: String
+            if target.isEmpty {
+                title = "仅限本机"
+            } else {
+                let source = captureMode == .screen ? "屏幕" : (sharedApp ?? "")
+                title = active ? "\(source) → \(target)" : "请求时发送给\(target)"
+            }
+            if names.isEmpty { return (title, "\(scope)，仅在本机处理") }
+            let when = active ? "正在发送给" : "请求时发送给"
+            let detail = "\(scope)，\(when)\(target)" + (voiceStaysLocal ? "。语音留在本机" : "")
+            return (title, detail)
+        }
+        let title = Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: names, active: active)
+        let detail = Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: names,
+                                          active: active, voiceLocal: voiceStaysLocal)
+        return (title, linkedDisplays == nil ? detail : "\(sharingScope) · \(detail)")
     }
 
     /// Apps Private mode can share: running apps with a Dock icon, not StarDive.
@@ -1280,16 +1328,7 @@ final class AppState: ObservableObject {
     }
 
     var menuBarTitle: String {
-        if captureMode == .screen, reviewDisplays { return tr("共享已暂停", "Sharing paused") }
-        if SeedLanguage.chinese {
-            if needsTarget { return "未选择共享应用" }
-            let scope = captureMode == .screen ? "屏幕" : (sharedApp ?? "")
-            let to = recipients(includeLive: live).map(Self.recipientLabel).joined(separator: "、")
-            if to.isEmpty { return "仅限本机" }
-            return menuBarActivity.isActive ? "\(scope) → \(to)" : "请求时发送给\(to)"
-        }
-        return Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
-                                active: menuBarActivity.isActive)
+        menuBarText.title
     }
 
     /// What the session gets: Demo forces dry run whatever the mode switch says.
@@ -1333,6 +1372,9 @@ final class AppState: ObservableObject {
         return inputProblem
     }
 
+    /// Presentation only. A disconnected session can remain until the next connection attempt.
+    var permissionFrame: Date? { status == .connected ? session?.screenFrameForPermissionUI : nil }
+
     /// The grants macOS reports, plus whether this session's capture just
     /// delivered a real frame: the Screen Recording preflight can say no
     /// while capture works, and a frame is the better evidence.
@@ -1367,7 +1409,7 @@ final class AppState: ObservableObject {
         return "\(p.name) needs a key. Paste it in Settings > Models."
     }
 
-    var current: TaskRecord? { tasks.first { $0.state == "active" } }
+    var current: TaskRecord? { TaskBook.current(status: status, session: brainSession, in: tasks) }
     var recent: [TaskRecord] { Array(tasks.filter { $0.state != "active" }.prefix(3)) }
 
     // MARK: - Session
@@ -1413,8 +1455,8 @@ final class AppState: ObservableObject {
             if needsTarget || needsRaixisSignIn { status = .off; return }
         }
         guard let url = BrainLaunch.sessionURL(brainURL) else {
-            let why = tr("请在「设置 → 运行服务」填写有效的地址：本机支持 ws://，远程服务必须使用加密的 wss://。",
-                         "Enter a valid ws:// (local) or wss:// (remote) address in Settings > Brain.")
+            let why = tr("请在「\(BrainLaunch.serviceSettingsPath)」填写有效的连接地址。本机支持 ws://，远程服务必须使用加密的 wss://。",
+                         "Enter a valid ws:// (local) or wss:// (remote) address in \(BrainLaunch.serviceSettingsPath).")
             status = .unreachable(why)
             brainNote = why
             failPending(why)
@@ -1424,7 +1466,8 @@ final class AppState: ObservableObject {
         if firstLook, !OnboardingFlow.firstLookAllowed(autoStartBrain: autoStartBrain, brainURL: url.absoluteString,
                                                        sessionOpen: false) {
             status = .off
-            failPending("The first look needs StarDive to start its own brain on this Mac (Settings > Brain).")
+            failPending(tr("首次演示需要由 StarDive 在本机启动运行服务。请检查「\(BrainLaunch.serviceSettingsPath)」中的设置。",
+                           "The first look needs StarDive to start its own service on this Mac (\(BrainLaunch.serviceSettingsPath))."))
             return
         }
         status = .connecting
@@ -1446,7 +1489,7 @@ final class AppState: ObservableObject {
                 // Something this app did not start holds the brain's port: it
                 // could be another user's process or a sandboxed app, so it
                 // gets no session. A brain the user runs
-                // on purpose works with "Start the brain automatically" off.
+                // on purpose works with "Start the local service automatically" off.
                 let why = BrainLaunch.foreignListenerNote(url: url.absoluteString)
                 self.brainNote = why
                 self.status = .unreachable(why)
@@ -1624,6 +1667,7 @@ final class AppState: ObservableObject {
     /// What the app does with a session's events. Separate from opening it,
     /// so tests can drive a session that never connects anywhere.
     func wire(_ s: ClientSession) {
+        liveConfirmation = nil
         s.confirmCountdown = confirmationWait
         s.events.connected = { [weak self, weak s] created in
             guard let self, let s, self.session === s else { return }
@@ -1652,6 +1696,9 @@ final class AppState: ObservableObject {
                 self.showDisclosure()
                 return
             }
+            // Match the service name before the first colon, as in split_spec.
+            let speechVendor = created.stt?.prefix { $0 != ":" }.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.brainReportsTranscriptionOff = !self.firstLook && speechVendor?.lowercased() == "off"
             self.rememberedTaskIDs.removeAll()
             if !self.firstLook { self.sendMemory() }  // before any queued request, so its plan gets it
             if !self.usesSeedModel || self.quietSessions || self.firstLook {
@@ -1745,10 +1792,14 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.cancelCaptureInput()
         }
+        s.acceptsLiveCaption = { [weak self, weak s] in
+            guard let self, let s else { return false }
+            return self.session === s && self.live
+        }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
-            let matched = l.on && self.live && (!self.usesDoubaoLive || l.provider == self.selectedLiveProvider)
             let wasReady = self.liveReady
+            let matched = l.on && self.live && (!self.usesDoubaoLive || l.provider == self.selectedLiveProvider)
             self.liveReady = matched
             if matched {
                 self.voiceRetry?.cancel()
@@ -1774,8 +1825,9 @@ final class AppState: ObservableObject {
             }
             if !l.on && self.live {
                 if self.retrySeedStream(l, client: s, wasReady: wasReady) { return }
-                self.endLive(notify: false)
-                // endLive clears the overlay. Keep Doubao's refusal visible.
+                let startup = !wasReady && !self.usesDoubaoLive && l.provider == self.selectedLiveProvider
+                self.endLive(notify: false, startupError: startup ? l.error : nil)
+                // Doubao clips and Seed streaming have their own voice settings.
                 if self.usesDoubaoLive, let reason = l.error, !reason.isEmpty {
                     let short = self.usesRaixis ? tr("连续语音已关闭", "Hands-free voice is off") : "Doubao Live is off"
                     self.notify(CompanionNotice(short: short, full: reason), state: .error, pane: .voice)
@@ -1822,7 +1874,9 @@ final class AppState: ObservableObject {
             partialReply = line.final == true ? nil : self.answer
         }
         s.events.liveActivity = { [weak self, weak s] activity in
-            guard let self, let s, self.session === s, self.live, self.usesSeedModel else { return }
+            guard let self, let s, self.session === s, self.live else { return }
+            if activity.who == "user", activity.active, self.liveConfirmation == .unconfirmed { self.liveConfirmation = nil }
+            guard self.usesSeedModel else { return }
             if self.usesSeedRealtime && activity.who == "agent" {
                 if activity.interrupted == true, let partialReply, self.answer == partialReply, !self.answerIsProblem {
                     self.answer = nil
@@ -1860,10 +1914,17 @@ final class AppState: ObservableObject {
         var pending: HistoryDecision?
         s.events.confirmationShown = { [weak self, weak s] request in
             guard let self, let s, self.session === s else { return }
+            let direct = self.live && self.status == .connected && self.current == nil
+                && (s.config.mode == .background || s.config.mode == .drive)
+            self.liveConfirmation = direct ? .pending(request.confirm_id) : nil
             pending = HistoryDecision(request, session: self.brainSession, tasks: self.tasks)
         }
         s.events.confirmationAnswered = { [weak self, weak s] id, approved in
-            guard let self, let s, self.session === s, pending?.id == id else { return }
+            guard let self, let s, self.session === s else { return }
+            if self.liveConfirmation == .pending(id) {
+                self.liveConfirmation = !approved && self.live && self.current == nil ? .unconfirmed : nil
+            }
+            guard pending?.id == id else { return }
             defer { pending = nil }
             if pending?.resolve(approved, session: self.brainSession, tasks: &self.tasks) == true {
                 HistoryStore.shared.save(self.tasks, session: self.brainSession)
@@ -2435,7 +2496,7 @@ final class AppState: ObservableObject {
         case .noInputDevice:
             return tr("未检测到麦克风，可直接打字。", "No microphone found. Type instead.")
         case .unavailable:
-            return tr("麦克风暂不可用，可直接打字。", "Microphone unavailable. Type your request instead.")
+            return tr("麦克风暂不可用，可直接打字。", "Microphone unavailable. Type instead.")
         }
     }
 
@@ -2597,19 +2658,27 @@ final class AppState: ObservableObject {
         return true
     }
 
-    func endLive(notify: Bool) {
+    func endLive(notify: Bool, startupError: String? = nil) {
         guard live else { return }
         voiceRetry?.cancel()
         voiceRetry = nil
         voiceRetryCount = 0
         connectedSince = nil
+        overlay.model.clearLiveCaption()
         live = false
         liveDetail = nil
+        liveConfirmation = nil
         mic.stop()
         endAudioCapture()
         if notify { session?.stopLive() }
         overlay.model.setMicLevel(0)
-        overlay.model.set(state: .idle)
+        // ClientSession already showed the short error. Keep it while closing the
+        // mic and offer the full reason without replacing a previous answer.
+        if let reason = startupError?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+            if answer == nil { showProblem(reason, pane: .models) }
+        } else {
+            overlay.model.set(state: .idle)
+        }
     }
 
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
@@ -2654,6 +2723,7 @@ final class AppState: ObservableObject {
         guard listening, !live else { return }
         mic.stop()
         endAudioCapture()
+        overlay.model.setMicLevel(0)
         listening = false
         session?.discardAudio()
     }
@@ -2662,6 +2732,7 @@ final class AppState: ObservableObject {
         guard listening, !live else { return }
         mic.stop()
         endAudioCapture()
+        overlay.model.setMicLevel(0)
         listening = false
         if session?.endAudio(references: references) == false {
             showProblem(Self.pointingExpired)
@@ -2821,6 +2892,7 @@ final class AppState: ObservableObject {
     // MARK: - Task bookkeeping
 
     func taskUpdated(_ t: TaskUpdated) {
+        if t.state == "active", liveConfirmation != nil { liveConfirmation = nil }
         let key = TaskBook.run(session: brainSession, task: t.task_id)
         let wasCurrent = current?.run == key
         if t.state == "active" && !wasCurrent {
@@ -3383,7 +3455,12 @@ final class PermissionsModel: ObservableObject {
         AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()
             && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
-    static func open(_ pane: String, forcePrompt: Bool = false) {
-        PermissionActions.openSettings(for: pane, forcePrompt: forcePrompt)
+    /// A recent frame can spare a repeat prompt. It never changes the reported grant.
+    static func shouldRequestScreenRecording(preflight: Bool, lastFrame: Date?, now: Date = Date()) -> Bool {
+        !preflight && !InputReadiness.framesSeen(lastFrame: lastFrame, now: now)
+    }
+
+    static func open(_ pane: String, forcePrompt: Bool = false, lastScreenFrame: Date? = nil) {
+        PermissionActions.openSettings(for: pane, forcePrompt: forcePrompt, lastScreenFrame: lastScreenFrame)
     }
 }

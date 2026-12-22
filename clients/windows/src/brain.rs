@@ -73,9 +73,13 @@ pub struct StartedBrain {
 impl StartedBrain {
     /// Start `cmd` and wait up to `wait` for it to listen at `addr`. The
     /// error says why it did not, with what the brain printed.
-    pub fn start(mut cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+    pub fn start(cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+        Self::start_with_stdin(cmd, addr, wait, Stdio::piped())
+    }
+
+    fn start_with_stdin(mut cmd: Command, addr: SocketAddr, wait: Duration, stdin: Stdio) -> Result<Self, String> {
         let mut child = cmd
-            .stdin(Stdio::piped())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -215,6 +219,50 @@ pub fn ensure(url: &str, exe: &Path, wait: Duration) -> Result<Ensured, String> 
     ensure_with(url, exe, wait, owner::from_env(url))
 }
 
+/// Only an unanswered address permits trying another address of the same URL.
+/// Keep the existing occupied-port policy and never adopt a neighbouring port.
+fn place_for_url(addrs: &[SocketAddr], probe: &dyn Fn(SocketAddr) -> owner::Listener) -> Result<Place, String> {
+    let (&first, rest) = addrs.split_first().ok_or("bad brain address")?;
+    if !addrs
+        .iter()
+        .all(|addr| addr.ip().is_loopback() && addr.port() == first.port())
+    {
+        return Err("expected loopback addresses for the same port".into());
+    }
+    let place = owner::place(first, probe)?;
+    // Spend at most one extra probe. Several IPv4 aliases can precede
+    // the only IPv6 listener (or vice versa).
+    let alternate = rest
+        .iter()
+        .find(|addr| addr.is_ipv4() != first.is_ipv4())
+        .or_else(|| rest.iter().find(|&&addr| addr != first));
+    if matches!(place, Place::Start { moved: None, .. })
+        && let Some(&other) = alternate
+        && probe(other) == owner::Listener::StarDive
+    {
+        return Ok(Place::Use(other));
+    }
+    Ok(place)
+}
+
+/// Keep the selected endpoint and the original launcher's proof requirement
+/// together, including a brain that answered only on the second check.
+fn use_existing(url: &str, addr: SocketAddr, launcher: Option<String>) -> Result<Ensured, String> {
+    let selected = owner::url(addr);
+    // The runner also checks the final URL. Do not silently inherit a
+    // launcher credential that did not match the original URL.
+    if launcher.is_none() && selected != url && owner::from_env(&selected).is_some() {
+        return Err(format!(
+            "Use --brain {selected} to verify the brain started by the launcher."
+        ));
+    }
+    Ok(Ensured {
+        started: None,
+        url: selected,
+        owner_token: launcher,
+    })
+}
+
 /// [`ensure`] with the launcher's token for `url` (None: no launcher).
 pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<String>) -> Result<Ensured, String> {
     let unverified = || Ensured {
@@ -222,23 +270,18 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
         url: url.to_string(),
         owner_token: None,
     };
-    let addr = freefall_client_core::transport::loopback_addr(url)?;
+    let addrs = freefall_client_core::transport::loopback_addrs(url)?;
     // The launcher's brain, while it still listens. If it has gone (its
     // window was closed), start our own below with a fresh token, as when no
     // launcher was involved.
-    if let Some(token) = launcher
-        && listening(addr)
-    {
-        return Ok(Ensured {
-            owner_token: Some(token),
-            ..unverified()
-        });
+    if launcher.is_some() && listening(addrs[0]) {
+        return use_existing(url, addrs[0], launcher);
     }
     let Some(python) = bundled_python(exe) else {
         return Ok(unverified());
     };
-    match owner::place(addr, &|a| owner::listener(a, PROBE_WAIT))? {
-        Place::Use(_) => Ok(unverified()),
+    match place_for_url(&addrs, &|a| owner::listener(a, PROBE_WAIT))? {
+        Place::Use(addr) => use_existing(url, addr, launcher),
         Place::Start { addr, moved } => {
             if let Some(note) = moved {
                 eprintln!("{note}");
@@ -257,9 +300,9 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
 
 /// The hint added to "cannot reach the brain" when this client did not
 /// start one (no bundled brain next to it, or a brain that stopped).
-pub const START_HINT: &str = "Start the brain first: run stardive-brain.cmd in another terminal and leave it open, \
-     or start StarDive from the Start menu. If you pass --brain with another port, give the brain the same port \
-     (stardive-brain.cmd --port N).";
+pub const START_HINT: &str = "Run stardive-brain.cmd (MSI) or stardive serve (source) in another terminal and leave it open. \
+     Match the host and port in --brain, e.g. add --host ::1 --port 8799 for ws://[::1]:8799/v1/session. \
+     For the default address you can also use the Start menu.";
 
 #[cfg(test)]
 mod tests {
@@ -268,6 +311,94 @@ mod tests {
 
     fn free_addr() -> SocketAddr {
         TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
+    }
+
+    #[test]
+    fn a_second_answer_to_the_same_name_can_already_be_the_brain() {
+        let v4 = SocketAddr::from(([127, 0, 0, 1], 8765));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8765));
+        for (first, other) in [(v4, v6), (v6, v4)] {
+            let called = std::cell::RefCell::new(Vec::new());
+            let place = place_for_url(&[first, first, other], &|addr| {
+                called.borrow_mut().push(addr);
+                if addr == other {
+                    owner::Listener::StarDive
+                } else {
+                    owner::Listener::Nothing
+                }
+            });
+            assert_eq!(place, Ok(Place::Use(other)));
+            assert_eq!(*called.borrow(), [first, other]);
+        }
+    }
+
+    #[test]
+    fn an_invalid_list_is_rejected_before_the_first_probe() {
+        let local: SocketAddr = "127.0.0.1:8765".parse().unwrap();
+        let remote: SocketAddr = "192.0.2.1:8765".parse().unwrap();
+        let other_port: SocketAddr = "[::1]:8766".parse().unwrap();
+        for addrs in [&[][..], &[local, remote], &[remote, local], &[local, other_port]] {
+            assert!(place_for_url(addrs, &|_| panic!("no probe expected")).is_err());
+        }
+    }
+
+    #[test]
+    fn a_reply_or_an_explicit_address_does_not_start_a_family_search() {
+        let v4 = SocketAddr::from(([127, 0, 0, 1], 8765));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8765));
+        let unused = |addr| {
+            assert_eq!(addr, v4);
+            owner::Listener::Nothing
+        };
+        assert_eq!(
+            place_for_url(&[v4], &unused),
+            Ok(Place::Start { addr: v4, moved: None })
+        );
+        let p = place_for_url(&[v4, v6], &|addr| {
+            assert_ne!(addr, v6);
+            if addr == v4 {
+                owner::Listener::Other
+            } else {
+                owner::Listener::Nothing
+            }
+        })
+        .unwrap();
+        assert!(matches!(p, Place::Start { addr, moved: Some(_) } if addr.ip() == v4.ip() && addr.port() == 8766));
+    }
+
+    #[test]
+    fn choosing_a_numeric_address_keeps_the_launchers_proof_requirement() {
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8765));
+        let asked = "ws://localhost:8765/v1/session";
+        let result = use_existing(asked, v6, Some("fixture".into())).unwrap();
+        assert!(result.started.is_none());
+        assert_eq!(result.url, "ws://[::1]:8765/v1/session");
+        assert_eq!(result.owner_token.as_deref(), Some("fixture"));
+    }
+
+    #[test]
+    fn an_idle_first_address_adds_at_most_one_more_check() {
+        let v4 = SocketAddr::from(([127, 0, 0, 1], 8765));
+        let other = SocketAddr::from(([127, 0, 0, 2], 8765));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8765));
+        let seen = std::cell::RefCell::new(Vec::new());
+        let answer = place_for_url(&[v4, v4, other, v6], &|addr| {
+            seen.borrow_mut().push(addr);
+            owner::Listener::Nothing
+        });
+        assert_eq!(answer, Ok(Place::Start { addr: v4, moved: None }));
+        assert_eq!(*seen.borrow(), [v4, v6]);
+        seen.borrow_mut().clear();
+        let place = place_for_url(&[v4, v4, other], &|addr| {
+            seen.borrow_mut().push(addr);
+            if addr == other {
+                owner::Listener::StarDive
+            } else {
+                owner::Listener::Nothing
+            }
+        });
+        assert_eq!(place, Ok(Place::Use(other)));
+        assert_eq!(*seen.borrow(), [v4, other]);
     }
 
     #[test]
@@ -367,7 +498,8 @@ mod tests {
     #[test]
     fn a_brain_that_exits_at_once_reports_its_own_output() {
         let cmd = sh("echo 'brain python: test'; echo 'ModuleNotFoundError: No module named freefall' >&2; exit 3");
-        let addr = free_addr();
+        // Connect to port zero. Another test could take a port released by free_addr().
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
         let err = StartedBrain::start(cmd, addr, START_WAIT).err().unwrap();
         assert!(
             err.starts_with(&format!("the brain exited (exit code 3) before it listened on {addr}.")),
@@ -383,8 +515,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_silent_brain_that_never_listens_is_stopped() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
         let start = Instant::now();
-        let err = StartedBrain::start(sh("exec sleep 30"), free_addr(), Duration::from_millis(500))
+        let err = StartedBrain::start(sh("exec sleep 30"), addr, Duration::from_millis(500))
             .err()
             .unwrap();
         assert!(err.contains("did not listen"), "{err}");
@@ -393,17 +526,34 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn listening_brain(after_probe: &str, wait: Duration) -> (StartedBrain, SocketAddr) {
+        use std::os::fd::OwnedFd;
+
+        // Pass the bound listener as fd 0. Releasing the port and binding it
+        // again in Python lets another test take it in between.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let script =
+            format!("import socket, sys, time; s = socket.socket(fileno=0); s.accept()[0].close(); {after_probe}");
+        let mut cmd = Command::new("python3");
+        cmd.args(["-I", "-B", "-c", &script]);
+        let brain = StartedBrain::start_with_stdin(cmd, addr, wait, OwnedFd::from(listener).into()).unwrap();
+        (brain, addr)
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_listening_brain_is_used_and_stopped_on_drop() {
-        // A stand-in brain that prints a note and then listens until killed.
-        let addr = free_addr();
-        let script = format!(
-            "echo 'note: model x needs KEY, which is not set'; \
-             exec python3 -c 'import socket, time; s = socket.socket(); \
-             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", {})); s.listen(); time.sleep(60)'",
-            addr.port()
+        let wait = Duration::from_secs(20);
+        let deadline = Instant::now() + wait;
+        let (mut brain, addr) = listening_brain(
+            r#"print("note: model x needs KEY, which is not set", flush=True); time.sleep(60)"#,
+            wait,
         );
-        let mut brain = StartedBrain::start(sh(&script), addr, Duration::from_secs(20)).unwrap();
+        // A successful connect does not mean the pipe reader has run yet.
+        while brain.notes().is_empty() && brain.exited().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(brain.notes(), ["note: model x needs KEY, which is not set"]);
         assert!(brain.exited().is_none(), "still running");
         drop(brain);
@@ -413,15 +563,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_brain_that_dies_during_the_run_says_why() {
-        let addr = free_addr();
-        let script = format!(
-            "exec python3 -c 'import socket, sys, time; s = socket.socket(); \
-             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", {})); s.listen(); \
-             time.sleep(1); print(\"error: boom\", file=sys.stderr); sys.exit(4)'",
-            addr.port()
-        );
-        let mut brain = StartedBrain::start(sh(&script), addr, Duration::from_secs(20)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let wait = Duration::from_secs(20);
+        let deadline = Instant::now() + wait;
+        let (mut brain, _) = listening_brain(r#"print("error: boom", file=sys.stderr); sys.exit(4)"#, wait);
         let why = loop {
             if let Some(why) = brain.exited() {
                 break why;

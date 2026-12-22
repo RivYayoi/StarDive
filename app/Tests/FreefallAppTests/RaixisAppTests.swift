@@ -499,3 +499,46 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     #expect(!state.usesHostedJev)
     #expect(state.usesSeedRealtime)
 }
+
+@MainActor
+@Test func raixisCloudTranscriptionNoteFollowsTheCurrentSession() {
+    let suite = "com.starixs.StarDive.raixis-speech-off"
+    let (state, store) = raixisTestState(suite: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+    state.companion.memoryEnabled = false
+    state.consent = Disclosure.Consent(accepted: ["Raixis"])
+    state.scheduleReconnect = { _, _ in }
+    let section = SpeechRecognitionSection(state: state)
+    let normal = section.note
+    let disabled = tr("“按住说话”的云端转写", "Cloud transcription for push to talk is off")
+    func replaceSession() -> ClientSession {
+        let client = ClientSession(config: SessionConfig())
+        state.wire(client)
+        state.session = client
+        return client
+    }
+
+    let pending = replaceSession()
+    let first = replaceSession()
+    first.events.connected(SessionCreated(session: "first", provider: state.providerSpec, decider: "local",
+                                          stt: "off", voice_local: false))
+    #expect(section.note.contains(disabled))
+    #expect(state.doubaoLiveRefusal == nil && state.recipients(includeLive: true) == ["Raixis"])
+
+    // The transport can change before the next status or report arrives.
+    let next = replaceSession()
+    #expect(section.note == normal)
+    state.status = .connecting
+    pending.events.connected(SessionCreated(session: "late", stt: "off", voice_local: false))
+    #expect(state.status == .connecting && section.note == normal)
+    next.events.connected(SessionCreated(session: "older-service"))
+    #expect(state.status == .connected && section.note == normal)
+
+    let last = replaceSession()
+    last.events.connected(SessionCreated(session: "last", provider: state.providerSpec, decider: "local",
+                                         stt: " OFF :fixture", voice_local: false))
+    #expect(section.note.contains(disabled))
+    state.draft = "fixture"
+    last.events.disconnected("fixture")
+    #expect(state.status == .unreachable("fixture") && section.note == normal)
+}

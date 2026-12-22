@@ -141,6 +141,8 @@ pub struct UiaElement {
     /// UIA_IsPasswordPropertyId.
     pub is_password: bool,
     pub process_id: u32,
+    /// The top-level window it was read from (HWND), 0 when unknown.
+    pub top_window: isize,
     /// BoundingRectangle mapped to frame pixels by the backend.
     pub rect: [i64; 4],
     /// UIA_ClassNamePropertyId.
@@ -152,8 +154,12 @@ pub struct UiaElement {
     pub children: Vec<UiaElement>,
 }
 
+fn non_blank(s: &str) -> Option<&str> {
+    (!s.trim().is_empty()).then_some(s)
+}
+
 fn non_empty(s: &str) -> Option<String> {
-    (!s.trim().is_empty()).then(|| s.to_string())
+    non_blank(s).map(str::to_owned)
 }
 
 /// `start_time` answers the start time of a pid (GetProcessTimes), so each
@@ -176,6 +182,7 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         }),
         rect: e.rect,
         dialog: !e.is_password && is_dialog(e),
+        window: (e.top_window != 0).then_some(e.top_window as i64),
         children: if e.is_password {
             Vec::new()
         } else {
@@ -200,43 +207,64 @@ pub fn frame_rect(screen: [f64; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 
 
 /// The live element the session picked from the table: walked with the same
 /// rules as the table (other processes and password subtrees skipped), same
-/// role and names, rect within a pixel. None when it is gone.
+/// role and names, rect within a pixel. None if gone or matched by different handles.
 pub fn locate<'a>(
     roots: &'a [UiaElement],
     el: &AxElement,
     start_time: &dyn Fn(u32) -> Option<u64>,
     target: TargetBinding,
 ) -> Option<&'a UiaElement> {
+    // The cache is in tree order, not the numbered table's reading order.
+    // Look past the table cap. Row IDs may be missing or reused, but each
+    // handle identifies one element within this read of the UIA tree.
     fn walk<'a>(
         e: &'a UiaElement,
         el: &AxElement,
         start_time: &dyn Fn(u32) -> Option<u64>,
         target: TargetBinding,
-    ) -> Option<&'a UiaElement> {
-        if e.is_password || start_time(e.process_id) != Some(target.start_time) || e.process_id != target.pid {
-            return None;
+        first: &mut Option<&'a UiaElement>,
+    ) -> bool {
+        if e.is_password || e.process_id != target.pid || start_time(e.process_id) != Some(target.start_time) {
+            return false;
         }
-        let n = to_ax(
-            &UiaElement {
-                children: Vec::new(),
-                ..e.clone()
-            },
-            start_time,
-        );
-        let close = |a: i64, b: i64| (a - b).abs() <= 1;
-        if n.role == el.role
-            && (n.title.as_ref(), n.label.as_ref(), n.id.as_ref())
-                == (el.title.as_ref(), el.label.as_ref(), el.id.as_ref())
-            && close(n.rect[0], el.x)
-            && close(n.rect[1], el.y)
-            && close(n.rect[2], el.w)
-            && close(n.rect[3], el.h)
+        let kind = role(e.control_type);
+        if kind == el.role
+            && e.rect
+                .iter()
+                .zip([el.x, el.y, el.w, el.h])
+                .all(|(a, b)| a.abs_diff(b) <= 1)
+            && (non_blank(&e.name), non_blank(&e.help_text), non_blank(&e.automation_id))
+                == (el.title.as_deref(), el.label.as_deref(), el.id.as_deref())
+            && first.get_or_insert(e).handle != e.handle
         {
-            return Some(e);
+            return true;
         }
-        e.children.iter().find_map(|c| walk(c, el, start_time, target))
+        e.children.iter().any(|c| walk(c, el, start_time, target, first))
     }
-    roots.iter().find_map(|r| walk(r, el, start_time, target))
+    let mut first = None;
+    if roots.iter().any(|r| walk(r, el, start_time, target, &mut first)) {
+        return None;
+    }
+    first
+}
+
+/// Keep the lookup in the original window. A fresh read can contain several
+/// identical controls in separate windows, in a different order.
+pub fn locate_in_window<'a>(
+    roots: &'a [UiaElement],
+    el: &AxElement,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+    target: TargetBinding,
+) -> Option<&'a UiaElement> {
+    let Some(window) = el.window else {
+        return locate(roots, el, start_time, target).filter(|e| e.top_window == 0);
+    };
+    let mut matching = roots.iter().filter(|root| root.top_window as i64 == window);
+    let root = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    locate(std::slice::from_ref(root), el, start_time, target).filter(|e| e.top_window as i64 == window)
 }
 
 /// What the backend does through UI Automation for one action.
@@ -269,11 +297,8 @@ impl UiaAct {
 /// typed text is appended to it. `background` is the session mode: in
 /// Background mode the client must not steal foreground focus (#747), so
 /// actions whose whole point is focusing are refused with a recoverable
-/// `background_focus` error the planner can work around (invoke by
-/// coordinate, or switch modes). Invoke/SetValue still run: refusing
-/// them would break background element work entirely, and whether the
-/// target window incidentally activates is the app's doing, reported
-/// honestly in the issue thread for the maintainer's call.
+/// `background_focus` error. WinAx disables UIA's automatic focus before
+/// pattern actions. A control can still take focus while handling an action.
 pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, background: bool) -> Result<UiaAct, String> {
     if e.is_password {
         return Err("bad_command: secure text fields are never read or typed by element".into());
@@ -304,6 +329,12 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
         AxAction::Press => return Err("bad_command: element has no press action".into()),
         AxAction::Insert(text) if p.value => {
             let current = current.ok_or("bad_command: could not read the current field value")?;
+            // The field can change again between the fresh UIA tree and this final read.
+            if let Some(before) = &e.value
+                && *before != clip_value(current)
+            {
+                return Err("stale_target".into());
+            }
             UiaAct::SetValue(format!("{current}{text}"))
         }
         AxAction::Insert(_) => return Err("bad_command: element takes no text".into()),
@@ -314,6 +345,47 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
 mod tests {
     use super::*;
     use freefall_client_core::privacy::element_table;
+
+    #[test]
+    fn locate_requires_a_unique_cached_handle_at_the_one_pixel_boundary() {
+        let (window, me) = fixture();
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let row = |id: &str, handle, x| {
+            let mut button = window.children[2].clone();
+            button.handle = handle;
+            button.rect[0] = x;
+            UiaElement {
+                control_type: control::LIST_ITEM,
+                process_id: me.pid,
+                automation_id: id.into(),
+                rect: [0, 100, 2000, 50],
+                children: vec![button],
+                ..Default::default()
+            }
+        };
+        let original = row("A", 2, 10);
+        let (table, _) = element_table(&[to_ax(&original, &start)], me, [400, 300]);
+        assert_eq!(table.len(), 1);
+        let pick = |roots: &[UiaElement]| locate(roots, &table[0], &start, me).map(|e| e.handle);
+        for (first_id, other_id) in [("A", "B"), ("A", ""), ("A", "A"), ("", "")] {
+            let first = row(first_id, 2, 10);
+            let other = row(other_id, 9, 11);
+            assert_eq!(pick(&[other.clone(), first.clone()]), None);
+            assert_eq!(pick(&[first, other]), None);
+        }
+        let mut other = row("A", 9, 11);
+        other.children[0].is_enabled = false;
+        assert_eq!(pick(&[other, original.clone()]), None);
+        let mut foreign = row("B", 9, 10);
+        foreign.process_id = 11;
+        assert_eq!(pick(&[foreign, original.clone()]), Some(2));
+        assert_eq!(pick(&[row("B", 9, 12), original.clone()]), Some(2));
+        assert_eq!(pick(&[row("A", 2, 11)]), Some(2));
+        let mut hidden = row("B", 9, 10);
+        hidden.is_password = true;
+        assert_eq!(pick(&[hidden, original.clone()]), Some(2));
+        assert_eq!(pick(&[original.clone(), original]), Some(2));
+    }
 
     #[test]
     fn a_document_is_not_a_text_field() {
@@ -506,6 +578,27 @@ mod tests {
     }
 
     #[test]
+    fn insert_rechecks_the_visible_value_before_appending() {
+        let (mut window, _) = fixture();
+        let field = &mut window.children[1];
+        let insert = AxAction::Insert("0".into());
+        field.value = Some("1".into());
+        assert_eq!(plan_act(field, &insert, Some("10"), true).unwrap_err(), "stale_target");
+        assert_eq!(
+            plan_act(field, &insert, Some("1"), true),
+            Ok(UiaAct::SetValue("10".into()))
+        );
+
+        // The table clips by character. Append to the full text, including the unseen suffix.
+        let long = "é".repeat(MAX_VALUE_CHARS + 1);
+        field.value = Some(clip_value(&long));
+        assert_eq!(
+            plan_act(field, &insert, Some(&long), false),
+            Ok(UiaAct::SetValue(format!("{long}0")))
+        );
+    }
+
+    #[test]
     fn actions_pick_a_pattern_without_the_pointer() {
         let (window, _) = fixture();
         let [pw, field, button] = [&window.children[0], &window.children[1], &window.children[2]];
@@ -620,5 +713,31 @@ mod tests {
         ));
         // Drive mode (background=false) keeps Focus.
         assert_eq!(plan_act(&button, &AxAction::Focus, None, false).unwrap(), UiaAct::Focus);
+    }
+
+    #[test]
+    fn locate_stays_in_the_window_the_element_was_read_from() {
+        let (window, me) = fixture();
+        let start = |_: u32| Some(me.start_time);
+        // The same window layout twice, under two window handles.
+        fn read_from(e: &UiaElement, top_window: isize, handles: usize) -> UiaElement {
+            UiaElement {
+                handle: e.handle + handles,
+                top_window,
+                children: e.children.iter().map(|c| read_from(c, top_window, handles)).collect(),
+                ..e.clone()
+            }
+        }
+        let (a, b) = (read_from(&window, 0xA0, 0), read_from(&window, 0xB0, 100));
+        let (table, _) = element_table(&[to_ax(&a, &start)], me, [400, 300]);
+        let button = table.iter().find(|e| e.role == "button").unwrap();
+        assert_eq!(button.window, Some(0xA0));
+        let found = |roots: &[UiaElement]| locate_in_window(roots, button, &start, me).map(|e| e.handle);
+        let own = found(std::slice::from_ref(&a));
+        assert!(own.is_some());
+        assert_eq!(found(&[a.clone(), b.clone()]), own);
+        assert_eq!(found(&[b.clone(), a]), own, "the other window came in front");
+        assert_eq!(found(&[b]), None, "only the other window is left");
+        assert_eq!(found(&[window]), None, "a read without a window handle");
     }
 }

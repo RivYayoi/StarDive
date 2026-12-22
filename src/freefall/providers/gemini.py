@@ -121,7 +121,9 @@ class GeminiProvider:
         self.timing = StreamTiming()
         payload = build_payload(messages, images, max_tokens, self.thinking)
         retried = False
+        received = False
         while True:
+            truncated = False
             yielded = False
             try:
                 async for ev in sse_json(
@@ -129,14 +131,20 @@ class GeminiProvider:
                     headers=headers,
                     payload=payload,
                     timing=self.timing,
+                    finish="finishReason",
                     base_url=self.base_url,
                     model_spec=self.name,
                 ):
+                    received = received or bool(ev.get("candidates") or ev.get("usageMetadata"))
                     if "error" in ev:
                         err = ev["error"] if isinstance(ev["error"], dict) else {}
                         status = err.get("status", "unknown")
                         detail = redact_provider_text(str(err.get("message") or ""))[:200]
-                        raise ProviderError(f"Gemini error: {status}" + (f": {detail}" if detail else ""))
+                        raise ProviderError.from_stream(
+                            f"Gemini error: {status}" + (f": {detail}" if detail else ""),
+                            err.get("code"),
+                            received=received,
+                        )
                     for cand in ev.get("candidates", []):
                         for part in cand.get("content", {}).get("parts", []):
                             text = part.get("text")
@@ -148,7 +156,7 @@ class GeminiProvider:
                                     yielded = not retried or not text.isspace()
                                 yield text
                         if cand.get("finishReason") == "MAX_TOKENS":
-                            self.timing.truncated = True
+                            truncated = True
                     usage = ev.get("usageMetadata")
                     if usage:
                         self.timing.input_tokens = usage.get("promptTokenCount")
@@ -159,6 +167,7 @@ class GeminiProvider:
                     self.timing = StreamTiming()
                     continue
                 raise
+            self.timing.truncated = truncated
             if retried and yielded:
                 self.thinking = None
             self.timing.mark_done()

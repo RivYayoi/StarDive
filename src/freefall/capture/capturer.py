@@ -50,9 +50,9 @@ class Capturer:
 
     def capture_once(self) -> Frame | None:
         t = self.clock.now()
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         img: Image.Image = self.backend.grab(self.display, self.max_edge)
-        t1 = time.monotonic()
+        t1 = time.perf_counter()
         self.stats["grabs"] += 1
         self.stats["grab_ms"] = round((t1 - t0) * 1000, 1)
         keep, changed, score = self.gate.check(img, t)
@@ -64,7 +64,7 @@ class Capturer:
                 newest.meta["verified_t"] = t
             return None
         jpeg = encode_jpeg(img, self.jpeg_quality)
-        self.stats["encode_ms"] = round((time.monotonic() - t1) * 1000, 1)
+        self.stats["encode_ms"] = round((time.perf_counter() - t1) * 1000, 1)
         self.stats["kept"] += 1
         frame = Frame(
             jpeg=jpeg,
@@ -107,5 +107,7 @@ class Capturer:
     def stop(self) -> None:
         self._stop.set()
         if self._thread:
-            self._thread.join(timeout=2.0)
+            # Thread.start() may have failed before a thread was created.
+            if self._thread.ident is not None:
+                self._thread.join(timeout=2.0)
             self._thread = None

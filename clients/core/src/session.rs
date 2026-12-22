@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, ElementSource};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -119,18 +119,28 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+struct SentTable {
+    name: String,
+    rows: Vec<AxElement>,
+    size: [u32; 2],
+    sources: Vec<ElementSource>,
+}
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
+    /// Brain messages read for keepalive, in wire order, until consent is granted.
+    pending: VecDeque<String>,
     b: Backends,
+    /// Successful button holds when the backend does not identify the button.
+    unreported_buttons: plan::Held,
     started: Instant,
     ids: u64,
     pub session: Option<String>,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
-    tables: VecDeque<(String, Vec<AxElement>)>,
-    last_table: Option<(Vec<AxElement>, [u32; 2])>,
+    tables: VecDeque<SentTable>,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
@@ -160,7 +170,9 @@ impl<T: Transport> Client<T> {
         Client {
             cfg,
             t,
+            pending: VecDeque::new(),
             b,
+            unreported_buttons: plan::Held::default(),
             started: Instant::now(),
             ids: 0,
             session: None,
@@ -168,7 +180,6 @@ impl<T: Transport> Client<T> {
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
-            last_table: None,
             table_serial: 0,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
@@ -396,10 +407,13 @@ impl<T: Transport> Client<T> {
             eprintln!("SDMASK {}", json!({"seq":seq,"masks":secure,"pid":target.pid}));
         }
         let (elements, truncated) = privacy::element_table(&tree, target, size);
-        if self.last_table.as_ref() == Some(&(elements.clone(), size))
-            && let Some((table, _)) = self.tables.back()
+        let sources: Vec<_> = elements.iter().map(|e| self.b.ax.element_source(e)).collect();
+        if let Some(last) = self.tables.back()
+            && last.rows == elements
+            && last.size == size
+            && last.sources == sources
         {
-            let table = table.clone();
+            let table = last.name.clone();
             return self.send(
                 ev::AX_ELEMENTS,
                 &AxElements {
@@ -423,11 +437,15 @@ impl<T: Transport> Client<T> {
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        self.tables.push_back((table.clone(), elements.clone()));
+        self.tables.push_back(SentTable {
+            name: table.clone(),
+            rows: elements.clone(),
+            size,
+            sources,
+        });
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.last_table = Some((elements.clone(), size));
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {
@@ -441,12 +459,77 @@ impl<T: Transport> Client<T> {
         )
     }
 
+    /// Reading the WebSocket answers pings. Borrow just the transport while
+    /// the terminal blocks, never the OS backends or the command dispatcher.
+    pub(crate) fn during_consent(&mut self, ask: impl FnOnce(&dyn Fn()) -> Result<(), String>) -> Result<(), String>
+    where
+        T: Send,
+    {
+        let (transport, pending) = (&mut self.t, &mut self.pending);
+        std::thread::scope(|scope| {
+            // Send once when the question opens. Dropping the sender ends
+            // the wait even when no question was needed or it unwinds.
+            let (prompt, waiting) = std::sync::mpsc::channel::<()>();
+            let reader = std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    // Even without a prompt, check for an already buffered
+                    // close before the first frame, without an idle poll.
+                    let mut timeout = if waiting.recv().is_ok() {
+                        Duration::from_millis(50)
+                    } else {
+                        Duration::ZERO
+                    };
+                    // Normally just the initial label. Bound both bytes and
+                    // message count even if the question stays open indefinitely.
+                    let mut remaining = 1024 * 1024;
+                    let mut ignored = 0;
+                    loop {
+                        match transport.recv(timeout)? {
+                            Some(Incoming::Closed) => return Err(closed(transport.close_reason())),
+                            Some(Incoming::Text(text)) => {
+                                if pending.len() >= 64 || text.len() > remaining {
+                                    return Err("too much data while waiting for consent".into());
+                                }
+                                remaining -= text.len();
+                                pending.push_back(text);
+                            }
+                            // Only buffered data remains after the decision. A label
+                            // can precede a close. Bound unused audio during this drain.
+                            Some(Incoming::Binary(_)) if timeout.is_zero() => {
+                                ignored += 1;
+                                if ignored > 64 {
+                                    return Err("too much data while waiting for consent".into());
+                                }
+                            }
+                            None if timeout.is_zero() => return Ok(()),
+                            Some(Incoming::Binary(_)) | None => {}
+                        }
+                        if !timeout.is_zero()
+                            && matches!(waiting.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected))
+                        {
+                            timeout = Duration::ZERO;
+                        }
+                    }
+                })
+                .map_err(|e| format!("cannot start consent reader: {e}"))?;
+            let decision = ask(&|| {
+                let _ = prompt.send(());
+            });
+            drop(prompt);
+            decision.and(reader.join().expect("consent reader panicked"))
+        })
+    }
+
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
-        let text = match self.t.recv(timeout)? {
+        let incoming = match self.pending.pop_front() {
+            Some(text) => Some(Incoming::Text(text)),
+            None => self.t.recv(timeout)?,
+        };
+        let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
@@ -628,6 +711,23 @@ impl<T: Transport> Client<T> {
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
         let events = plan::plan(&line, &mapping)?;
+        // Resolve standalone releases only. A complete click or drag owns its paired up event.
+        let events = if let [plan::PlannedEvent::MouseUp { button }] = events.as_slice() {
+            let bare = lines::bare_mouse_release(&c.line);
+            match self.cfg.mode {
+                Mode::Drive => {
+                    let Some(button) = self.held_button((!bare).then_some(*button))? else {
+                        return Ok(json!({ "via": "noop" }));
+                    };
+                    vec![plan::PlannedEvent::MouseUp { button }]
+                }
+                Mode::DryRun if bare => return Ok(json!({ "via": "dry-run", "planned": ["release mouse"] })),
+                _ if bare => return Err("bad_command: release mouse needs a held button".into()),
+                _ => events,
+            }
+        } else {
+            events
+        };
         if let Some((x, y)) = events.iter().rev().find_map(|event| match event {
             plan::PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
             _ => None,
@@ -660,6 +760,51 @@ impl<T: Transport> Client<T> {
                 Err(e)
             }
         }
+        .inspect(|_| self.note_posted_buttons(&events))
+    }
+
+    /// Some backends report nothing or only "mouse". Only use local evidence
+    /// for those. A specific report supersedes any earlier fallback.
+    fn button_report(&mut self) -> Option<Vec<String>> {
+        let names = self.b.input.held();
+        if names.is_empty()
+            || (names.iter().any(|key| key == "mouse") && !names.iter().any(|key| plan::mouse_button(key).is_some()))
+        {
+            return None;
+        }
+        self.unreported_buttons.clear();
+        Some(names)
+    }
+
+    fn held_button(&mut self, requested: Option<lines::Button>) -> Result<Option<lines::Button>, String> {
+        let held = self.button_report().unwrap_or_else(|| self.unreported_buttons.names());
+        let mut buttons = held
+            .iter()
+            .filter_map(|key| plan::mouse_button(key))
+            .filter(|b| requested.is_none_or(|r| *b == r));
+        let first = buttons.next();
+        if buttons.next().is_some() {
+            return Err("bad_command: multiple mouse buttons held, specify which to release".into());
+        }
+        Ok(first)
+    }
+
+    fn note_posted_buttons(&mut self, events: &[plan::PlannedEvent]) {
+        if self.cfg.mode != Mode::Drive {
+            return;
+        }
+        if let [down @ plan::PlannedEvent::MouseDown { .. }] = events
+            && self.button_report().is_none()
+        {
+            self.unreported_buttons.apply(down);
+        }
+        if !self.unreported_buttons.is_empty() {
+            for event in events {
+                if matches!(event, plan::PlannedEvent::MouseUp { .. }) {
+                    self.unreported_buttons.apply(event);
+                }
+            }
+        }
     }
 
     /// Let go of every key and button the agent holds (drive mode), as a stop
@@ -670,6 +815,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn release(&mut self, back: bool) -> Vec<String> {
+        self.unreported_buttons.clear();
         if self.cfg.mode.posts_nothing() {
             return Vec::new();
         }
@@ -718,9 +864,8 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// that app in dry-run. A native activation must not escape a private binding.
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -729,6 +874,16 @@ impl<T: Transport> Client<T> {
         }
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+        }
+        if self.cfg.mode == Mode::Drive
+            && self.cfg.drive_consent
+            && self.cfg.platform.as_deref() == Some("windows")
+            && self.cfg.owner_token.is_some()
+            && matches!(self.cfg.scope, CaptureScope::FullScreen { .. })
+            && self.b.input.held().is_empty()
+        {
+            self.b.input.open_app(name)?;
+            return Ok(json!({"via":"windows-app","open":"app","opened_app":name}));
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
@@ -743,14 +898,17 @@ impl<T: Transport> Client<T> {
         if n != r.n {
             return Err("bad_command: element id differs from the table reference".into());
         }
-        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
-        let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
+        let sent = self.tables.iter().find(|t| t.name == r.table).ok_or("stale_target")?;
+        let table = &sent.rows;
+        let index = table.iter().position(|e| e.n == Some(n)).ok_or("stale_target")?;
+        let el = &table[index];
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
         let (now, _) = privacy::element_table(&tree, target, m.frame);
         let same = |e: &AxElement| {
             e.role == el.role
+                && e.window == el.window
                 && (
                     e.title.as_ref(),
                     e.label.as_ref(),
@@ -767,15 +925,36 @@ impl<T: Transport> Client<T> {
                 && (e.w - el.w).abs() <= 1
                 && (e.h - el.h).abs() <= 1
         };
-        let current = now.into_iter().find(same).ok_or("stale_target")?;
+        let mut live = now.into_iter().filter(same);
+        let current = live.next().ok_or("stale_target")?;
+        // A row has to name one control. Twins with the same role, names and
+        // frame cannot be told apart, in the table the planner read or on
+        // this re-read, so the line is refused before anything is acted on.
+        if live.next().is_some() || table.iter().filter(|e| same(e)).count() > 1 {
+            return Err("off_target_element: more than one element matches".into());
+        }
+        let source = &sent.sources[index];
+        if *source == ElementSource::Ambiguous || *source != self.b.ax.element_source(&current) {
+            return Err("stale_target".into());
+        }
         let action = match line {
+            // A recycled control can have the same name and bounds in a different row.
+            _ if el.local_row.is_some() && el.local_row != current.local_row => return Err("stale_target".into()),
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
             Line::TypeElement { text, .. } => AxAction::Insert(text.clone()),
             _ => unreachable!(),
         };
+        // An OK button can keep its name and bounds while the question changes.
+        if current.dialog != el.dialog {
+            return Err("stale_target".into());
+        }
         if current.enabled == Some(false) && action != AxAction::Focus {
             return Err("element_disabled".into());
+        }
+        // An insert depends on the text the planner saw, even if the field stayed in place.
+        if matches!(action, AxAction::Insert(_)) && el.value.is_some() && el.value != current.value {
+            return Err("stale_target".into());
         }
         // Background mode must not steal foreground focus (#747): a Focus
         // action (or Press on a text field, which focuses) is refused
@@ -816,7 +995,8 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
+        let busy = interrupts
+            && (!self.queue.is_empty() || !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty());
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
@@ -880,6 +1060,35 @@ impl<T: Transport> Drop for Client<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fakes::{self, FakeHandles};
+    use crate::transport::{MemTransport, mem_pair};
+
+    #[test]
+    fn a_close_behind_a_queued_label_still_prevents_capture() {
+        for ask in [true, false] {
+            let (wire, mut peer) = crate::transport::mem_pair();
+            let (backends, handles) = crate::fakes::backends(None);
+            let mut client = Client::new(ClientConfig::new("fixture"), wire, backends);
+            peer.send_text(encode(
+                ev::LABEL_UPDATED,
+                Some("s"),
+                0.0,
+                1,
+                &json!({"label":"Listening"}),
+            ))
+            .unwrap();
+            drop(peer);
+            let outcome = client.during_consent(|prompt| {
+                if ask {
+                    prompt();
+                }
+                Ok(())
+            });
+            assert_eq!(outcome.unwrap_err(), "brain closed the session");
+            assert!(client.labels.is_empty());
+            assert_eq!(*handles.grabs.borrow(), 0);
+        }
+    }
 
     #[test]
     fn a_refusal_hint_needs_one_unambiguous_input_family() {
@@ -897,5 +1106,94 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    const APP: TargetBinding = TargetBinding { pid: 7, start_time: 1 };
+
+    /// The Save button of one of the app's windows. All of them look alike.
+    fn save(window: Option<i64>) -> privacy::AxNode {
+        privacy::AxNode {
+            role: "button".into(),
+            title: Some("Save".into()),
+            enabled: true,
+            owner: Some(APP),
+            rect: [600, 300, 80, 30],
+            window,
+            ..Default::default()
+        }
+    }
+
+    fn press(table: &str) -> WireCommand {
+        serde_json::from_value(json!({
+            "cmd_id": "c1", "line": "press #1", "frame_seq": 1, "mode": "background",
+            "element": {"table": table, "n": 1}
+        }))
+        .unwrap()
+    }
+
+    fn background() -> (Client<MemTransport>, MemTransport, FakeHandles) {
+        let (end, brain) = mem_pair();
+        let (backends, h) = fakes::backends(Some(APP));
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+        (Client::new(cfg, end, backends), brain, h)
+    }
+
+    #[test]
+    fn a_numbered_press_stays_in_the_window_it_was_planned_for() {
+        const A: Option<i64> = Some(0xA0);
+        const B: Option<i64> = Some(0xB0);
+        for (planned, now, pressed) in [
+            (A, vec![A], true),
+            // The window closed or was minimized; another one is behind it.
+            (A, vec![B], false),
+            (A, vec![], false),
+            // Both are open, whichever is in front.
+            (A, vec![A, B], true),
+            (A, vec![B, A], true),
+            // A backend that does not know the window works as before.
+            (None, vec![None], true),
+        ] {
+            let (mut c, _brain, h) = background();
+            h.tree.borrow_mut().push(save(planned));
+            assert!(c.capture_once().unwrap());
+            *h.tree.borrow_mut() = now.iter().copied().map(save).collect();
+            let r = c.run(&press("t1")).map(|v| v["via"].clone());
+            let want = if pressed {
+                Ok(json!("ax-press"))
+            } else {
+                Err("stale_target".to_string())
+            };
+            assert_eq!(r, want, "{planned:?} -> {now:?}");
+            assert_eq!(h.acted.borrow().len(), usize::from(pressed));
+        }
+    }
+
+    #[test]
+    fn a_lookalike_window_gets_its_own_table_and_its_handle_stays_local() {
+        let (mut c, mut brain, h) = background();
+        let mut tables = Vec::new();
+        for window in [0xA0, 0xA0, 0xB0] {
+            *h.tree.borrow_mut() = vec![save(Some(window))];
+            assert!(c.capture_once().unwrap());
+            while let Some(message) = brain.recv(Duration::ZERO).unwrap() {
+                let Incoming::Text(text) = message else { continue };
+                let event: Value = serde_json::from_str(&text).unwrap();
+                if event["type"] == ev::AX_ELEMENTS {
+                    tables.push(event["data"].clone());
+                }
+            }
+        }
+        // Reusing the first table would refuse every press in the window now shown.
+        assert_eq!([0, 1, 2].map(|i| tables[i]["table"].clone()), ["t1", "t1", "t2"]);
+        assert_eq!(tables[1]["unchanged"], true);
+        assert!(c.run(&press("t2")).is_ok());
+        assert_eq!(tables[0]["elements"], tables[2]["elements"]);
+        assert_eq!(tables[0]["elements"][0].get("window"), None, "never sent");
     }
 }

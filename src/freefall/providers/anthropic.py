@@ -55,6 +55,7 @@ class AnthropicProvider:
         self.timing = StreamTiming()
         headers = {"x-api-key": self._key, "anthropic-version": API_VERSION, "content-type": "application/json"}
         payload = build_payload(self.model, messages, images, max_tokens)
+        received = False
         async for ev in sse_json(
             f"{self.base_url}/messages",
             headers=headers,
@@ -64,6 +65,11 @@ class AnthropicProvider:
             model_spec=self.name,
         ):
             kind = ev.get("type")
+            if (
+                kind in ("content_block_start", "content_block_delta", "content_block_stop", "message_delta")
+                or "delta" in ev
+            ):
+                received = True
             if kind == "content_block_delta":
                 delta = ev.get("delta")
                 if not isinstance(delta, dict):
@@ -84,7 +90,9 @@ class AnthropicProvider:
                 if (ev.get("delta") or {}).get("stop_reason") == "max_tokens":
                     self.timing.truncated = True
             elif kind == "error":
-                raise ProviderError(f"Anthropic error: {ev.get('error', {}).get('type', 'unknown')}")
+                error_type = ev.get("error", {}).get("type", "unknown")
+                code = 529 if error_type == "overloaded_error" else None
+                raise ProviderError.from_stream(f"Anthropic error: {error_type}", code, received=received)
             elif kind == "message_stop":
                 self.timing.mark_done()
                 return

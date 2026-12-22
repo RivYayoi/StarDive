@@ -62,3 +62,41 @@ def test_gemini_vendors_registered(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "g")
     assert "gemini" in get_provider("gemini-live:gemini-4-live", Config()).name
     assert "gemini" in get_provider("gemini-computer-use:gemini-3.5-flash-lite", Config()).name
+
+
+@pytest.mark.parametrize("button", ["left", "right", "middle"])
+def test_reported_buttons_are_not_keys_when_a_run_ends(button):
+    from test_server import client
+
+    async def run():
+        async with client() as (_, session):
+            session.state["held"] = ["shift", f"mouse_{button}"]
+            brain = session.brain()
+            released = brain.executor.release_all()
+            assert [(event.kind, event.key) for event in released] == [("mouse_up", None), ("key_up", "shift")]
+            assert released[0].button == button
+            assert brain.gate.mouse_held()  # cleanup of the mirror does not erase the report
+            assert brain.executor.release_all() == []
+
+    asyncio.run(run())
+
+
+def test_a_new_report_replaces_the_held_button_before_dispatch(monkeypatch):
+    from test_server import client
+
+    async def run():
+        async with client() as (_, session):
+            session.state["held"] = ["mouse_right"]
+            brain = session.brain()
+
+            async def ack(*args, **kwargs):
+                return {"ok": True, "at": 1}
+
+            monkeypatch.setattr(session, "request", ack)
+            session.state["held"] = ["ctrl", "mouse_left"]
+            await brain.raw(["move 40 30"])
+            released = brain.executor.release_all()
+            assert [(event.kind, event.key) for event in released] == [("mouse_up", None), ("key_up", "control")]
+            assert released[0].button == "left"
+
+    asyncio.run(run())

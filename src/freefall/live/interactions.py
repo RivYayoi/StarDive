@@ -37,6 +37,7 @@ import base64
 import json
 import ssl
 import time
+from contextlib import suppress
 from io import BytesIO
 from typing import Any, AsyncIterator, Callable, Sequence
 
@@ -48,11 +49,12 @@ from ..config import ws_proxy
 from ..providers.base import ProviderError
 from ..redact import redact
 from ..types import Frame, ToolSpec
-from .base import LiveEvent, Usage, resample_pcm16
+from .base import LiveEvent, MissingLiveKey, Usage, resample_pcm16
 
 DEFAULT_MODEL = "gemini-live-duplex-1"
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 IN_RATE = 16_000
+RECONNECT_WAIT_S = 5.0  # original 50 x 100 ms budget for a disconnected writer
 OUT_RATE = 24_000
 KEEPALIVE_S = 0.1  # zero PCM every 100 ms while the mic sends nothing
 MAX_EDGE = 1280  # screen frames: at most 1280 px on the longest edge
@@ -133,7 +135,7 @@ class GeminiInteractionsBackend:
         connector=connect,
     ):
         if not api_key:
-            raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
+            raise MissingLiveKey("Gemini", "GEMINI_API_KEY")
         self.model = model.removeprefix("models/")
         self.name = f"gemini-duplex:{self.model}"
         self._key = api_key
@@ -145,6 +147,7 @@ class GeminiInteractionsBackend:
         self._cm = None
         self._ws = None
         self._lock = asyncio.Lock()
+        self._pending_reconnects = 0
         self._keepalive: asyncio.Task | None = None
         self._last_audio = -1e9
         self._closed = False
@@ -173,63 +176,82 @@ class GeminiInteractionsBackend:
     def idle_s(self) -> float:
         return 0.0  # the keepalive never lets the session go idle
 
-    async def _open(self) -> None:
+    async def _attach(self, payload: dict) -> None:
+        """Caller holds the writer lock. Publish the new socket only after its acknowledgement."""
         ctx = ssl.create_default_context(cafile=certifi.where()) if self.url.startswith("wss://") else None
-        self._cm = self._connect(
+        cm = self._connect(
             self.url,
             ssl=ctx,
             additional_headers={"x-goog-api-key": self._key},
             max_size=16 << 20,
             proxy=ws_proxy(self.url),
         )
-        self._ws = await self._cm.__aenter__()
+        ws = await cm.__aenter__()
+        try:
+            if self._closed:
+                raise ProviderError("Gemini Live WebSocket is not connected")
+            await self._write(ws, payload)
+            await self._await_created(ws)
+            if self._closed:
+                raise ProviderError("Gemini Live WebSocket is not connected")
+        except BaseException:
+            self._pending.clear()
+            with suppress(Exception):  # preserve the setup failure or cancellation
+                await cm.__aexit__(None, None, None)
+            raise
+        self._cm, self._ws = cm, ws
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
         self._system, self._tools = system, tuple(tools)
         self._closed = False
-        await self._open()
-        try:
-            await self._send(create_event(self.model, system, tools, thinking=self.thinking, voice=self.voice))
-            await self._await_created()
-        except BaseException:
-            await self.close()
-            raise
+        async with self._lock:
+            await self._attach(create_event(self.model, system, tools, thinking=self.thinking, voice=self.voice))
         self._keepalive = asyncio.create_task(self._keep_alive())
 
-    async def _await_created(self, timeout: float = 30.0) -> None:
+    async def _await_created(self, ws, timeout: float = 30.0) -> None:
         async with asyncio.timeout(timeout):
             while True:
                 try:
-                    raw = await self._ws.recv()
+                    raw = await ws.recv()
                 except ConnectionClosed as exc:
                     raise self._closed_error(exc) from None
-                for ev in self._decode(raw):
+                batch = self._decode(raw)
+                for i, ev in enumerate(batch):
                     kind = ev.get("event_type")
                     if kind == "error":
                         raise ProviderError(f"Gemini Live setup error: {self._error_text(ev)}")
                     if kind in ("interaction.created", "interaction.connected"):
                         self.interaction_id = ev.get("interaction_id") or self.interaction_id
+                        # The same envelope can also contain the first transcript or tool call.
+                        self._pending.extend(batch[i + 1 :])
                         return
                     self._pending.append(ev)  # early output, delivered by events()
 
     async def _reconnect(self) -> bool:
         """Server drained the stream leg: attach again to the same interaction."""
-        if not self.interaction_id or self._closed:
-            return False
-        old, self._cm, self._ws = self._cm, None, None
-        if old is not None:
-            try:
-                await old.__aexit__(None, None, None)
-            except Exception:
-                pass
+        # A send can still own the lock when the reader starts reconnecting.
+        # Writers behind us must count this time even while _ws is still set.
+        self._pending_reconnects += 1
         try:
-            await self._open()
-            await self._send({"event_type": "interaction.connect", "id": self.interaction_id})
-            await self._await_created()
-        except Exception:
-            return False
-        self.reconnects += 1
-        return True
+            async with self._lock:
+                if not self.interaction_id or self._closed:
+                    return False
+                old, self._cm, self._ws = self._cm, None, None
+                if old is not None:
+                    try:
+                        await old.__aexit__(None, None, None)
+                    except Exception:
+                        pass
+                if self._closed:  # close() may have run while the old socket was exiting
+                    return False
+                try:
+                    await self._attach({"event_type": "interaction.connect", "id": self.interaction_id})
+                except Exception:
+                    return False
+                self.reconnects += 1
+                return True
+        finally:
+            self._pending_reconnects -= 1
 
     def _closed_error(self, exc: ConnectionClosed) -> ProviderError:
         close = exc.rcvd or exc.sent
@@ -251,17 +273,25 @@ class GeminiInteractionsBackend:
         return [e for e in events if isinstance(e, dict)]
 
     async def _send(self, payload: dict) -> None:
-        if self._ws is None:
-            if self._closed:
+        if self._closed:
+            raise ProviderError("Gemini Live WebSocket is not connected")
+        # Keep the old reconnect budget for queued data. Once a write starts
+        # it must finish on its own socket, without a timeout or a replay here.
+        try:
+            budget = RECONNECT_WAIT_S if self._ws is None or self._pending_reconnects else None
+            async with asyncio.timeout(budget):
+                await self._lock.acquire()
+        except TimeoutError:
+            raise ProviderError("Gemini Live WebSocket is not connected") from None
+        try:
+            if self._closed or self._ws is None:
                 raise ProviderError("Gemini Live WebSocket is not connected")
-            for _ in range(50):  # a reconnect is in progress
-                await asyncio.sleep(0.1)
-                if self._ws is not None or self._closed:
-                    break
-            if self._ws is None:
-                raise ProviderError("Gemini Live WebSocket is not connected")
-        async with self._lock:
-            await self._ws.send(json.dumps(payload, separators=(",", ":")))
+            await self._write(self._ws, payload)
+        finally:
+            self._lock.release()
+
+    async def _write(self, ws, payload: dict) -> None:
+        await ws.send(json.dumps(payload, separators=(",", ":")))
         self.last_send_at = self._clock()
 
     async def _keep_alive(self) -> None:

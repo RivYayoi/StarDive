@@ -271,6 +271,53 @@ def test_bad_function_arguments_never_execute(socket, arguments):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_closing_qwen_live_publishes_its_cancelled_delegate(socket, monkeypatch, failure):
+    from freefall.providers.fake import FakeProvider
+
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script="wait 100\n"))
+
+    async def run():
+        handshake(socket)
+        s = Session(config(provider="fake:fixture"), ws=AsyncMock())
+        sent = asyncio.Event()
+        states, commands = [], []
+
+        async def emit(kind, **data):
+            if kind == "computer.commands":
+                commands.extend(cmd["line"] for cmd in data["cmds"])
+                sent.set()  # Leave this one command waiting for its acknowledgement.
+            if kind == "task.updated":
+                states.append(data["state"])
+
+        s.emit = emit
+        try:
+            s.ring.push(frame())
+            await s.live_start()
+            old = s.live
+            socket.push(
+                "response.function_call_arguments.done",
+                name="task",
+                call_id="one",
+                arguments=json.dumps({"op": "delegate", "text": "draft notes"}),
+            )
+            socket.push("response.done", response={"status": "completed"})
+            await sent.wait()
+            assert s.status == "Working" and states == ["active"]
+            if failure:
+                socket.push("error", error={"code": "quota_exceeded"})
+                await old.loops[0]
+            else:
+                await s.live_stop()
+            assert s.job.cancelled() and s.live is None and not s.turn_busy() and not s.pending
+            assert commands == ["wait 100"]
+            assert s.status == "Listening" and states == ["active", "stopped"]
+        finally:
+            await s.close()
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
 @pytest.mark.parametrize("outcome", ["completed", "needs_input", "stopped", None])
 def test_delegate_reports_actual_task_result_without_unsolicited_user_text(socket, outcome):
     async def run():
@@ -388,6 +435,48 @@ def test_handshake_cancel_closes_websocket(socket):
     asyncio.run(run(), debug=True)
 
 
+@pytest.mark.parametrize("status", ["cancelled", "canceled", "failed", "incomplete"])
+@pytest.mark.parametrize("previous", [False, True])
+def test_late_output_after_an_unsuccessful_reply_without_created(socket, status, previous):
+    from contextlib import aclosing
+
+    async def run():
+        backend = make_backend(SPEC, config())
+        backend._ws = socket
+        if previous:
+            # An earlier completed response leaves its ID on the connection.
+            socket.push("response.created", response={"id": "P"})
+            socket.push("response.done", response={"id": "P", "status": "completed"})
+        ended = {"id": "A", "status": status, "usage": {"input_tokens": 3}}
+        socket.push("response.done", response=ended)
+        socket.push("response.created", response={"id": "B"})
+        socket.push("response.text.delta", response_id="B", delta="new ")
+        socket.push("response.audio.delta", response_id="A", delta="CQA=")
+        socket.push("response.text.done", response_id="A", text="late")
+        socket.push("response.function_call_arguments.done", response_id="A", call_id="old", name="say", arguments="{}")
+        socket.push("response.done", response=ended)
+        socket.push("response.audio_transcript.delta", response_id="B", delta="reply")
+        socket.push("response.audio.delta", response_id="B", delta="AgA=")
+        socket.push("response.done", response={"id": "B", "status": "completed", "usage": {"input_tokens": 5}})
+        socket.push("input_audio_buffer.speech_stopped")
+        events = []
+        async with aclosing(backend.events()) as stream, asyncio.timeout(2):
+            async for event in stream:
+                if event.kind == "activity":
+                    break
+                events.append(event)
+        return events
+
+    events = asyncio.run(run())
+    assert [e.text for e in events if e.kind == "transcript_out"] == ["new ", "reply"]
+    assert [e.audio for e in events if e.kind == "audio_out"] == [b"\x02\x00"]
+    assert [e.usage.in_text for e in events if e.usage] == [3, 5]
+    kinds = [e.kind for e in events]
+    assert "tool_call" not in kinds
+    assert kinds.count("interrupted") == 1 and kinds.count("turn_complete") == (3 if previous else 2)
+    assert kinds.count("error") == (1 if status in ("failed", "incomplete") else 0)
+
+
 def test_fresh_speech_retires_prior_call_and_keeps_session(socket):
     async def run():
         handshake(socket)
@@ -464,5 +553,116 @@ def test_reply_batch_waits_for_last_call_and_response_done(socket):
             assert [m.get("item", {}).get("call_id") for m in socket.sent[1:]] == ["a", "b", None]
         finally:
             await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("response_id", ["r1", None])
+def test_speech_while_a_tool_output_drains_does_not_resume_that_turn(socket, response_id):
+    async def run():
+        backend = make_backend(SPEC, config())
+        backend._ws = socket
+        stream = backend.events()
+        socket.push("response.created", response={"id": response_id})
+        socket.push("response.function_call_arguments.done", name="say", call_id="a", arguments="{}")
+        socket.push("response.done", response={"id": response_id, "status": "completed"})
+        assert (await anext(stream)).kind == "tool_call"
+        assert (await anext(stream)).kind == "turn_complete"
+        writing, release = asyncio.Event(), asyncio.Event()
+        send = socket.send
+
+        async def paused(raw):
+            await send(raw)
+            if json.loads(raw)["type"] == "conversation.item.create":
+                writing.set()
+                await release.wait()
+
+        socket.send = paused
+        reply = asyncio.create_task(backend.send_tool_result("a", "say", {"ok": True}))
+        try:
+            await asyncio.wait_for(writing.wait(), 2)
+            socket.push("input_audio_buffer.speech_started")
+            socket.push("input_audio_buffer.speech_stopped")
+            socket.push("response.text.delta", delta="next")
+            async with asyncio.timeout(2):
+                while (await anext(stream)).kind != "transcript_out":
+                    pass
+        finally:
+            release.set()
+            await reply
+            await stream.aclose()
+        assert [m["type"] for m in socket.sent] == ["conversation.item.create"]
+
+    asyncio.run(run())
+
+
+def test_a_commit_while_audio_drains_must_not_rearm_images(socket):
+    async def run():
+        backend = make_backend(SPEC, config())
+        backend._ws = socket
+        stream = backend.events()
+        writing, release = asyncio.Event(), asyncio.Event()
+        send = socket.send
+
+        async def paused(raw):
+            await send(raw)
+            writing.set()
+            await release.wait()
+
+        socket.send = paused
+        audio = b"\0\0" * 320
+        pending = asyncio.create_task(backend.send_audio(audio, 16000))
+        try:
+            await asyncio.wait_for(writing.wait(), 2)
+            socket.push("input_audio_buffer.committed")
+            socket.push("response.text.delta", delta="next")
+            assert (await anext(stream)).text == "next"
+        finally:
+            release.set()
+            await pending
+        try:
+            assert not await backend.send_frame(frame())
+            await backend.send_audio(audio, 16000)
+            assert await backend.send_frame(frame())
+        finally:
+            await stream.aclose()
+
+    asyncio.run(run())
+
+
+def test_a_frame_being_encoded_cannot_cross_into_the_next_audio_buffer(socket, monkeypatch):
+    import threading
+
+    async def run():
+        backend = make_backend(SPEC, config())
+        backend._ws = socket
+        stream = backend.events()
+        loop = asyncio.get_running_loop()
+        started, resume = asyncio.Event(), threading.Event()
+        encode = qwen._jpeg
+
+        def paused(image):
+            loop.call_soon_threadsafe(started.set)
+            assert resume.wait(3)
+            return encode(image)
+
+        monkeypatch.setattr(qwen, "_jpeg", paused)
+        audio = b"\0\0" * 320
+        await backend.send_audio(audio, 16000)
+        old = asyncio.create_task(backend.send_frame(frame()))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            socket.push("input_audio_buffer.committed")
+            socket.push("response.text.delta", delta="next")
+            assert (await anext(stream)).text == "next"
+            await backend.send_audio(audio, 16000)
+        finally:
+            resume.set()
+        try:
+            assert not await old
+            assert backend.frames_sent == 0
+            assert await backend.send_frame(frame())
+        finally:
+            await stream.aclose()
 
     asyncio.run(run())

@@ -31,6 +31,26 @@ private func step(_ id: String, _ line: String) -> Step {
     #expect(old.steps.map(\.line) == ["press cmd+space"])
 }
 
+@Test func currentTaskTracksTheConnectedSessionWithoutRewritingHistory() {
+    let start = Date(timeIntervalSince1970: 42)
+    let tasks = [
+        TaskRecord(id: "old", run: "s10/1", title: "Older", state: "active", started: start, mode: "guide"),
+        TaskRecord(id: "preview", title: "Preview", state: "active", started: start, mode: "guide"),
+        TaskRecord(id: "next", run: "s1/2", title: "Later", state: "queued", started: start, mode: "guide"),
+        TaskRecord(id: "live", run: "s1/1", title: "Current", state: "active", started: start, mode: "guide"),
+    ]
+    func current(_ session: String?, _ status: ConnectionStatus = .connected) -> String? {
+        TaskBook.current(status: status, session: session, in: tasks)?.id
+    }
+    #expect(current("s1") == "live")
+    #expect(current("s10") == "old")
+    #expect(current("s2") == nil)
+    #expect(current(nil) == "preview")
+    #expect(current("s1", .connecting) == nil)
+    #expect(current("s1", .unreachable("fixture")) == nil)
+    #expect(current(nil, .off) == nil)
+}
+
 @Test func stepsAndClocksIgnoreStaleRecordsFromHistory() {
     // An older record (raw task id, no run) left "active" when the app quit.
     var tasks = [TaskRecord(id: "1", title: "old", state: "active", started: Date(timeIntervalSince1970: 0), mode: "background",

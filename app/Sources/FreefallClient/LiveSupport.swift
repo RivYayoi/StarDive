@@ -52,31 +52,45 @@ public enum AXSearch {
 
     /// The walk behind `elements` and the element table (`ElementReader`):
     /// each listed element with its AX handle.
-    static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int) -> (String?, [(AXNode, AXElementInfo)]) {
+    static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int,
+                        trackRows: Bool = false) -> (String?, [(AXNode, AXElementInfo, String?)]) {
         guard let a, let m = mapping else { return (nil, []) }
         let root = AXNode.application(pid: a.processIdentifier)
+        func inheritedContext(_ node: AXNode) -> (dialog: String, row: String?) {
+            var row: String?
+            let dialog = ElementContext.inheritedDialogText(node) { parent in
+                if trackRows, row == nil, parent.pid == a.processIdentifier { row = parent.identifier.nilIfEmpty }
+            }
+            return (dialog, row)
+        }
         let windows = root.allWindows
         let transient = transientRoots(root, windows: windows).map {
-            (node: $0.node, layer: $0.layer, dialog: ElementContext.inheritedDialogText($0.node))
+            let context = inheritedContext($0.node)
+            return (node: $0.node, layer: $0.layer, dialog: context.dialog, row: context.row)
         }
         let found = collect(roots: windows, transient: transient, mapping: m, limit: limit, maxNodes: maxNodes,
                             read: { $0.attributes($1) }, children: { $0.children },
-                            isSame: { CFEqual($0.element, $1.element) })
+                            isSame: { CFEqual($0.element, $1.element) },
+                            rowIdentifier: { node, listed in
+                                guard trackRows, node.pid == a.processIdentifier else { return nil }
+                                return (listed ?? node.identifier).nilIfEmpty
+                            })
         return (a.localizedName, found)
     }
 
     /// The same bounded walk for native AX handles and offline fixture nodes.
-    static func collect<Node>(roots: [Node], transient: [(node: Node, layer: String, dialog: String)] = [],
+    static func collect<Node>(roots: [Node], transient: [(node: Node, layer: String, dialog: String, row: String?)] = [],
                               mapping m: Mapping, limit: Int, maxNodes: Int,
                               read: (Node, [String]) -> AXAttributes, children: (Node) -> [Node],
-                              isSame: (Node, Node) -> Bool = { _, _ in false }) -> [(Node, AXElementInfo)] {
-        var out: [(Node, AXElementInfo)] = []
+                              isSame: (Node, Node) -> Bool = { _, _ in false },
+                              rowIdentifier: (Node, String?) -> String? = { _, _ in nil }) -> [(Node, AXElementInfo, String?)] {
+        var out: [(Node, AXElementInfo, String?)] = []
         // Preserve open-container priority, inherited safety context and the
         // original walk caps. An open container is not walked twice.
-        var stack: [(Node, String, String, String?, Bool)] = roots.map { ($0, "", "", nil, false) }
-        stack += transient.reversed().map { ($0.node, "", $0.dialog, $0.layer, true) }
+        var stack: [(Node, String, String, String?, Bool, String?)] = roots.map { ($0, "", "", nil, false, nil) }
+        stack += transient.reversed().map { ($0.node, "", $0.dialog, $0.layer, true, $0.row) }
         var seen = 0
-        while let (n, ancestor, dialog, inherited, isRoot) = stack.popLast(), seen < maxNodes, out.count < limit {
+        while let (n, ancestor, dialog, inherited, isRoot, rowID) = stack.popLast(), seen < maxNodes, out.count < limit {
             seen += 1
             if !isRoot, transient.contains(where: { isSame($0.node, n) }) { continue }
             let identity = read(n, [kAXRoleAttribute, kAXSubroleAttribute])
@@ -87,12 +101,14 @@ public enum AXSearch {
                                             : [kAXTitleAttribute, kAXDescriptionAttribute]
             let display = read(n, names)
             let title = display.string(kAXTitleAttribute) ?? "", label = display.string(kAXDescriptionAttribute) ?? ""
+            var listedID: String?
             if roles.contains(role), let f = display.frame, f.width > 1, f.height > 1,
                let p0 = m.toShot(f.minX, f.minY), let p1 = m.toShot(min(f.maxX, m.display.x + m.display.widthPt - 0.5),
                                                                      min(f.maxY, m.display.y + m.display.heightPt - 0.5))
             {
                 let detail = read(n, [kAXIdentifierAttribute, "AXPlaceholderValue", kAXHelpAttribute, kAXValueAttribute])
                 let id = detail.string(kAXIdentifierAttribute) ?? ""
+                listedID = id
                 let placeholder = detail.string("AXPlaceholderValue") ?? ""
                 let help = String((detail.string(kAXHelpAttribute) ?? "").prefix(ElementContext.nameLimit))
                 let value = String((detail.string(kAXValueAttribute) ?? "").prefix(120))
@@ -103,7 +119,7 @@ public enum AXSearch {
                                                  id: id.nilIfEmpty, value: value.nilIfEmpty,
                                                  x: p0.x, y: p0.y, w: max(1, p1.x - p0.x), h: max(1, p1.y - p0.y),
                                                  help: help.nilIfEmpty, ancestor: unnamed ? ancestor.nilIfEmpty : nil,
-                                                 dialog: dialog.nilIfEmpty, layer: layer)))
+                                                 dialog: dialog.nilIfEmpty, layer: layer), rowID))
                 }
             }
             // Text fields and buttons rarely hold more actionable children.
@@ -112,7 +128,10 @@ public enum AXSearch {
                 let childAncestor = ElementContext.ancestor(role: role, ownName: own, inherited: ancestor)
                 let childDialog = ElementContext.isDialog(role: role, subrole: subrole, title: own)
                     ? dialogText(roots: children(n), title: own, read: read, children: children) : dialog
-                stack.append(contentsOf: children(n).reversed().map { ($0, childAncestor, childDialog, layer, false) })
+                let descendants = children(n)
+                guard !descendants.isEmpty else { continue }
+                let childRow = role == "AXRow" ? rowIdentifier(n, listedID) ?? rowID : rowID
+                stack.append(contentsOf: descendants.reversed().map { ($0, childAncestor, childDialog, layer, false, childRow) })
             }
         }
         return out

@@ -7,7 +7,7 @@ import unicodedata
 from dataclasses import dataclass
 
 from ..commands import element_name, element_role
-from ..elements import ElementTable
+from ..elements import MAX_ELEMENTS, ElementTable
 
 
 def navigation_target(task: str) -> str | None:
@@ -158,15 +158,8 @@ class FolderGoal(ListRow):
         )
 
 
-def selection_target(task: str, table: ElementTable | None, *, allow_file: bool) -> tuple[ListRow | None, str]:
-    """Return only fixed diagnostic labels alongside the private goal."""
-    if table is None:
-        return None, "table_missing"
-    raw = navigation_target(task)
-    if not raw:
-        return None, "not_navigation"
+def _requested_rows(raw: str, elements: list[dict]) -> tuple[str, list[dict], bool]:
     name = raw
-    folder_required = name.endswith("文件夹") or bool(re.match(r"folder\s+", name.removeprefix("名为"), re.I))
     if name.endswith("文件夹"):
         name = name.removesuffix("文件夹").removesuffix("的").strip()
     name = name.removeprefix("名为")
@@ -177,29 +170,18 @@ def selection_target(task: str, table: ElementTable | None, *, allow_file: bool)
             quoted = True
             name = name[1:-1]
             break
-    elements, issue = _listing(table)
-    if issue:
-        return None, issue
-    header = _header(elements)
-    if not header:
-        return None, "header_ambiguous"
-    if not name or header["value"] == name or (raw != name and _row(elements, raw)):
-        return None, "target_ambiguous"
-    if folder_required and not quoted and name.startswith(("那个", "这个")) and len(name) > 2:
-        # A spoken demonstrative can also be part of a literal folder
-        # name. Do not strip it if either spelling could select another row.
-        short = name[2:]
-        candidates = {_spoken_name(name), _spoken_name(short)}
+    if raw.endswith("文件夹") and not quoted and name.startswith(("那个", "这个")) and len(name) > 2:
+        # A demonstrative can be part of the actual name. Keep both spellings
+        # for the uniqueness and truncated-list checks.
+        candidates = {_spoken_name(name), _spoken_name(name[2:])}
         matches = [
-            el["value"]
+            el
             for el in elements
             if element_role(el) == "textfield"
             and isinstance(el.get("value"), str)
             and _spoken_name(el["value"]) in candidates
         ]
-        if len(matches) != 1:
-            return None, "target_ambiguous" if matches else "target_missing"
-        name = matches[0]
+        return name, matches, False
     rows = _row(elements, name)
     exact = bool(rows)
     if not rows and not quoted:
@@ -209,6 +191,53 @@ def selection_target(task: str, table: ElementTable | None, *, allow_file: bool)
             for el in elements
             if element_role(el) == "textfield" and isinstance(el.get("value"), str) and _spoken_name(el["value"]) == key
         ]
+    return name, rows, exact
+
+
+def _folder_kind(elements: list[dict], row: dict) -> bool:
+    return any(
+        element_role(el) == "statictext"
+        and el.get("value") in ("文件夹", "Folder", "檔案夾")
+        and el["x"] > row["x"]
+        and abs(el["y"] - row["y"]) < row["h"] / 2
+        for el in elements
+    )
+
+
+def unresolved_folder(task: str, table: ElementTable | None, issue: str) -> bool:
+    """Only use incomplete evidence to stop. It can never identify a row to act on."""
+    if not table or issue not in ("table_truncated", "target_ambiguous") or not result_only_navigation(task):
+        return False
+    raw = navigation_target(task)
+    elements = list(table.elements.values())
+    header = _header(elements)
+    if not raw or not header:
+        return False
+    # When the client caps a list, the bottom status bar itself can be cut.
+    bars = sum(element_name(el) == "statusBarText" for el in elements)
+    if bars != 1 and not (bars == 0 and table.truncated and len(table) == MAX_ELEMENTS):
+        return False
+    _, rows, _ = _requested_rows(raw, elements)
+    return any(header["y"] + header["h"] <= row["y"] and _folder_kind(elements, row) for row in rows)
+
+
+def selection_target(task: str, table: ElementTable | None, *, allow_file: bool) -> tuple[ListRow | None, str]:
+    """Return only fixed diagnostic labels alongside the private goal."""
+    if table is None:
+        return None, "table_missing"
+    raw = navigation_target(task)
+    if not raw:
+        return None, "not_navigation"
+    folder_required = raw.endswith("文件夹") or bool(re.match(r"folder\s+", raw.removeprefix("名为"), re.I))
+    elements, issue = _listing(table)
+    if issue:
+        return None, issue
+    header = _header(elements)
+    if not header:
+        return None, "header_ambiguous"
+    name, rows, exact = _requested_rows(raw, elements)
+    if not name or header["value"] == name or (raw != name and _row(elements, raw)):
+        return None, "target_ambiguous"
     if len(rows) != 1:
         return None, "target_ambiguous" if rows else "target_missing"
     row = rows[0]
@@ -218,13 +247,7 @@ def selection_target(task: str, table: ElementTable | None, *, allow_file: bool)
         return None, "target_ambiguous"
     if row.get("enabled") is False:
         return None, "target_disabled"
-    if not any(
-        element_role(el) == "statictext"
-        and el.get("value") in ("文件夹", "Folder", "檔案夾")
-        and el["x"] > row["x"]
-        and abs(el["y"] - row["y"]) < row["h"] / 2
-        for el in elements
-    ):
+    if not _folder_kind(elements, row):
         # A verified file selection can authorize ⌘O, never a folder
         # transition. Do not infer a file from a fuzzy match or drop an
         # explicit folder qualifier.

@@ -589,6 +589,14 @@ import Testing
         shared.inFlight = cmd
         shared.finish(cmd, out)
         #expect(overlay.model.labelText == "Blocked by another app")
+
+        // A reference display is read-only. Only show a fixed hint when sharing the overlay.
+        let second = WireCommand(cmdID: "c2", line: "click 1 1", frameSeq: nil, mode: "drive")
+        var reference = ExecOutcome(ok: false, error: "read_only_display", via: "none")
+        reference.localNote = "Private fixture text"
+        shared.inFlight = second
+        shared.finish(second, reference)
+        #expect(overlay.model.labelText == tr("请指定操作屏。参考屏只能读取。", "Choose the input display."))
     }
 
     @Test func keychainInsertOnlyWhenMissing() {
@@ -1065,6 +1073,34 @@ import Testing
         }
     }
 
+    @Test func axTypeNeedsAnInitialValueToConfirmASelectionInsert() {
+        // A field can accept the setter without changing "10". Its existing "0" proves nothing.
+        let samples: [(before: String?, after: String)] = [(nil, "10"), (nil, "0"), ("", "0")]
+        for (before, after) in samples {
+            let poster = RecordingPoster()
+            let ex = Executor(mode: .background, poster: poster)
+            ex.lastPID = 2147483647
+            ex.axTypeSettleTimeout = 0
+            var writes: [String] = []
+            let field = Executor.AXTextField(
+                readValue: { writes.isEmpty ? before : after },
+                isSettable: { $0 == kAXSelectedTextAttribute || $0 == kAXValueAttribute },
+                set: { attribute, _ in writes.append(attribute); return true }
+            )
+            let out = ex.typeIntoElement("0", pid: 2147483647, mapping: nil, focus: { true },
+                                         axInsert: { ex.axType("0", field: field, planned: []) },
+                                         clickCenter: { Issue.record("unexpected click"); return Executor.axFocusFailed })
+            #expect(writes == [kAXSelectedTextAttribute])
+            #expect(poster.log.isEmpty && out.via == "ax-insert")
+            if before == nil {
+                #expect(!out.ok && out.error == "insertion_unverified")
+                #expect(out.observed["value"] == nil)
+            } else {
+                #expect(out.ok && out.observed["value"] == "0")
+            }
+        }
+    }
+
     @Test func valueOnlyEditorKeepsTheCaretAndSelectionForKeyFallback() {
         let ex = Executor(mode: .background, poster: RecordingPoster())
         var field = Executor.AXTextField(readValue: { "前后" }, isSettable: { $0 == kAXValueAttribute },
@@ -1189,6 +1225,26 @@ import Testing
         )
         #expect(ex.axType("hello", field: noopField, planned: [])?.error == "insertion_unverified")
         #expect(noopSets == 1)
+    }
+
+    @Test func axTypeChecksTheWholeDraftButReportsOnlyItsSummary() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0
+        let draft = String(repeating: "文", count: 220)
+        for attribute in [kAXSelectedTextAttribute, kAXValueAttribute] {
+            var stored = draft
+            let field = Executor.AXTextField(
+                readValue: { stored },
+                isSettable: { $0 == attribute },
+                set: { name, value in
+                    stored = name == kAXSelectedTextAttribute ? stored + value : value
+                    return true
+                }
+            )
+            let out = ex.axType("追加", field: field, planned: [])
+            #expect(out?.ok == true && stored == draft + "追加")
+            #expect(out?.observed["value"] == String(draft.prefix(200)))
+        }
     }
 
     @Test func axTypeRequiresCountIncreaseWhenAppendingDuplicateTextViaAXValue() {

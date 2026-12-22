@@ -464,3 +464,91 @@ def test_screen_navigation_rechecks_changed_view_without_new_input(background, o
     assert checked == [b"selected", b"opened" if opened else b"wrong"]
     assert result.status == ("done" if opened else "unverified")
     assert len(result.timings) == 1
+
+
+@pytest.mark.parametrize("mode", ["background", "drive"])
+@pytest.mark.parametrize(
+    "effect, expected",
+    [
+        ("selection", "done"),
+        ("delayed_table", "done"),
+        ("wrong_view", "unverified"),
+        ("after_budget", "unverified"),
+        ("stop", "stopped"),
+        ("takeover", "stopped"),
+    ],
+)
+def test_folder_observation_keeps_its_original_response_budget(monkeypatch, mode, effect, expected):
+    from brain_host import as_brain_host
+    from freefall.decide.fake import FakeDecider
+    from freefall.types import Frame
+    from freefall.providers.fake import FakeProvider
+    from test_input_feedback import folder_session
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await folder_session(mode)
+        try:
+            s.platform = "macos"
+            now = 1.0
+            monkeypatch.setattr(s.clock, "now", lambda: now)
+            first = s.ring.push(Frame(b"home", 1280, 831, now))
+            s.elements.put(listing(first.seq, "Home", ["Archive"]))
+            provider = FakeProvider(script=['double 170 118\ndone "attempted"\n'])
+            brain = s.brain(model=provider, planning=True)
+            brain.cfg.max_turns = 1
+            brain.cfg.app_response_timeout_s = 1.5
+            brain.decider = FakeDecider({"step_done": 0.99})
+            sent = []
+            read = s.elements.wait_for
+            wait = s.ring.wait_for
+
+            async def request(*args, cmds):
+                if cmds[0]["line"].startswith("double"):
+                    sent.append(cmds[0]["line"])
+                    frame = s.ring.push(Frame(b"changed", 1280, 831, now, meta={"captured": 3.0}))
+                    if effect != "delayed_table":
+                        title = "Other" if effect == "wrong_view" else "Home"
+                        s.elements.put(listing(frame.seq, title, ["Archive"]))
+                return dict(ok=True, at=2.0)
+
+            async def read_table(seq, width, height, timeout=0.3):
+                nonlocal now
+                if effect == "delayed_table" and seq > first.seq:
+                    now += min(0.79, timeout)
+                    if timeout >= 0.79:
+                        s.elements.put(listing(seq, "Archive", []))
+                    return s.elements.latest
+                return await read(seq, width, height, timeout)
+
+            async def wait_for_frame(predicate, timeout, poll=None):
+                nonlocal now
+                current = await wait(predicate, 0, poll)
+                if current or not sent or timeout <= 0 or asyncio.current_task() in brain._watchers:
+                    return current
+                if effect in ("stop", "takeover"):
+                    if effect == "stop":
+                        brain.killswitch.trigger("stop")
+                    else:
+                        brain.interrupt("user input")
+                    return None
+                delay = 1.6 if effect == "after_budget" else 0.79
+                now += min(delay, timeout)
+                if timeout < delay:
+                    return None
+                frame = s.ring.push(Frame(b"opened", 1280, 831, now, meta={"captured": 4.0}))
+                s.elements.put(listing(frame.seq, "Archive", []))
+                return frame
+
+            s.request = request
+            s.elements.wait_for = read_table
+            s.ring.wait_for = wait_for_frame
+            result = await brain.run("打开Archive文件夹")
+            assert result.status == expected
+            assert sent == ["double 170 118"] and len(provider.calls) == 1
+            assert not brain.decider.calls
+        finally:
+            await s.close()
+
+    asyncio.run(run())

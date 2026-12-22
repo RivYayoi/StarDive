@@ -57,6 +57,7 @@ import asyncio
 import bisect
 import math
 import re
+import sys
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -2353,11 +2354,19 @@ class SafetyGate:
 
 async def terminal_confirm(cmd: Command, verdict: Verdict) -> bool:
     prompt = f"\n[confirm] {describe_command(cmd)}  ({verdict.reason}). Run it? [y/N] "
+    stream = sys.stdin
+
+    def read_answer() -> bool:
+        interactive = stream is not None and stream is sys.stdin and stream.isatty()
+        # ask_line discards keys typed before this prompt. A failed discard raises.
+        answer = ask_line(prompt).strip().lower()
+        if answer in {"y", "yes"}:
+            return True
+        # Dictation may add one final mark to a full yes. Keep piped input unchanged.
+        return answer in {"yes.", "yes!"} and interactive and stream is sys.stdin and stream.isatty()
+
     try:
         async with asyncio.timeout(60):
-            # Keys typed before the prompt opened are discarded; a failed
-            # discard raises, so it counts as no.
-            answer = await asyncio.to_thread(ask_line, prompt)
+            return await asyncio.to_thread(read_answer)
     except Exception:
         return False
-    return answer.strip().lower() in {"y", "yes"}

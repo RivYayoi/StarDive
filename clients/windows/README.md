@@ -5,9 +5,9 @@ backends. One binary, `stardive-windows`, talks to the brain over the loopback
 WebSocket like the macOS app does.
 
 ```
-stardive-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
-                 [--stay SECONDS]
+stardive-windows [--brain ws://127.0.0.1:8765/v1/session]
+                 [--text "..." | --stay SECONDS] [--seconds N]
+                 [--mode dry-run|background|guide] [--private APP]
 stardive-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -32,6 +32,11 @@ file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.
 Esc twice stops everything.
 
+Background refuses explicit focus requests and disables automatic focus
+before UI Automation pattern actions. If StarDive cannot verify that setting,
+the session stops before running any actions. A control may still take focus
+while handling a click.
+
 In Background mode, if Windows reports that an element takes no text
 before an insert starts, StarDive waits up to five seconds for a newer
 frame and an updated or reconfirmed element list. If either is missing,
@@ -40,20 +45,22 @@ its next turn. The client never automatically resends
 the text. An error during the write still stops the task because some
 text may already have reached the app.
 
-Command results and replies go to stdout. The exit status is 0 when the task
-is done, when you stopped it with Esc twice, when there was no `--text`
-(a connection check), or when `--stay` ran out; 1 when the brain stopped the
-task, `--seconds` ran out
-first or the run failed (no brain, for one), with the reason on stderr; 2 for bad arguments, including a blank
-`--text`. The Linux client (`stardive-linux`) shares this runner.
+For a connection check without screen capture, omit both `--text` and
+`--stay`. A zero `--stay` duration is the same as omitting it.
 
-`--stay SECONDS` keeps the session open with no task of its own, so an
-external driver can run it: the MCP `freefall_observe` tool returns this
-client's newest frame and accessibility element table (`#N` ids), and
+A positive `--stay` duration keeps capture active even in dry-run. Use
+`--fake` for synthetic frames. The client sends no task of its own, so an
+external driver can use the session. The MCP tool `freefall_observe`
+returns the newest frame and accessibility element table (`#N` ids).
 `freefall_act` sends commands down the same socket. Frames refresh about
-once a second like they do while a task runs, and Esc twice still stops
-everything. `--stay` and `--text` refuse each other — a session busy with
-its own task cannot be driven from outside.
+once a second. You cannot combine a positive `--stay` with `--text`.
+
+Command results and replies go to stdout. The client exits 0 when a task
+finishes, you stop it with Esc twice, a connection check succeeds, or the
+stay duration runs out. It exits 1 on a timeout or failure, 2 for bad
+arguments such as a blank `--text`, and 3 when another StarDive instance's
+brain refuses the connection. Errors go to stderr. The Linux client
+(`stardive-linux`) shares this runner.
 
 If every build script fails on Windows with `LNK1104: cannot open file
 ...build_script_build-*.exe`, the checkout path is too long: files under
@@ -74,7 +81,7 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
-| Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then topmost window). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
+| Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then topmost window). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
 | Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
@@ -158,18 +165,32 @@ to start it on loopback, and `stardive.cmd`, the Start menu entry. Only
 folder up: `stardive-brain.cmd` (arguments pass through, e.g. `--port 8799`)
 and `stardive-windows` both work by name in a new terminal (public #1105).
 
+- **Start menu or terminal.** Open `stardive.cmd` without arguments for the
+  task prompt. With arguments it exits with code 2 before checking the
+  connection. In a new terminal, run `stardive-windows.exe --help` for client
+  options or `stardive-brain.cmd --help` for server options. The client's
+  `--fake` option simulates the desktop only. It does not select a model.
+  `run` and `doctor` are Python CLI commands.
+
 - **Started by hand.** `stardive-windows` run from a terminal, without
   `--fake`, starts the bundled brain itself when nothing listens at `--brain`
   (public #1213: it used to stop at "connection refused"). It finds the brain
   one folder above its own `bin\` (`brain\python\python.exe`), runs it the
   way `stardive-brain.cmd` does on the `--brain` port, waits up to a minute
-  for it to listen, prints its notes (a missing model key, for one), and
-  stops it when the run ends; the brain also exits when the client's pipe to
-  it closes. If the brain exits before it listens, never listens, or dies
+  for it to listen, prints its notes and stops it when the run ends.
+  The brain also exits when the client's pipe to it closes.
+  If the brain exits before it listens, never listens, or dies
   during the run, the error ends with the brain's own output, one `brain:`
   line each. `--fake` never starts one (it is the Start menu entry's check),
   and a client outside an install adds how to start a brain to "cannot reach
   the brain".
+
+  When starting a brain by hand, pass its printed WebSocket URL to
+  `--brain`. For example, to check an IPv6 loopback connection on a free
+  port, run `stardive-brain.cmd --host ::1 --port 8799` (from source,
+  `stardive serve --host ::1 --port 8799`). In a second terminal run
+  `stardive-windows --fake --brain ws://[::1]:8799/v1/session`. The brackets
+  belong only in the URL. Passing just `--port` leaves the brain on IPv4.
 
 - **The brain proves it is ours.** A brain the client or the Start menu entry
   starts gets a fresh 32-byte owner token in `FREEFALL_OWNER_TOKEN` (the
@@ -195,21 +216,20 @@ and `stardive-windows` both work by name in a new terminal (public #1105).
   If the first launch's brain window was closed, `stardive-windows` starts
   its own brain with a fresh token.
 
-- **Keys and hosted services.** The brain the client or the Start menu entry
-  starts keeps the keys set in the shell (that is where the planner's key
-  lives on Windows), but runs with `serve --only-named-hosted`: the safety
-  check and speech-to-text use a hosted model only when you named one
-  (`decider` / `stt` in the brain's config file, `FREEFALL_DECIDER` /
-  `FREEFALL_STT`, or `--decider` / `--stt` to `stardive-brain.cmd`).
-  Otherwise the safety check is the offline `local` checker and push to talk
-  is off, even with `OPENAI_API_KEY` set, and the brain prints a `note:`
-  saying so (public #1250). Every run then prints which hosted services the
-  brain sends the screen, text or audio to, from its `session.created`, for
-  example `hosted services the brain sends screen, text or audio to:
-  Anthropic (planner)`. A self-hosted server is named when its
-  `FREEFALL_<VENDOR>_BASE_URL` in this shell is not loopback; an
-  OpenAI-compatible server without one is named as "set in the brain's
-  config". `stardive-brain.cmd` run by hand does not add the flag.
+- **Sign in with the MSI.** The MSI puts only the Windows client and the
+  brain launcher on PATH. `stardive-brain.cmd` always runs `serve`. To sign
+  in to Raixis, open Command Prompt in the installation folder shown by the
+  installer and run this command. Then start StarDive again.
+
+  ```cmd
+  .\brain\python\python.exe -I -B -m freefall.cli login
+  ```
+
+  The client and Start menu entry start the brain with `--only-named-hosted`.
+  With the default settings, the safety checker runs locally and push to
+  talk stays off. Review the listed services before sharing your screen,
+  text or audio.
+  Running `stardive-brain.cmd` by hand does not add this flag.
 
 - **What a user sees.** The installer shows the license, its progress and a
   last page that says where StarDive was installed and that it is in the

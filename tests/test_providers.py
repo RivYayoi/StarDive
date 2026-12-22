@@ -76,7 +76,10 @@ def test_gemini_stream(mock, monkeypatch):
             [
                 {
                     "candidates": [
-                        {"content": {"parts": [{"text": "thinking", "thought": True}, {"text": "press return\n"}]}}
+                        {
+                            "content": {"parts": [{"text": "thinking", "thought": True}, {"text": "press return\n"}]},
+                            "finishReason": "STOP",
+                        }
                     ]
                 },
                 {"usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 3}},
@@ -116,6 +119,42 @@ def test_openrouter_and_compatible(mock, monkeypatch):
     assert "authorization" not in seen[1].headers
 
 
+@pytest.mark.parametrize(
+    "configured, expected",
+    [
+        ("/v1/", "/v1/chat/completions"),
+        ("/proxy/v1/chat/completions/", "/proxy/v1/chat/completions"),
+        ("/chat/completions/v1", "/chat/completions/v1/chat/completions"),
+        ("/v1/?version=2", "/v1/chat/completions?version=2"),
+        ("/v1/chat/completions?version=2", "/v1/chat/completions?version=2"),
+        ("/v1?prefix=/demo/", "/v1/chat/completions?prefix=/demo/"),
+    ],
+)
+def test_compatible_chat_route_from_config(mock, monkeypatch, tmp_path, configured, expected):
+    monkeypatch.delenv("FREEFALL_OPENAI_COMPATIBLE_BASE_URL", raising=False)
+    monkeypatch.delenv("FREEFALL_PROVIDER", raising=False)
+    origin = "http://127.0.0.1:8080"
+    path = tmp_path / "planner.toml"
+    path.write_text(
+        f'provider = "openai-compatible:vision"\n[base_urls]\nopenai-compatible = "{origin}{configured}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(path)
+    seen = mock(lambda _: sse([{"choices": [{"delta": {"content": "ok"}}]}]))
+    assert collect(get_provider(cfg.provider, cfg)) == ["ok"]
+    assert len(seen) == 1 and str(seen[0].url) == origin + expected
+    assert json.loads(seen[0].content)["model"] == "vision"
+
+
+@pytest.mark.parametrize("vendor", ["openai-compatible", "ollama", "lmstudio", "vllm"])
+def test_chat_endpoint_from_environment_preserves_query_value(mock, monkeypatch, vendor):
+    url = "http://127.0.0.1:8080/proxy/v1/chat/completions?prefix=/demo/"
+    monkeypatch.setenv(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL", url)
+    seen = mock(lambda _: sse([{"choices": [{"delta": {"content": "ok"}}]}]))
+    assert collect(get_provider(f"{vendor}:vision", Config())) == ["ok"]
+    assert len(seen) == 1 and str(seen[0].url) == url
+
+
 def test_ollama_uses_ollama_api_key_when_set(mock, monkeypatch):
     # public #1276, #1283.
     seen = mock(lambda r: sse([{"choices": [{"delta": {"content": "wait 1\n"}}]}]))
@@ -135,6 +174,45 @@ def test_ollama_uses_ollama_api_key_when_set(mock, monkeypatch):
     cfg_auth.set_key_env("ollama", "CUSTOM_OLLAMA_KEY")
     collect(get_provider("ollama:llava", cfg_auth), images=())
     assert seen[2].headers["authorization"] == f"Bearer {override}"
+
+
+def test_compatible_stream_joins_only_visible_text_parts(mock):
+    parts = [
+        {"type": "text", "text": "say "},
+        {"type": "thinking", "text": "hidden"},
+        {"type": "image_url", "text": "caption"},
+        {"type": "text", "text": None},
+        {"type": "text", "text": '"你好'},
+    ]
+    mock(
+        lambda _: sse(
+            [
+                {"choices": [{"delta": {"content": parts}}]},
+                {"choices": [{"delta": {"content": '!"\n'}}]},
+                {"choices": [{"delta": {}, "finish_reason": "length"}]},
+                {"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 3}},
+            ]
+        )
+    )
+    provider = get_provider("openai-compatible:fixture", Config(key_envs={}))
+    assert collect(provider, images=()) == ['say "你好', '!"\n']
+    assert provider.timing.first_token_at is not None and provider.timing.truncated
+    assert (provider.timing.input_tokens, provider.timing.output_tokens) == (7, 3)
+
+
+def test_compatible_stream_without_visible_text_does_not_mark_a_token(mock):
+    hidden = [
+        {"type": "thinking", "thinking": [{"type": "text", "text": "hidden"}]},
+        {"type": "text", "text": "hidden", "thought": True},
+        {"type": "text", "text": ""},
+        {"type": "text", "text": 5},
+        {"text": "untyped"},
+        None,
+    ]
+    mock(lambda _: sse([{"choices": [{"delta": {"content": c}}]} for c in (hidden, [], None, 5)]))
+    provider = get_provider("openai-compatible:fixture", Config(key_envs={}))
+    assert collect(provider, images=()) == []
+    assert provider.timing.first_token_at is None and provider.timing.done_at is not None
 
 
 def test_deepseek_stream(mock, monkeypatch):
@@ -224,6 +302,41 @@ def test_ollama_gateway_uses_a_separate_key_env(mock, monkeypatch, tmp_path):
     assert collect(get_provider("openai-compatible:fixture", config), images=()) == ["ok"]
     assert [r.url.port for r in seen] == [12345, 23456]
     assert [r.headers["authorization"] for r in seen] == ["Bearer fixture-ollama", "Bearer fixture-compatible"]
+
+
+def test_serve_live_provider_precedence(tmp_path, monkeypatch, capsys):
+    import os
+
+    import freefall.config as config
+    from freefall.cli import _config_from_args, build_parser
+
+    user = tmp_path / "user.toml"
+    user.write_text('live_provider = "openai-realtime:gpt-realtime"\n', encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
+    for key in tuple(os.environ):
+        if key.startswith("FREEFALL_"):
+            monkeypatch.delenv(key)
+
+    project = tmp_path / "stardive.toml"
+    project.write_text('live_provider = "qwen:fixture"\n', encoding="utf-8")
+
+    parser = build_parser()
+
+    def selected(*args):
+        command = ["serve", "--provider", config.ARK_SEED, *args]
+        return _config_from_args(parser.parse_args(command)).live_provider
+
+    # The same file is trusted only when the user passes it explicitly.
+    explicit = ("--config", project.name)
+    assert selected() == "openai-realtime:gpt-realtime"
+    assert "ignoring live_provider" in capsys.readouterr().err
+    assert selected(*explicit) == "qwen:fixture"
+    assert "ignoring live_provider" not in capsys.readouterr().err
+
+    monkeypatch.setenv("FREEFALL_LIVE_PROVIDER", "fake:fixture")
+    assert selected() == "fake:fixture"
+    assert selected(*explicit) == "fake:fixture"
 
 
 def test_working_directory_config_cannot_reroute_keys_or_weaken_checks(monkeypatch, tmp_path, capsys):
@@ -359,7 +472,7 @@ def gemini_provider(request, monkeypatch):
 
 
 def gemini_reply(*chunks):
-    return sse([{"candidates": [{"content": {"parts": [{"text": text} for text in chunks]}}]}])
+    return sse([{"candidates": [{"content": {"parts": [{"text": text} for text in chunks]}, "finishReason": "STOP"}]}])
 
 
 @pytest.mark.parametrize("status", [200, 429, 502])
@@ -470,7 +583,7 @@ def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
         body = json.loads(request.content)
         if "thinkingConfig" in body["generationConfig"]:
             return httpx.Response(400, json={"error": {"message": "Request contains an invalid argument."}})
-        return sse([{"candidates": [{"content": {"parts": [{"text": "wait 1\n"}]}}]}])
+        return sse([{"candidates": [{"content": {"parts": [{"text": "wait 1\n"}]}, "finishReason": "STOP"}]}])
 
     seen = mock(handler)
     p = get_provider("gemini:gemini-3.5-flash-lite", cfg_with(monkeypatch, GEMINI_API_KEY="g"))

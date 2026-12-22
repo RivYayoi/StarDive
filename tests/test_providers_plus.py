@@ -215,6 +215,9 @@ def test_tool_call_lines_follow_the_declared_argument_order():
 def test_run_dry_run_with_vercel_against_the_fake_gateway(offline, server, monkeypatch, tmp_path, capsys):
     """CLI refuses third-party providers like vercel:* while VercelProvider remains in code."""
     vercel_cfg(monkeypatch, server)
+    # Only the temporary paths in this test's config should affect CLI validation.
+    monkeypatch.delenv("FREEFALL_DATA_DIR", raising=False)
+    monkeypatch.delenv("FREEFALL_RUNS_DIR", raising=False)
     conf = tmp_path / "c.toml"
     conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n')
     code = main(
@@ -235,6 +238,8 @@ def test_run_dry_run_with_vercel_against_the_fake_gateway(offline, server, monke
     assert code == 2
     assert "raixis:*" in err and KEY not in err
     assert server.requests == [] and offline == []
+    assert not (tmp_path / "tasks.sqlite").exists()
+    assert not list((tmp_path / "runs").glob("*.jsonl"))
 
 
 # ---------------------------------------------------------------- catalogs
@@ -356,7 +361,9 @@ def test_catalog_with_no_network_and_no_cache_is_a_plain_error(offline, monkeypa
 
 def test_models_command_lists_only_qualifying_models(offline, server, monkeypatch, tmp_path, capsys):
     """The third-party `stardive models` catalog CLI is retired in favor of Raixis-only login."""
-    catalog_cfg(monkeypatch, server, tmp_path)
+    cfg = catalog_cfg(monkeypatch, server, tmp_path)
+    monkeypatch.delenv("FREEFALL_DATA_DIR", raising=False)
+    monkeypatch.delenv("FREEFALL_RUNS_DIR", raising=False)
     conf = tmp_path / "c.toml"
     conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\n')
     assert main(["models", "--config", str(conf), "--provider", "openrouter", "--vision", "--tools"]) == 2
@@ -364,6 +371,8 @@ def test_models_command_lists_only_qualifying_models(offline, server, monkeypatc
     assert main(["models", "--config", str(conf), "--provider", "vercel", "--vision", "--tools", "--json"]) == 2
     assert "raixis:*" in capsys.readouterr().err
     assert server.requests == []
+    assert not catalog.cache_path(cfg, "openrouter").exists()
+    assert not catalog.cache_path(cfg, "vercel").exists()
 
 
 def test_committed_tested_list_is_valid():

@@ -28,11 +28,14 @@ class CutProvider(FakeProvider):
 
 def _run(script, *, cut=True):
     brain, _, backend, _ = _live(script, max_turns=2)
-    brain.provider = (CutProvider if cut else FakeProvider)(script=[script, 'done "ok"\n'])
-    logged = []
-    log = brain._log
-    brain._log = lambda kind, **kw: (logged.append((kind, kw)), log(kind, **kw))
-    asyncio.run(brain.run("click the button"))
+    try:
+        brain.provider = (CutProvider if cut else FakeProvider)(script=[script, 'done "ok"\n'])
+        logged = []
+        log = brain._log
+        brain._log = lambda kind, **kw: (logged.append((kind, kw)), log(kind, **kw))
+        asyncio.run(brain.run("click the button"))
+    finally:
+        brain.tasks.close()
     return brain, backend, logged
 
 

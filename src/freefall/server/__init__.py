@@ -7,6 +7,8 @@ user profile's ACLs, and every request must carry that token.
 """
 
 import asyncio
+import contextlib
+import errno
 import functools
 import hashlib
 import hmac
@@ -19,6 +21,7 @@ import stat
 import struct
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
@@ -296,41 +299,125 @@ class Hub:
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def _remove_windows_control(path: Path, ours: os.stat_result | None) -> None:
+    # A replacement listener can publish its own file while this one shuts down.
+    if ours is not None:
+        try:
+            current = path.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(current.st_mode) or not ours.st_ino or not os.path.samestat(ours, current):
+            return
+    path.unlink(missing_ok=True)
+
+
+async def _retire_control(writer, remove) -> None:
+    # Cancellation cannot stop a running os.replace. Retire only a successful
+    # publication, even if shutdown is requested again while it finishes.
+    if writer is not None:
+        while not writer.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait([writer])
+        if writer.cancelled() or writer.exception() is not None:
+            return
+    published = writer.result() if writer is not None else None
+    removal = asyncio.get_running_loop().run_in_executor(None, remove, published)
+    try:
+        await asyncio.shield(removal)
+    except asyncio.CancelledError:
+        # A cancelled caller cannot receive a late disk error.
+        removal.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+        raise
+
+
+@contextlib.contextmanager
+def _preserve_shutdown(error):
+    """Report cleanup failures normally, but keep the cancellation that began shutdown."""
+    try:
+        yield
+    except (asyncio.CancelledError, OSError, RuntimeError):
+        if not isinstance(error, asyncio.CancelledError):
+            raise
+
+
+async def _close_windows_control(listener, path, writer, error):
+    with _preserve_shutdown(error):
+        listener.close()
+        try:
+            if path is not None:
+                await _retire_control(writer, functools.partial(_remove_windows_control, path))
+        finally:
+            await listener.wait_closed()
+
+
 class _WindowsControl:
     """Loopback control server plus its endpoint file, removed on exit."""
 
-    def __init__(self, server, path):
+    def __init__(self, server, path, writer=None):
         self.server = server
         self.path = path
+        self.writer = writer
 
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, *exc):
-        self.path.unlink(missing_ok=True)
-        self.server.close()
-        await self.server.wait_closed()
+    async def __aexit__(self, exc_type, exc, tb):
+        await _close_windows_control(self.server, self.path, self.writer, exc)
         return False
 
 
-async def _start_windows_control(hub, path):
-    token = secrets.token_hex(32)
-    server = await asyncio.start_server(lambda r, w: hub.control(r, w, token=token), "127.0.0.1", 0, limit=256 << 10)
-    path = Path(path)
+def _write_windows_control(path: Path, payload: str) -> os.stat_result:
     tmp = None
     try:
         fd, name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
         tmp = Path(name)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"port": server.sockets[0].getsockname()[1], "token": token}))
+            fh.write(payload)
+        ours = tmp.lstat()
         os.replace(tmp, path)
+        return ours
     except BaseException:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
-        server.close()
-        await server.wait_closed()
         raise
-    return _WindowsControl(server, path)
+
+
+async def _start_windows_control(hub, path):
+    token = secrets.token_hex(32)
+    path = Path(path)
+    server = await asyncio.start_server(lambda r, w: hub.control(r, w, token=token), "127.0.0.1", 0, limit=256 << 10)
+    writer = None
+    try:
+        payload = json.dumps({"port": server.sockets[0].getsockname()[1], "token": token})
+        writer = asyncio.get_running_loop().run_in_executor(None, _write_windows_control, path, payload)
+        await asyncio.shield(writer)
+    except BaseException as error:
+        await _close_windows_control(server, path if writer is not None else None, writer, error)
+        raise
+    return _WindowsControl(server, path, writer)
+
+
+@contextlib.asynccontextmanager
+async def _serving_control(hub, control, port):
+    """Finish the optional record attempt before announcing readiness."""
+    writer = None
+    try:
+        async with control:
+            try:
+                publish = functools.partial(_write_active_control, port, owner_only=hub.owner_only)
+                writer = asyncio.get_running_loop().run_in_executor(None, publish)
+                await asyncio.shield(writer)
+            except BaseException as error:
+                # A failed start never enters the serving block that drains requests.
+                with _preserve_shutdown(error):
+                    await hub.cancel_control()
+                raise
+            yield
+    finally:
+        # The listener is closed even if an interrupted write is still in flight.
+        if writer is not None:
+            with _preserve_shutdown(sys.exception()):
+                await _retire_control(writer, functools.partial(_remove_active_control, port=port))
 
 
 class _ProbeFilter(logging.Filter):
@@ -378,10 +465,20 @@ def _remove_if_ours(path: Path, ours: os.stat_result) -> None:
         path.unlink(missing_ok=True)
 
 
-async def serve(host, port, cfg):
+async def serve(host, port, cfg, *, on_ready: Callable[[str, int], None] | None = None):
     hub = Hub(cfg, owner_token=take_owner_token())
-    path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
+    path = socket_path(port) if port else None
+    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()) as listener:
+        if not listener.sockets:
+            raise OSError(errno.EADDRNOTAVAIL, "no listening socket")
+        if path is None:
+            # A name can bind IPv4 and IPv6 on different ephemeral ports.
+            # Keep the advertised address and control record on one bound pair.
+            addresses = [sock.getsockname()[:2] for sock in listener.sockets]
+            address, port = addresses[0]
+            if any(other != port for _, other in addresses):
+                host = address
+            path = socket_path(port)
         ours = None
         try:
             if sys.platform == "win32":
@@ -395,14 +492,16 @@ async def serve(host, port, cfg):
                     ours = _socket_stat(path)
                     raise
                 ours = _socket_stat(path)
-            active_meta = _write_active_control(port, owner_only=hub.owner_only)
-            async with control:
+            async with _serving_control(hub, control, port):
                 try:
+                    if on_ready is not None:
+                        on_ready(host, port)
                     await asyncio.Future()
                 finally:
                     # Before the control server closes: it would wait for them.
-                    await hub.cancel_control()
+                    with _preserve_shutdown(sys.exception()):
+                        await hub.cancel_control()
         finally:
-            _remove_active_control(locals().get("active_meta"), port=port)
             if ours is not None:
-                _remove_if_ours(path, ours)
+                with _preserve_shutdown(sys.exception()):
+                    _remove_if_ours(path, ours)

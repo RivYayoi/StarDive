@@ -170,7 +170,13 @@ pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Linux backends (Linux only).
 pub fn main() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = match runner::args_from_env() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
     if runner::local_help(&args, "stardive-linux", "Linux", Some(MAX_WIDTH_USAGE)) {
         return 0;
     }
@@ -181,11 +187,9 @@ pub fn main() -> i32 {
             return 2;
         }
     };
-    if let Some(width) = max_width {
-        pixels::set_frame_width(width);
-    }
-    let a = match runner::parse_args(&args) {
-        Ok(a) => a,
+    let a = match runner::parse_cli(&args, "stardive-linux", "Linux", Some(MAX_WIDTH_USAGE)) {
+        Ok(Some(a)) => a,
+        Ok(None) => return 0,
         Err(e) => {
             eprintln!("{e}");
             if e.starts_with("usage:") || e.contains("\nusage:") {
@@ -194,6 +198,9 @@ pub fn main() -> i32 {
             return 2;
         }
     };
+    if let Some(width) = max_width {
+        pixels::set_frame_width(width);
+    }
     let print = |line: String| println!("{line}");
     // A run without --text or --stay only checks the connection: it builds no
     // screen backend at all (on Wayland that would open the screen-share dialog
@@ -238,22 +245,21 @@ mod linux {
     const REGISTER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
     const REGISTER_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
-    fn atspi_candidates(src: &mut atspi_dbus::DbusSource, probe: &ProcProbe) -> Vec<Candidate> {
-        src.app_names()
-            .into_iter()
-            .filter_map(|(pid, name)| {
-                let start_time = probe.start_time(pid)?;
-                let mut names = crate::proc::names(pid);
-                names.push(name);
-                Some(Candidate {
-                    binding: TargetBinding { pid, start_time },
-                    names,
-                })
-            })
-            .collect()
-    }
-
     pub fn build(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+        let atspi_candidates = |src: &mut atspi_dbus::DbusSource, probe: &ProcProbe| -> Vec<Candidate> {
+            target::registered_apps(src, private)
+                .into_iter()
+                .filter_map(|(pid, name)| {
+                    let start_time = probe.start_time(pid)?;
+                    let mut names = crate::proc::names(pid);
+                    names.push(name);
+                    Some(Candidate {
+                        binding: TargetBinding { pid, start_time },
+                        names,
+                    })
+                })
+                .collect()
+        };
         let server = display::detect(&|k| std::env::var(k).ok());
         if server == DisplayServer::Wayland {
             require_pipewire()?;
@@ -396,6 +402,16 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn a_width_before_help_stays_local() {
+        let (args, width) = take_max_width(s(&["--max-width", "1024", "--help"])).unwrap();
+        assert_eq!(width, Some(1024));
+        assert_eq!(
+            runner::parse_cli(&args, "stardive-linux", "Linux", Some(MAX_WIDTH_USAGE)),
+            Ok(None)
+        );
     }
 
     #[test]

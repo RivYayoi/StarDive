@@ -11,15 +11,17 @@ import sys
 
 # Bind to_thread directly so callers/tests that stub `mcp.asyncio` with a fake clock still work.
 from asyncio import to_thread as _to_thread
+from collections import Counter
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Settings
 from mcp.types import ImageContent, TextContent
 from starlette.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 from freefall import raixis_auth
 from freefall.config import Config, load_config
@@ -31,6 +33,8 @@ QUERY_TIMEOUT_S = 10.0
 # freefall_wait_task: how often it asks the brain, and the longest one call waits.
 WAIT_POLL_S = 0.5
 WAIT_MAX_S = 120.0
+# Concurrent SDK calls share the bridge, but not their wait budgets.
+_WAIT_UNTIL: ContextVar[float | None] = ContextVar("mcp_wait_until", default=None)
 
 
 def require_raixis_login() -> None:
@@ -123,12 +127,33 @@ class Bridge:
         self.local = None
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
-        # Task ids for every local session of this bridge. One is dropped
-        # whenever the app answers, so each new one would count from 1 again
+        self._waiters: Counter[Session] = Counter()
+        # Task ids for every local session of this bridge. An idle local
+        # session can be dropped when the app answers. Each would start at 1
         # and an old id could answer for a newer task. One counter, in this
         # process's own block of ids (as the Hub's, public #1039 and #1159),
         # also keeps ids apart across MCP server restarts.
         self.task_ids = functools.partial(next, itertools.count(_task_id_start()))
+
+    @asynccontextmanager
+    async def waiting_for(self, key):
+        # An app read can finish after the local planner exits but before
+        # this caller's next poll. Let other waiters finish independently.
+        local = self.local
+        if local is None or local.job is None or local._lookup_task(key) is None:
+            yield
+            return
+        self._waiters[local] += 1
+        try:
+            yield
+        finally:
+            self._waiters[local] -= 1
+            if not self._waiters[local]:
+                del self._waiters[local]
+
+    def _in_use(self, local):
+        # Includes startup, while run_task is still preparing the planner.
+        return local in self._waiters or local._capture_active()
 
     def _local_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -148,7 +173,8 @@ class Bridge:
         """(reader, writer, token) for the brain's loopback control port, or
         None when no brain is running (missing, stale or malformed endpoint)."""
         try:
-            endpoint = json.loads(Path(path).read_text(encoding="utf-8"))
+            text = await _to_thread(Path(path).read_text, encoding="utf-8")
+            endpoint = json.loads(text)
             port, token = int(endpoint["port"]), endpoint["token"]
             if not isinstance(token, str):
                 return None
@@ -174,6 +200,17 @@ class Bridge:
     async def call_from(self, op, **args):
         """Pair the answer with the responding session. Older hubs omit the
         identifier. A wait must never continue through a change of session."""
+        # Keep the local task's session identity for wait_task, including
+        # the poll just after the planner finishes.
+        local = self.local
+        job = local.job if local is not None else None
+        read = op in ("tasks", "task_status", "status")
+        in_use = read and local is not None and self._in_use(local)
+        if job is not None and (
+            (op == "tasks" and not job.done()) or (op == "task_status" and local._lookup_task(args["id"]) is not None)
+        ):
+            return local, await local.call(op, **args)
+
         explicit_port = os.getenv("FREEFALL_PORT")
         active = discover_active_control() if explicit_port is None else None
         ports: list[int] = [int(explicit_port)] if explicit_port is not None else [8765]
@@ -196,7 +233,10 @@ class Bridge:
                 request["token"] = token
             # Queries share one budget for sending and receiving. Actions may
             # wait for confirmation or run a whole batch of commands.
-            deadline = asyncio.timeout(QUERY_TIMEOUT_S if op in ("observe", "tasks", "task_status", "status") else None)
+            budget = QUERY_TIMEOUT_S if op in ("observe", "tasks", "task_status", "status") else None
+            if op == "task_status" and (until := _WAIT_UNTIL.get()) is not None:
+                budget = min(QUERY_TIMEOUT_S, until - asyncio.get_running_loop().time())
+            deadline = asyncio.timeout(budget)
             try:
                 async with deadline:
                     writer.write(json.dumps(request).encode() + b"\n")
@@ -221,7 +261,16 @@ class Bridge:
             if "error" in response:
                 raise ValueError(response["error"])
             if "value" in response:
-                await self.close()
+                # A successful read can retire only the same idle session and
+                # job it started with. A newer dry run may already be done.
+                if not read or (
+                    not in_use
+                    and local is not None
+                    and self.local is local
+                    and local.job is job
+                    and not self._in_use(local)
+                ):
+                    await self.close()
                 return ("app", response.get("session")), response["value"]
             if response.get("offline") is not True:
                 raise ValueError("invalid response from brain: missing result")
@@ -241,6 +290,20 @@ class Bridge:
                 self.local = Session(cfg, task_ids=self.task_ids)
             local = self.local
         return local, await local.call(op, **args)
+
+
+def _task_id(value: object) -> int:
+    # Validate before FastMCP turns True, 1.0 or "+1" into task 1.
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        digits = value.lstrip("0")
+        if 0 < len(digits) <= 19:
+            value = int(digits)
+    if type(value) is not int or not 0 < value < 2**63:
+        raise ValueError("expected a positive task id returned by freefall_run_task")
+    return value
+
+
+_TaskID = Annotated[int, BeforeValidator(_task_id)]
 
 
 def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
@@ -295,7 +358,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
 
     @m.tool()
-    async def freefall_task_status(id: int) -> dict:
+    async def freefall_task_status(id: _TaskID) -> dict:
         """Look up one task by the numeric task_id freefall_run_task returned, as `id`: its state,
         notes and outcome ("needs_input" when it ended on a question for the user,
         "completed", "stopped", or null while running). Treat the id as an opaque number. After a reconnect, a brain restart
@@ -306,7 +369,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("task_status", id=id)
 
     @m.tool()
-    async def freefall_wait_task(id: int, timeout_s: float = 30.0) -> dict:
+    async def freefall_wait_task(id: _TaskID, timeout_s: float = 30.0) -> dict:
         """Wait until the task `id` from freefall_run_task ends, then return its status, as
         freefall_task_status does, plus `timed_out`. It checks about every half second for
         `timeout_s` seconds (1 to 120, default 30). If the task ends by the last check, which can
@@ -318,6 +381,12 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         await _check_raixis_login()
         if not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s):
             raise ValueError("timeout_s must be a number of seconds, 1 to 120")
+        if isinstance(bridge, Bridge):
+            async with bridge.waiting_for(id):
+                return await poll_task(id, timeout_s)
+        return await poll_task(id, timeout_s)
+
+    async def poll_task(id: int, timeout_s: float) -> dict:
         deadline = asyncio.get_running_loop().time() + min(max(float(timeout_s), 1.0), WAIT_MAX_S)
         call_from = getattr(bridge, "call_from", None)
         pinned = None
@@ -325,7 +394,12 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             if call_from is None:  # a Session handed in directly: one backend
                 status = await bridge.call("task_status", id=id)
             else:
-                backend, status = await call_from("task_status", id=id)
+                # Keep the last poll, but do not give its I/O a fresh query timeout.
+                token = _WAIT_UNTIL.set(deadline + WAIT_POLL_S)
+                try:
+                    backend, status = await call_from("task_status", id=id)
+                finally:
+                    _WAIT_UNTIL.reset(token)
                 if pinned is None:
                     pinned = backend
                 elif backend != pinned:
@@ -367,7 +441,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_tasks() -> list[dict]:
-        """List this session's active, queued, done and stopped tasks. Each has `outcome`:
+        """List this session's active, queued, done and stopped tasks. While a local dry run is
+        active, list its session even if the app connects. Each has `outcome`:
         "needs_input" (done on a question for the user: bring it back to them), "completed",
         "stopped", or null while active or queued."""
         await _check_raixis_login()

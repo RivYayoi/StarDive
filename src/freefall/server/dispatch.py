@@ -46,10 +46,12 @@ def input_diagnostics(observed: object) -> dict:
     if not isinstance(observed, dict):
         return {}
     result = {}
-    for key, maximum in (("front", 1), ("posted", 4096)):
+    for key, maximum in (("front", 1), ("posted", 4096), ("row_verified", 1), ("window_main", 1)):
         raw = observed.get(key)
         if isinstance(raw, str) and 1 <= len(raw) <= 4 and raw.isascii() and raw.isdecimal() and int(raw) <= maximum:
             result[key] = int(raw)
+    if observed.get("menu_state") in ("enabled", "disabled", "unknown"):
+        result["menu_state"] = observed["menu_state"]
     action = observed.get("ax_action")
     if action in ("AXOpenFinderItem", "AXOpen", "AXPressMenu"):
         result["ax_action"] = action
@@ -74,6 +76,7 @@ def input_diagnostics(observed: object) -> dict:
         "menu_command_mismatch",
         "menu_modifiers_unknown",
         "menu_disabled",
+        "menu_read_failed",
         "menu_no_press",
         "menu_changed",
         "row_changed",
@@ -172,21 +175,38 @@ def crop_png(frame, a):
 READS_ITS_FRAME = frozenset({"inspect"})
 
 
+_COPY_MAPPING = ("display", "scale", "region")
+
+
+def _copy_view_changed(frame, latest):
+    return (
+        latest is None
+        or (frame.width, frame.height) != (latest.width, latest.height)
+        or any(frame.meta.get(k) != latest.meta.get(k) for k in _COPY_MAPPING)
+    )
+
+
 def stale(cmd, frame, latest, now):
+    if cmd.verb == "copy":
+        # The PNG comes from this turn's frame. A failed copy must still
+        # interrupt the turn before a paste can use the previous clipboard.
+        return _copy_view_changed(frame, latest)
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
     if cmd.verb in READS_ITS_FRAME:
         return False  # posts no input; its zoom comes from the turn's own frame (public #938)
     point = target(cmd, frame)
-    if not point or latest is frame or now - frame.t <= 1.5:
+    if not point or latest is frame:
         return False
-    if (frame.width, frame.height, frame.meta.get("display")) != (
-        latest.width,
-        latest.height,
-        latest.meta.get("display"),
-    ):
+    if latest is None:
         return True
-    if frame.jpeg == latest.jpeg:
+    # Clients map coordinates using the original frame. Even an identical
+    # JPEG can now cover a different part of the desktop after a window moves.
+    if (frame.width, frame.height) != (latest.width, latest.height):
+        return True
+    if any(frame.meta.get(k) != latest.meta.get(k) for k in ("display", "scale", "region")):
+        return True
+    if now - frame.t <= 1.5 or frame.jpeg == latest.jpeg:
         return False
     x, y = point["x"], point["y"]
     u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
@@ -610,6 +630,32 @@ class WireSink(Executor):
         self.only_replies = True
         self.caption_points = None
         self.caption_click = None
+        self.instant_mapping = None
+
+    @staticmethod
+    def pointer_mapping(frame):
+        # The JPEG can precede its display or crop. Snapshot the inputs to
+        # pointer_in_frame, since media.frame.meta updates the frame in place.
+        region = frame.meta.get("region")
+        crop = tuple(region) if isinstance(region, list) else None
+        return frame.width, frame.height, frame.meta.get("display"), crop
+
+    def sync_held(self) -> None:
+        """Mirror client.state for planning and cleanup. The gate reads the original report."""
+        self.held.keys.clear()
+        self.held.button = None
+        names = self.s.state.get("held")
+        if not isinstance(names, list):
+            return
+        for name in names:
+            if not isinstance(name, str):
+                continue
+            if name in ("mouse_left", "mouse_right", "mouse_middle"):
+                # HeldState tracks one button. Keep the first still down.
+                if self.held.button is None:
+                    self.held.button = name.removeprefix("mouse_")
+            elif key := normalize_key(name):
+                self.held.keys.append(key)
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -632,6 +678,9 @@ class WireSink(Executor):
             # since: after a click, key or typed text (even one that failed)
             # the old scroll is no longer what the user is looking at.
             s.last_scroll = None
+        # A Guide reply may have become stale while the model was writing it.
+        if s.mode == "guide" and not linked and s.frame_hold(frame) is not None:
+            return ExecResult(cmd, error=s.held_message())
         if cmd.verb == "say" and not linked:
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb == "task":
@@ -651,18 +700,18 @@ class WireSink(Executor):
         approved = approval is not None and approval[0] == s.cmd_id
         if approved:
             s.desktop_approval = None
-        if stale(cmd, frame, s.ring.newest(), s.clock.now()):
-            if approved:
-                return _expired_approval(s, cmd, "point")
-            return ExecResult(cmd, error="stale_target")
-        if getattr(s, "desktop", None) and not self.stopping():
-            if cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in {"point_at", "el_point"}:
-                shown = await s.desktop.show(s, cmd, frame)
-                return ExecResult(cmd, posted_t=s.clock.now(), error=None if shown else "drawing unavailable")
-            # Never send typed content, field values or raw command strings to the history.
-            s.desktop.send(
-                "step", cmd_id=s.cmd_id, verb=cmd.verb, point=target(cmd, frame), surface=s.desktop.surface(s, frame)
-            )
+        desktop = getattr(s, "desktop", None)
+        if (
+            desktop
+            and not self.stopping()
+            and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in {"point_at", "el_point"})
+        ):
+            if stale(cmd, frame, s.ring.newest(), s.clock.now()):
+                if approved:
+                    return _expired_approval(s, cmd, "point")
+                return ExecResult(cmd, error="stale_target")
+            shown = await desktop.show(s, cmd, frame)
+            return ExecResult(cmd, posted_t=s.clock.now(), error=None if shown else "drawing unavailable")
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
@@ -679,7 +728,10 @@ class WireSink(Executor):
             item["open_folder"] = {"table": directory.token, "n": 1}
         if point := target(cmd, frame):
             item["target"] = point
+        copy_mapping = None
         if cmd.verb == "copy":
+            # Metadata can arrive after the JPEG. Keep the fields we already know.
+            copy_mapping = {k: frame.meta[k] for k in _COPY_MAPPING if k in frame.meta}
             # The picture is cut from the frame the model looked at, so it is
             # exactly what it asked for and nothing the client did not send.
             image = crop_png(frame, cmd.args)
@@ -705,6 +757,7 @@ class WireSink(Executor):
                 typed_table = _type_source(cmd, retry[2])
             if typed_table is None:
                 typed_table = _type_source(cmd, s.elements.for_frame(frame.width, frame.height))
+        mapping_pending = cmd.verb in COORD_VERBS and not frame.meta.get("meta_received")
         decided = s.clock.now()
         await s.label("Working")
         live = getattr(s, "live", None)
@@ -728,8 +781,17 @@ class WireSink(Executor):
             if _approved_frame(frame, s.ring.newest(), s.clock.now()) is None:
                 return ExecResult(cmd, error="stale_target")
         action = self.live_action if cmd.verb != "release" and not self.releasing() else None
-        if action and not await action.check_target(cmd):
-            return ExecResult(cmd, error="stale_target")
+        check_approval = approved and not action and cmd.verb in ("click", "type", "press")
+        if action:
+            # A confirmed Seed action waits for its own metadata and checks every
+            # intervening frame. Do not give it a second, shorter deadline.
+            if not await action.check_target(cmd):
+                return ExecResult(cmd, error="stale_target")
+            outdated = stale(cmd, frame, s.ring.newest(), s.clock.now())
+        else:
+            # A Windows prompt can outlive the original mapping. The full-frame
+            # check below validates the approved view against the latest image.
+            outdated = not check_approval and await self._stale_target(cmd, frame)
         if action and cmd.verb == "type" and action.after_click:
             item["after_click"] = action.after_click
         if action and "target" in item:
@@ -761,6 +823,12 @@ class WireSink(Executor):
                 return ExecResult(cmd, error="display_answer_changed")
             frame = fresh
             item["seq"] = item["frame_seq"] = fresh.seq
+        if outdated and approved:
+            return _expired_approval(s, cmd, "point")
+        if mapping_pending and frame.meta.get("meta_received"):
+            # The source mapping can arrive during the label even without a newer JPEG.
+            # A new frame validates the old one, but never supplies its target.
+            item["target"] = target(cmd, frame)
         if (
             self.display_versions
             and cmd.verb in MUTATING
@@ -850,7 +918,8 @@ class WireSink(Executor):
                 ):
                     item["open_folder"] = dict(table=latest.table, n=current.row_id(latest))
                 trace_guard("passed")
-        if approved and not action and cmd.verb in ("click", "type", "press"):
+        mapping_available = True
+        if check_approval:
             # A click refers to the model's source image. Keys refer to the
             # focused view at approval, which may already contain typed text.
             reference = frame if cmd.verb == "click" else approval[1]
@@ -858,14 +927,23 @@ class WireSink(Executor):
             if cause := _approval_mismatch(reference, latest, s.clock.now()):
                 return _expired_approval(s, cmd, cause)
             item["seq"] = item["frame_seq"] = latest.seq
+        elif copy_mapping is not None and (
+            any(frame.meta.get(k) != v for k, v in copy_mapping.items()) or _copy_view_changed(frame, s.ring.newest())
+        ):
+            # A new frame or its metadata can arrive while the working label is sent.
+            return ExecResult(cmd, error="stale_target")
         elif (
             not action
             and _windows_desktop(s)
             and cmd.verb in MUTATING
             and cmd.verb != "open"
             and cmd.verb not in ELEMENT_REF_VERBS
-            and not _refresh_windows_mapping(s, frame, item)
         ):
+            mapping_available = _refresh_windows_mapping(s, frame, item)
+        # A discarded Windows mapping has its own refusal and recovery hint.
+        if outdated and mapping_available:
+            return ExecResult(cmd, error="stale_target")
+        if not mapping_available:
             s.desktop.send("input_refused", reason="no_frame_mapping")
             return ExecResult(cmd, error="no_frame_mapping")
         if self.strategy_guard is not None:
@@ -876,7 +954,26 @@ class WireSink(Executor):
             if not self.strategy_guard():
                 return ExecResult(cmd, error="stale_target")
             item["single_window"] = True
+        if self.instant_mapping is not None and cmd.verb in COORD_VERBS:
+            # A task update, confirmation or label can yield to a new mapping.
+            latest = s.ring.newest()
+            if latest is None or any(self.pointer_mapping(f) != self.instant_mapping for f in (frame, latest)):
+                if approved:
+                    return _expired_approval(s, cmd, "geometry")
+                return ExecResult(cmd, error="stale_target")
         s.sent_cmd_id = s.cmd_id
+        if desktop:
+            # Record only dispatched steps, with the checked target and no typed content.
+            step_frame = frame
+            if item["frame_seq"] != frame.seq:
+                step_frame = action.verified_through if action else s.ring.newest()
+            desktop.send(
+                "step",
+                cmd_id=item["cmd_id"],
+                verb=cmd.verb,
+                point=item.get("target"),
+                surface=desktop.surface(s, step_frame),
+            )
         if action:
             sent_at = s.clock.now()
             serial = s.serial
@@ -967,6 +1064,17 @@ class WireSink(Executor):
             await s.emit("say", text=cmd.args["text"])
         observed = reply.get("observed")
         if (
+            _windows_desktop(s)
+            and cmd.verb == "open"
+            and not (
+                isinstance(observed, dict)
+                and observed.get("via") == "windows-app"
+                and observed.get("open") == "app"
+                and observed.get("opened_app") == cmd.args["text"]
+            )
+        ):
+            return ExecResult(cmd, error="focus_unverified")
+        if (
             goal
             and selecting
             and isinstance(observed, dict)
@@ -983,6 +1091,7 @@ class WireSink(Executor):
                     "ax-press": "uia",
                     "ax-focus": "uia",
                     "ax-value": "uia",
+                    "windows-app": "native_open",
                 }.get(via)
                 if isinstance(via, str)
                 else None
@@ -1053,6 +1162,21 @@ class WireSink(Executor):
                 posted_client_t=result.posted_client_t,
             )
         return result
+
+    async def _stale_target(self, cmd, frame):
+        if cmd.verb not in COORD_VERBS or cmd.verb in READS_ITS_FRAME:
+            return False
+        s = self.s
+        latest = s.ring.newest()
+        if latest is None:
+            return True
+        # Older clients may send only JPEGs. If just one mapping is
+        # missing, give its metadata a chance to catch up.
+        if frame.meta.get("meta_received") != latest.meta.get("meta_received"):
+            pending = latest if frame.meta.get("meta_received") else frame
+            if not await s.wait_for_frame_meta(pending) or s.ring.newest() is not latest:
+                return True
+        return stale(cmd, frame, latest, s.clock.now())
 
 
 # Client refusals the planner can work around. Nothing was posted for any of
@@ -1127,6 +1251,7 @@ def _click_then_observe(task: str) -> bool:
 
 
 class SessionBrain(Brain):
+    user_instant = False
     recording: Recording | None = None
     _observe_seq: int | None = None
     _readback_turns = 0
@@ -1340,7 +1465,7 @@ class SessionBrain(Brain):
                 self._not_run(cmd)
                 return
         if not s.local:
-            self.executor.held.keys = list(s.state.get("held", []))
+            self.executor.sync_held()
         s.serial += 1
         s.cmd_id = f"c_{s.serial:012d}"
         # Where the line will act, so the overlay can fly there while the gate
@@ -1355,9 +1480,15 @@ class SessionBrain(Brain):
             await s.emit("computer.safety.started", cmd_id=cmd_id, target=preview, frame_seq=frame.seq)
         else:
             await s.emit("computer.safety.started", cmd_id=cmd_id)
+        one_shot = self.user_instant and not self._releasing
         try:
             with self._line_receipts():
                 await super()._dispatch(cmd, timing, frame, assessment, plan)
+            # Report the refusal now. Keep the next request off this frame even if reporting stalls.
+            if one_shot and timing.extra.get("error") == "stale_target" and s.fresh_after is None:
+                latest = s.ring.newest()
+                if latest is None or latest.seq <= frame.seq:
+                    s.fresh_after = s.clock.now()
         finally:
             if preview and s.sent_cmd_id != cmd_id:
                 # It showed where it would act but never went out (blocked,
@@ -1408,6 +1539,14 @@ class SessionBrain(Brain):
             self.interrupt("display choice required")
             self.killswitch.trigger("read_only_display")
             return
+        if error and self.cfg.guide and s.sent_cmd_id != cmd_id and s.frame_hold(frame) is not None:
+            # This reply never left the brain. A capture hold is not an
+            # optional drawing failure that can complete a Guide turn.
+            if cmd.verb in ("say", "answer", "el_answer") and self.said and self.said[-1] == cmd.args.get("text"):
+                self.said.pop()
+            reason = s.held_message() if s.frames_held else "the screen paused before the reply could be delivered"
+            self.killswitch.trigger(reason)
+            return
         if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
             # A drawing the client could not show (over a password field, too
             # many on screen, drawing paused), or an inspect the client failed:
@@ -1447,7 +1586,7 @@ class SessionBrain(Brain):
                         "screen and plan only what is missing. Do not repeat earlier accepted actions."
                     )
             elif error == "stale_target":
-                if self.executor.live_action:
+                if self.executor.live_action or one_shot:
                     return
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
@@ -1659,18 +1798,26 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
-    async def raw(self, lines):
+    async def raw(self, lines, *, frame=None):
         self._bound_field = None
-        frame = self.ring.newest()
+        if frame is None:
+            frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
-        # Seed has already mapped view pixels into source pixels. No element
-        # IDs to parse. Only a real click or drop needs a table for the gate.
-        direct = self.executor.live_action is not None
+
+        def parse(table=None):
+            return [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
+
+        # A batch of spoken text has no element references or input targets.
+        # Keep the initial table and each per-line refresh for mixed batches.
         table = None
-        if self.elements and not direct:
+        commands = parse()
+        spoken = all(isinstance(cmd, Command) and cmd.verb == "say" for cmd in commands)
+        direct = self.executor.live_action is not None
+        if self.elements and not direct and not spoken:
             table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
-        commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
+            if table is not None:
+                commands = parse(table)
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
         self.task = "Direct commands"
@@ -1679,7 +1826,10 @@ class SessionBrain(Brain):
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
-                    if (
+                    if self.elements and spoken and not direct:
+                        # Let a queued Stop run before the next line is announced.
+                        await asyncio.sleep(0)
+                    elif (
                         self.elements
                         and not self.gate.direct
                         and (

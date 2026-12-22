@@ -233,10 +233,13 @@ def test_brain_exits_when_the_app_closes_its_stdin(monkeypatch):
     monkeypatch.setattr(os, "kill", lambda pid, sig: fired.set() if sig == signal.SIGTERM else None)
     monkeypatch.setattr("freefall.cli.hard_stop_after", lambda seconds: None)  # it would end pytest
     r, w = os.pipe()
-    exit_with_app(os.fdopen(r, "rb"))
-    assert not fired.wait(0.2)  # the app is still there
-    os.close(w)  # the app went away
-    assert fired.wait(2)
+    with os.fdopen(r, "rb") as reader:
+        try:
+            exit_with_app(reader)
+            assert not fired.wait(0.2)  # the app is still there
+        finally:
+            os.close(w)  # the app went away
+        assert fired.wait(2)
 
 
 def test_serve_parser_accepts_provider_flags():
@@ -245,8 +248,8 @@ def test_serve_parser_accepts_provider_flags():
 
 
 def test_serve_treats_off_and_none_pointer_as_disabled(monkeypatch, capsys):
-    async def fake_serve(*args, **kwargs):
-        return None
+    async def fake_serve(host, port, cfg, *, on_ready):
+        on_ready(host, port)
 
     monkeypatch.setattr("freefall.server.serve", fake_serve)
     for value in ("off", "none"):
@@ -382,7 +385,9 @@ def test_serve_explains_a_busy_port_on_any_platform(monkeypatch, capsys):
 
     monkeypatch.setattr(server, "serve", busy)
     assert main(["serve", "--self-test", "--port", "8799", "--provider", "fake:demo"]) == 2
-    assert "port 8799 is already in use" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert "port 8799 is already in use" in captured.err
+    assert "brain listening" not in captured.out
 
 
 def test_cli_refuses_live_with_scripted_model(capsys):

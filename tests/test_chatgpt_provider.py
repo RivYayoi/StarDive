@@ -22,6 +22,7 @@ from websockets.asyncio.server import unix_serve
 
 from freefall.cli import _key_vendor, chatgpt_plan_check
 from freefall.config import Config
+from freefall.platforms import resolve_platform
 from freefall.providers import chatgpt, get_provider
 from freefall.providers.base import Message, ProviderError
 from freefall.server import Hub
@@ -173,6 +174,31 @@ def test_a_cloned_repo_config_cannot_choose_the_codex_binary(tmp_path, monkeypat
     assert cfg.codex_bin == "" and cfg.codex_effort == "medium"  # harmless settings still apply
     assert "codex_bin" in capsys.readouterr().err
     assert config.load_config(tmp_path / "repo/stardive.toml").codex_bin == str(planted)  # explicit --config
+
+
+@posix_only
+@pytest.mark.parametrize("usual", [True, False])
+def test_codex_stops_resolving_path_after_the_first_trusted_match(monkeypatch, tmp_path, usual):
+    home = tmp_path / "home"
+    installed = make_exe(home / ".local/bin/codex" if usual else tmp_path / "tools/codex")
+    unused = str(tmp_path / "unused")
+    fallback = make_exe(Path(unused) / "codex")
+    resolved = []
+    realpath = os.path.realpath
+
+    def record(path, *args, **kwargs):
+        if path == unused:
+            resolved.append(path)
+        return realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", record)
+    env = {"PATH": unused if usual else os.pathsep.join([str(installed.parent), unused])}
+    assert chatgpt.find_codex(env=env, home=home) == str(installed)
+    assert not resolved
+    # A new request must check again if the first choice disappeared.
+    installed.unlink()
+    assert chatgpt.find_codex(env=env, home=home) == str(fallback)
+    assert resolved
 
 
 @posix_only
@@ -532,6 +558,31 @@ def test_tool_call_lines_stream_out_and_codex_gets_an_answer():
     assert not any(m.get("method") == "turn/interrupt" for m in t.sent)  # completed turns are not interrupted
 
 
+def test_the_tool_description_names_the_computer_it_plans_for():
+    """The Codex tool description uses the same platform policy as the planner
+    prompt (`resolve_platform`). On Windows and Linux the prompt writes ctrl+t,
+    so the tool example must not say cmd+t (the Windows/Super key there) or
+    name a Mac. With no platform, both take the brain's own OS; thread/start
+    sends that description."""
+    mac = chatgpt.tool_description("macos")
+    assert "on the user's Mac" in mac and "press cmd+t" in mac
+    for platform, where in (("windows", "Windows PC"), ("linux", "Linux computer")):
+        spec = chatgpt.tool_spec(platform)
+        text = spec["description"]
+        assert spec["name"] == chatgpt.TOOL_NAME
+        assert spec["inputSchema"] == chatgpt.TOOL_SPEC["inputSchema"]
+        assert f"on the user's {where}" in text and "press ctrl+t" in text
+        assert "Mac" not in text and "cmd+t" not in text
+    here = resolve_platform(None)
+    assert chatgpt.tool_description() == chatgpt.tool_description(here)
+    assert chatgpt.TOOL_DESCRIPTION == chatgpt.tool_description(here)
+    assert chatgpt.TOOL_SPEC == chatgpt.tool_spec(here)
+    assert ("press ctrl+t" in chatgpt.TOOL_DESCRIPTION) == (here != "macos")
+    provider = chatgpt.ChatGPTProvider()
+    assert provider._thread_params("SYSTEM")["dynamicTools"] == [chatgpt.tool_spec()]
+    assert provider._thread_params("SYSTEM")["dynamicTools"][0]["description"] == chatgpt.tool_description(here)
+
+
 def test_a_cancelled_request_is_cancelled_at_every_loop_step():
     """CodexClient.request (thread/start, turn/start) cancelled at each loop
     step around Codex's immediate reply: a cancel the task accepted always
@@ -630,7 +681,8 @@ def test_any_other_tool_stops_the_step_and_interrupts_codex(item):
         await asyncio.sleep(0.05)  # let the fire-and-forget interrupt go out
 
     _, t = run_memory(turn, consume)
-    assert {"method": "turn/interrupt", "id": t.sent[-1]["id"], "params": {"threadId": "T", "turnId": "U"}} in t.sent
+    interrupts = [m["params"] for m in t.sent if m.get("method") == "turn/interrupt"]
+    assert interrupts == [{"threadId": "T", "turnId": "U"}]
 
 
 def test_approval_requests_are_cancelled():

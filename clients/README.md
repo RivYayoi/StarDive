@@ -9,7 +9,7 @@ make check-windows      # type-check the real Windows backends from any OS (need
 make test-linux         # Linux crate only
 make check-linux        # type-check the Linux backends for x86_64 Linux from any OS (rustup target)
 make e2e-linux          # Linux only: real backends against Xvfb, at-spi2-core and GTK windows
-make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (never published)
+make appimage-linux     # Linux x86_64 or aarch64, native AppImage with the bundled brain
 make build-clients      # release binaries
 ```
 
@@ -56,8 +56,8 @@ The client does not fall back to global keystrokes. Other supported operations
 on the field, such as pressing or focusing it, remain available.
 
 ```
-stardive-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
-               [--max-width N] [--stay SECONDS]
+stardive-linux [--brain URL] [--text TEXT | --stay SECONDS]
+               [--mode dry-run|background|guide] [--private NAME|pid:N] [--max-width N]
 ```
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
@@ -68,9 +68,10 @@ screenshot on a small GPU or the CPU; `--max-width 1280` sends 960 px on a
 model server on this computer up to 300 s per read, and a timeout with one
 names this flag.
 
-`--stay` holds the session open with no task of its own so an MCP driver
-(`freefall_observe`/`freefall_act`) can use it; see the Windows client's
-README for details — both binaries share the runner.
+`--stay SECONDS` keeps the session open for an MCP driver
+(`freefall_observe`/`freefall_act`). A positive duration starts screen
+capture even in dry-run, unless you use `--fake`. See the Windows
+client's README for details. Both binaries share the runner.
 
 | Part | X11 | Wayland |
 |---|---|---|
@@ -121,6 +122,23 @@ What has run where:
 - Wayland Private mode: the portal does not say which process owns the
   window the user picked, so the binding is the user's pick in the dialog.
 
+### Building a Linux AppImage
+
+Run `make appimage-linux` on a Linux x86_64 or ARM64 (`aarch64`) host
+with a native Rust toolchain. Use the version in [CONTRIBUTING.md](../CONTRIBUTING.md).
+On Ubuntu, install `build-essential pkg-config libpipewire-0.3-dev clang curl file`.
+The release workflow and Linux installer still target x86_64.
+
+To try the local build, first make sure no other brain is listening on port 8765.
+This example uses the offline demo model and a simulated screen.
+
+```sh
+make appimage-linux
+image=".scratch/appimage/StarDive-$(uname -m).AppImage"
+FREEFALL_PROVIDER=fake:demo FREEFALL_DECIDER=local FREEFALL_STT=off \
+  "$image" --appimage-extract-and-run --fake --mode dry-run --text hi
+```
+
 The AppImage script remaps build paths in the binary (`--remap-path-prefix`),
 drops pip's `direct_url.json`, and fails if the home or repo path appears in
 the client, the brain or its metadata.
@@ -135,17 +153,23 @@ the screen, text or audio to, from its `session.created`; a job an older brain
 does not report is printed as "an unknown service". `StarDive.AppImage brain`
 and `stardive-brain.cmd` run by hand do not add the flag.
 
-Consent before the first frame: a run without `--text` connects, prints
-"connected, no screen sent" and exits. It sends no frame, and the client
-builds no screen or input backend for it (on Wayland no screen-share dialog).
-A real run with `--text` names those hosted services, and the brain itself
-when `--brain` is on another machine, then waits for Enter before its first
-frame (`--yes` accepts without asking; no terminal and no `--yes` sends no
-frame). What is shared and how to stop is printed after the yes. The yes is
-kept per recipient in `~/.stardive/client-consent.json`
+For a connection check, omit both `--text` and `--stay`. The client prints
+"connected, no screen sent" and exits without opening a capture backend.
+`--stay 0` has the same effect as omitting `--stay`.
+
+With `--text` or a positive `--stay` duration, a real run names the hosted
+services and any remote brain before sending the first frame. On Wayland,
+the screen or window picker and the stop shortcut dialog can appear before
+the terminal prompt. Remembering the recipients does not save a screen or
+window selection.
+
+The client asks you to press Enter unless you already accepted these
+recipients or passed `--yes`. If it needs to ask and has no terminal, it
+sends no frame. After acceptance it prints what is shared and how to stop.
+Acceptance is kept per recipient in `~/.stardive/client-consent.json`
 (`%USERPROFILE%\.stardive` on Windows), and a run that names a service not
-accepted yet asks again, as the Mac app's disclosure does. `--fake` runs send
-the fixture frame and do not ask.
+accepted yet asks again, as the Mac app's disclosure does. `--fake` uses
+synthetic frames and skips the prompt.
 
 Owner proof: a launcher that starts the brain (AppRun, `stardive.cmd`, the
 Windows client's own start) gives it a fresh 32-byte token in

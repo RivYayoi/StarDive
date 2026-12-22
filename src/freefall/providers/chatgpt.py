@@ -37,46 +37,70 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import json
 import os
 import re
 import subprocess
 from collections import deque
 from glob import glob
+from itertools import chain
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Sequence
+from typing import Any, AsyncIterator, Callable, Iterator, Sequence
 
 from .. import __version__
+from ..platforms import resolve_platform
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec, label_views
 
 TOOL_NAME = "freefall_commands"
 MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
 
-TOOL_DESCRIPTION = (
-    "Hand StarDive the next command lines to run on the user's Mac. Each string is one command in the "
-    'StarDive grammar from your instructions (for example: press cmd+t, click 412 230, type "hello", '
-    'done "summary"). StarDive checks every line with its safety gate before anything happens.'
-)
-TOOL_SPEC: dict[str, Any] = {
-    "type": "function",
-    "name": TOOL_NAME,
-    "description": TOOL_DESCRIPTION,
-    "inputSchema": {
-        "type": "object",
-        "properties": {
-            "lines": {
-                "type": "array",
-                "items": {"type": "string"},
-                "minItems": 1,
-                "maxItems": MAX_LINES_PER_CALL,
-                "description": "Command lines, in order, one command per string.",
-            }
+# The computer the Codex model plans for, as the tool description names it.
+# The example key chord is the one the planner prompt writes on that OS: cmd on
+# macOS; ctrl on Windows and Linux, where cmd is the Windows/Super key.
+_TOOL_PLACES = {"macos": ("Mac", "cmd+t"), "windows": ("Windows PC", "ctrl+t"), "linux": ("Linux computer", "ctrl+t")}
+
+
+def tool_description(platform: str | None = None) -> str:
+    """The `freefall_commands` description for `platform`.
+
+    None takes the same default as the planner prompt (`resolve_platform`),
+    so the tool example and the prompt shortcuts always name one keyboard.
+    """
+    where, chord = _TOOL_PLACES[resolve_platform(platform)]
+    return (
+        f"Hand StarDive the next command lines to run on the user's {where}. Each string is one command in the "
+        f'StarDive grammar from your instructions (for example: press {chord}, click 412 230, type "hello", '
+        'done "summary"). StarDive checks every line with its safety gate before anything happens.'
+    )
+
+
+def tool_spec(platform: str | None = None) -> dict[str, Any]:
+    """The one tool Codex gets for a turn, described for `platform` (None: this computer)."""
+    return {
+        "type": "function",
+        "name": TOOL_NAME,
+        "description": tool_description(platform),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "lines": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": MAX_LINES_PER_CALL,
+                    "description": "Command lines, in order, one command per string.",
+                }
+            },
+            "required": ["lines"],
+            "additionalProperties": False,
         },
-        "required": ["lines"],
-        "additionalProperties": False,
-    },
-}
+    }
+
+
+TOOL_DESCRIPTION = tool_description()
+TOOL_SPEC: dict[str, Any] = tool_spec()
 
 TOOL_PREAMBLE = (
     "You are running inside StarDive through the Codex CLI. You have exactly one tool, "
@@ -225,18 +249,16 @@ def trusted_executable(path: str | Path) -> str | None:
     return None
 
 
-def _path_dirs(env: dict[str, str]) -> list[str]:
+def _path_dirs(env: dict[str, str]) -> Iterator[str]:
     """PATH folders that may be searched: absolute only, never empty, relative or the current folder."""
     try:
         cwd = os.path.realpath(os.getcwd())
     except OSError:
         cwd = None
-    out = []
     for entry in env.get("PATH", "").split(os.pathsep):
         if not entry or not os.path.isabs(entry) or os.path.realpath(entry) == cwd:
             continue
-        out.append(entry)
-    return out
+        yield entry
 
 
 def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
@@ -256,7 +278,8 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
         p = os.path.expanduser(explicit)
         return trusted_executable(p) if os.path.isabs(p) else None
     seen: set[str] = set()
-    for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
+    # Resolve fallback paths only until a trusted executable is found.
+    for folder in chain(_candidate_dirs(home or Path.home()), _path_dirs(env)):
         if folder in seen or not _safe_owner(Path(folder)):
             continue
         seen.add(folder)
@@ -795,7 +818,7 @@ class ChatGPTProvider:
             "sandbox": "read-only",
             "approvalPolicy": "never",
             "ephemeral": True,
-            "dynamicTools": [TOOL_SPEC],
+            "dynamicTools": [tool_spec()],
             "config": {"web_search": "disabled"},
             "serviceName": "stardive",
         }
@@ -937,17 +960,28 @@ class ChatGPTProvider:
             raise ProviderError(f"the Codex turn took longer than {self.turn_timeout_s:.0f} s") from exc
         finally:
             client.unsubscribe(thread_id)
-            if (turn_id or cancelled_start) and not finished and not client.closed:
-                # Stopped (Esc twice, a new utterance, an error): stop Codex too.
+            if not client.closed:
                 # Fire and forget, so cancellation is never held up.
                 try:
-                    task = asyncio.ensure_future(
-                        client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5)
-                    )
+                    # An empty ID interrupts startup. None means there is no turn to interrupt.
+                    running = turn_id if (turn_id or cancelled_start) and not finished else None
+                    task = asyncio.ensure_future(self._let_go(client, thread_id, running))
                     task.add_done_callback(lambda t: t.cancelled() or t.exception())
                 except RuntimeError:
                     pass  # the event loop is already shutting down
             self.timing.mark_done()
+
+    @staticmethod
+    async def _let_go(client: CodexClient, thread_id: str, running_turn: str | None) -> None:
+        """Stop a turn that still runs (Esc twice, a new utterance, an error),
+        then unsubscribe: Codex keeps every thread this connection follows in
+        memory, with its screenshot, and the connection lasts as long as the
+        brain. A Codex that does not know the request refuses it, and nothing
+        changes."""
+        if running_turn is not None:
+            with contextlib.suppress(ProviderError):
+                await client.request("turn/interrupt", {"threadId": thread_id, "turnId": running_turn}, timeout=5)
+        await client.request("thread/unsubscribe", {"threadId": thread_id}, timeout=5)
 
     @staticmethod
     async def _deny(client: CodexClient, msg: dict) -> None:

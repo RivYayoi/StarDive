@@ -439,6 +439,10 @@ impl ClientEvent {
     /// name or an unknown name is an error.
     pub fn decode(kind: &str, data: Value) -> Result<ClientEvent, String> {
         fn d<T: serde::de::DeserializeOwned>(kind: &str, data: Value) -> Result<T, String> {
+            // Serde also accepts structs as positional arrays. The wire format requires an object.
+            if !data.is_object() {
+                return Err(format!("bad {kind} data: expected an object"));
+            }
             serde_json::from_value(data).map_err(|e| format!("bad {kind} data: {e}"))
         }
         Ok(match kind {
@@ -495,7 +499,7 @@ impl ClientEvent {
 impl Incoming {
     /// Parse one client text frame.
     pub fn parse(text: &str) -> Result<Incoming, String> {
-        let env: Envelope = serde_json::from_str(text).map_err(|e| format!("bad envelope: {e}"))?;
+        let env = Envelope::parse(text)?;
         if !CLIENT_TO_BRAIN.contains(&env.kind.as_str()) {
             return Err(format!("not a client event: {}", env.kind));
         }

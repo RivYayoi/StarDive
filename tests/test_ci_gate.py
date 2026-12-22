@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import subprocess
 import sys
 from pathlib import Path
 
@@ -321,6 +322,9 @@ def test_detect_changes_aux_workflow_runs_only_workflows():
 
 def test_detect_changes_falls_back_to_full_matrix_without_merge_parents(tmp_path):
     detect = load_script("detect_changes")
+    # make ci puts tmp_path inside the checkout, whose HEAD can be a merge.
+    # Give this case its own empty repository with no parents to compare.
+    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
     assert detect.changed_paths_from_git(tmp_path) is None
 
 
@@ -333,3 +337,72 @@ def test_run_python_tests_partition_covers_every_file_once():
     flattened = [p for shard in shards for p in shard]
     assert sorted(flattened) == files
     assert len(set(flattened)) == len(files)
+
+
+@pytest.mark.parametrize(
+    ("codes", "expected"),
+    [((0, 5, 5, 5), 0), ((5, 5, 5, 5), 5), ((0, 1, 5, 5), 1), ((0, 2, 5, 5), 1)],
+)
+def test_python_shards_handle_empty_selections_together(tmp_path, monkeypatch, capsys, codes, expected):
+    runner = load_script("run_python_tests")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    for i in range(len(codes)):
+        (tests / f"test_{i}.py").touch()
+
+    def shard(idx, files, **kwargs):
+        return idx, 0.0, subprocess.CompletedProcess([], codes[idx - 1], "recorded result", "")
+
+    monkeypatch.setattr(runner, "_run_shard", shard)
+    assert runner.main(["--workers", "4"]) == expected
+    output = capsys.readouterr()
+    assert output.out.count("EMPTY") == codes.count(5)
+    if expected == 1:
+        assert f"exit {codes[1]}" in output.err
+
+
+def test_python_shards_accept_relative_test_directory(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    runner = load_script("run_python_tests")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    assert runner.main([]) == 5
+    (tests / "test_one.py").touch()
+
+    def record(cmd, **kwargs):
+        assert cmd[-1] == str(Path("tests/test_one.py"))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(runner, "subprocess", SimpleNamespace(run=record))
+    assert runner.main(["--tests-dir", "tests"]) == 0
+    with pytest.raises(SystemExit, match="2"):
+        runner.main(["--tests-dir", ".."])
+
+
+@pytest.mark.parametrize(("code", "expected"), [(0, 0), (5, 5), (2, 1)])
+def test_python_shards_keep_statistics_separate_from_stderr(tmp_path, monkeypatch, capsys, code, expected):
+    from types import SimpleNamespace
+
+    runner = load_script("run_python_tests")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_one.py").touch()
+    summary = {0: "1 passed", 5: "1 deselected", 2: "1 error"}[code]
+    stdout = f"progress\n\x1b[32m{summary} in 0.01s\x1b[0m\n\x1b[0m\n"
+    stderr = "server warning\nlate diagnostic\n"
+    result = subprocess.CompletedProcess([], code, stdout, stderr)
+    monkeypatch.setattr(runner, "subprocess", SimpleNamespace(run=lambda *args, **kwargs: result))
+
+    assert runner.main([]) == expected
+    output = capsys.readouterr()
+    assert f" — {summary} in 0.01s\n" in output.out
+    assert "late diagnostic" not in output.out
+    if code == 2:
+        assert stdout in output.err and output.err.count(stderr) == 1
+    else:
+        assert "[shard 1/1] stderr (2 line(s)) — late diagnostic" in output.err
+        assert "server warning" not in output.err

@@ -79,20 +79,21 @@ class Desktop:
 
 
 @asynccontextmanager
-async def desktop(monkeypatch, mode="dry-run", target_app=None, *, capabilities=(), spoken=True):
+async def desktop(monkeypatch, mode="dry-run", target_app=None, *, capabilities=(), spoken=True, platform=None):
     d = Desktop()
     monkeypatch.setenv("SEED_REALTIME_API_KEY", "offline")
     monkeypatch.setenv("ARK_API_KEY", "offline")
     monkeypatch.setattr(seed, "_Connect", AsyncMock(return_value=d.peer))
     d.s.mode = mode
+    d.s.platform = platform
     d.s.target_app = target_app
     d.s.modes.add(mode)
     d.s.consent = mode == "drive"
     d.s.capabilities.add("draw")
     d.s.capabilities.update(capabilities)
     d.peer.push("session.created")
-    await d.s.receive(control("live.start", provider=SEED_REALTIME))
     try:
+        await d.s.receive(control("live.start", provider=SEED_REALTIME))
         d.s.media(HEADER.pack(2, 0, 1) + bytes(1920))
         await d.picture(1)
         if "seed.direct" in capabilities and spoken:
@@ -100,8 +101,12 @@ async def desktop(monkeypatch, mode="dry-run", target_app=None, *, capabilities=
         d.peer.push("response.created", response_id="old")
         yield d
     finally:
-        d.peer.push("session.closed")
-        await d.s.live_stop()
+        try:
+            d.peer.push("session.closed")
+            # Drain the trace before Session.close can yield to the peer's disconnect.
+            await d.s.live_stop()
+        finally:
+            await d.s.close()
 
 
 @pytest.mark.parametrize("trigger", ["user-input", "spoken"])
@@ -260,7 +265,7 @@ def test_guide_can_annotate_but_cannot_click(monkeypatch):
 
 def test_only_cua_run_code_dispatches_desktop_input(monkeypatch):
     async def run():
-        async with desktop(monkeypatch, "background") as d:
+        async with desktop(monkeypatch, "background", platform="macos") as d:
             session = d.peer.sent[0]["session"]
             tools = {t["name"]: t for t in session["tools"]}
             shared = {"act", "draw", "find", "say", "check", "task"}
@@ -705,6 +710,55 @@ def test_live_confirmation_outlives_the_ring_only_with_continuous_target_evidenc
             # Approval never promotes the original VIEW for a second action.
             assert not result["ok"]
             assert [c["line"] for c in d.commands] == (["press enter"] if change == "none" else [])
+
+    asyncio.run(run())
+
+
+def test_approved_click_keeps_the_confirmation_metadata_window(monkeypatch, request):
+    async def run():
+        async with desktop(monkeypatch, "drive", target_app="Canvas") as d:
+            s = d.s
+            request.addfinalizer(s.tasks.close)
+            s.displays = {0: {}, 1: {}}
+            s.elements.receive(
+                dict(
+                    table="t1",
+                    frame_seq=1,
+                    frame=[128, 96],
+                    elements=[dict(n=1, role="AXButton", title="发送", x=10, y=10, w=20, h=20)],
+                )
+            )
+            d.call("send", view=1, lines=["click 20 20"])
+            await until(lambda: any(k == "confirm.request" for k, _ in d.messages))
+            req = next(data for kind, data in d.messages if kind == "confirm.request")
+            label, wait = s.label, s.ring.wait_for
+            pending = None
+            remaining = 0.075  # Inside the confirmation's 100 ms budget, past a generic 50 ms wait.
+
+            async def split(value):
+                nonlocal pending
+                await label(value)
+                if value == "Working" and pending is None:
+                    s.media(frame(2, "red"))
+                    pending = s.ring.newest()
+
+            async def deliver(predicate, timeout, poll=None):
+                nonlocal remaining
+                if pending is not None and not pending.meta.get("meta_received"):
+                    remaining -= timeout
+                    if remaining > 0:
+                        return None
+                    await s.receive(control("media.frame.meta", seq=2, display=0, scale=1.0))
+                return await wait(predicate, timeout, poll)
+
+            monkeypatch.setattr(s, "label", split)
+            monkeypatch.setattr(s.ring, "wait_for", deliver)
+            await s.receive(control("confirm.reply", confirm_id=req["confirm_id"], approved=True))
+            result = await d.result("send")
+            assert pending is not None and pending.meta.get("meta_received")
+            assert result["ok"], result
+            (click,) = d.commands
+            assert click["frame_seq"] == 1 and click["target"] == {"x": 20, "y": 20, "display": 0}
 
     asyncio.run(run())
 
@@ -1666,5 +1720,47 @@ def test_live_double_after_slow_gate_requires_continuous_proof(monkeypatch, mode
             else:
                 assert not result["ok"]
                 assert not d.commands
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "platform, mode, target, opens",
+    [
+        ("macos", "drive", None, True),
+        ("macos", "background", "Fixture", False),
+        ("macos", "dry-run", None, False),
+        (None, "background", None, False),
+        ("windows", "drive", None, False),
+        ("linux", "background", None, False),
+    ],
+)
+def test_seed_open_examples_match_the_session(monkeypatch, platform, mode, target, opens):
+    async def run():
+        monkeypatch.setenv("SEED_REALTIME_API_KEY", "offline")
+        monkeypatch.setenv("ARK_API_KEY", "offline")
+        d = Desktop()
+        try:
+            monkeypatch.setattr(seed, "_Connect", AsyncMock(return_value=d.peer))
+            d.s.mode, d.s.platform, d.s.target_app = mode, platform, target
+            d.s.modes.add(mode)
+            d.s.consent = mode == "drive"
+            d.s.capabilities.add("draw")
+            d.peer.push("session.created")
+            await d.s.receive(control("live.start", provider=SEED_REALTIME))
+            session = d.peer.sent[0]["session"]
+            tool = next(t for t in session["tools"] if t["name"] == "cua_run_code")
+            assert ("cua.open(" in tool["description"]) == opens
+            assert ("cua.open(" in session["instructions"]) == opens
+            key = {"macos": "cmd+f", "windows": "ctrl+f", "linux": "ctrl+f"}.get(platform, "tab")
+            assert f'cua.press("{key}")' in tool["description"]
+            assert tool["parameters"]["required"] == ["view", "code"]
+            assert not d.commands
+        finally:
+            try:
+                d.peer.push("session.closed")
+                await d.s.live_stop()
+            finally:
+                await d.s.close()
 
     asyncio.run(run())

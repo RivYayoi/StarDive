@@ -11,7 +11,7 @@
 //!   under it is walked or listed.
 //! - Hidden subtrees (no SHOWING state) are skipped, and the walk is capped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use freefall_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
 
@@ -28,13 +28,20 @@ pub fn role(name: &str) -> (&'static str, bool) {
         "menu item" | "check menu item" | "radio menu item" => ("menuitem", false),
         "table cell" => ("cell", false),
         "list item" | "table row" | "tree item" => ("row", false),
-        "check box" => ("checkbox", false),
+        "check box" | "switch" => ("checkbox", false),
         "radio button" => ("radio", false),
         "combo box" => ("combobox", false),
         "slider" | "spin button" => ("slider", false),
         "label" | "static" | "paragraph" | "heading" | "caption" => ("text", false),
         "image" | "icon" => ("image", false),
         "frame" | "window" | "dialog" => ("window", false),
+        "document"
+        | "document frame"
+        | "document web"
+        | "document text"
+        | "document spreadsheet"
+        | "document presentation"
+        | "document email" => ("document", false),
         _ => ("group", false),
     }
 }
@@ -111,6 +118,7 @@ pub fn to_ax(a: &Accessible, app: TargetBinding) -> AxNode {
         owner: Some(app),
         rect: a.rect,
         dialog: !secure && (a.dialog || is_dialog_name(&a.role_name)),
+        window: None,
         children: if secure {
             Vec::new()
         } else {
@@ -187,6 +195,34 @@ pub const MAX_TEXT: i32 = 500;
 /// expose no other press-like action.
 pub const PRESS_ACTIONS: [&str; 7] = ["click", "press", "activate", "toggle", "jump", "open", "dodefault"];
 
+const CHECKABLE_PRESS_ACTIONS: [&str; 9] = [
+    "click",
+    "press",
+    "activate",
+    "toggle",
+    "jump",
+    "open",
+    "dodefault",
+    "check",
+    "uncheck",
+];
+
+// Keep the current priorities. Use the native role before normalization
+// so a push button and a toggle button get different fallbacks.
+fn press_actions(role_name: &str) -> &'static [&'static str] {
+    match role_name {
+        "check box" | "switch" | "radio button" | "toggle button" | "check menu item" | "radio menu item" => {
+            &CHECKABLE_PRESS_ACTIONS
+        }
+        "push button" | "button" | "link" | "page tab" | "menu item" => &PRESS_ACTIONS,
+        // Chromium exposes checkable options as list items. Keep doDefault off rows.
+        "list item" | "tree item" => &[
+            "click", "press", "activate", "toggle", "jump", "open", "check", "uncheck",
+        ],
+        _ => &["click", "press", "activate", "toggle", "jump", "open"],
+    }
+}
+
 /// Index of the first `preferred` action of an element with `count`
 /// actions, matched on each action's untranslated name (Action.GetName).
 /// GetActions and GetLocalizedName give the desktop language's name
@@ -207,10 +243,15 @@ pub fn press_action_index(
                 .to_lowercase()
         })
         .collect();
-    preferred
-        .iter()
-        .find_map(|p| names.iter().position(|n| n == p))
-        .map(|i| i as i32)
+    let index = preferred.iter().find_map(|p| names.iter().position(|n| n == p))?;
+    // If both are offered, a generic press does not say which to request.
+    if matches!(names[index].as_str(), "check" | "uncheck")
+        && names.iter().any(|n| n == "check")
+        && names.iter().any(|n| n == "uncheck")
+    {
+        return None;
+    }
+    Some(index as i32)
 }
 
 /// One listed element and the object it came from (for acting on it).
@@ -221,6 +262,7 @@ pub struct Listed {
     pub label: Option<String>,
     pub rect: [i64; 4],
     pub obj: ObjRef,
+    pub(crate) press_actions: &'static [&'static str],
 }
 
 /// Screen extents to pixels of a frame that shows `region` at `frame` size.
@@ -277,11 +319,14 @@ impl Walk<'_> {
         ok
     }
 
-    fn node(&mut self, obj: &ObjRef, depth: usize) -> Option<Accessible> {
+    fn node(&mut self, obj: &ObjRef, depth: usize, seen: &mut HashSet<ObjRef>) -> Option<Accessible> {
         if depth > MAX_DEPTH || self.nodes >= MAX_NODES {
             return None;
         }
         self.nodes += 1;
+        if !seen.insert(obj.clone()) {
+            return None;
+        }
         let info = self.src.info(obj).ok()?;
         // The application root has no SHOWING state; below it, hidden
         // subtrees (other tabs, closed menus) are skipped.
@@ -327,12 +372,17 @@ impl Walk<'_> {
             label: some(&a.description),
             rect,
             obj: obj.clone(),
+            press_actions: press_actions(&a.role_name),
         });
+        // The same object can be reachable twice. Keep different dialogs
+        // separate so deduplication cannot hide a control's context.
+        let mut inner = HashSet::new();
+        let seen = if a.dialog { &mut inner } else { seen };
         for child in self.src.children(obj).unwrap_or_default() {
             if child.bus != obj.bus && !self.owned_by_target(&child.bus) {
                 continue;
             }
-            if let Some(c) = self.node(&child, depth + 1) {
+            if let Some(c) = self.node(&child, depth + 1, seen) {
                 a.children.push(c);
             }
         }
@@ -362,8 +412,9 @@ pub fn read_tree(
         listed: Vec::new(),
     };
     let mut roots = Vec::new();
+    let mut seen = HashSet::new();
     for app in &apps {
-        if let Some(a) = w.node(app, 0) {
+        if let Some(a) = w.node(app, 0, &mut seen) {
             roots.push(to_ax(&a, target));
         }
     }
@@ -393,6 +444,19 @@ pub mod tests {
     use super::*;
     use freefall_client_core::privacy::element_table;
     use std::collections::HashMap;
+
+    #[test]
+    fn press_fallbacks_keep_the_ordinary_actions_in_order() {
+        let ordinary = press_actions("table row");
+        for (native, extra) in [
+            ("push button", &["dodefault"][..]),
+            ("check box", &["dodefault", "check", "uncheck"]),
+            ("list item", &["check", "uncheck"]),
+            ("tree item", &["check", "uncheck"]),
+        ] {
+            assert_eq!(press_actions(native), [ordinary, extra].concat(), "{native}");
+        }
+    }
 
     #[test]
     fn a_press_is_found_whatever_the_desktop_language() {
@@ -478,6 +542,41 @@ pub mod tests {
     }
 
     #[test]
+    fn switches_and_documents_are_listed_controls() {
+        // GTK 4 reports a GtkSwitch as "switch" with a "toggle" action.
+        assert_eq!(role("switch"), ("checkbox", false));
+        // AT-SPI document roles are the same whole-page/document role that
+        // Windows UIA reports as "document" (not a single-line text field).
+        for name in [
+            "document",
+            "document frame",
+            "document web",
+            "document text",
+            "document spreadsheet",
+            "document presentation",
+            "document email",
+        ] {
+            assert_eq!(role(name), ("document", false), "{name}");
+        }
+        let app = TargetBinding { pid: 3, start_time: 4 };
+        let acc = |role: &str, name: &str, rect| Accessible {
+            role_name: role.into(),
+            name: name.into(),
+            enabled: true,
+            rect,
+            ..Default::default()
+        };
+        let mut win = acc("frame", "Role fixture", [0, 0, 300, 200]);
+        win.children = vec![
+            acc("document web", "Page", [0, 0, 300, 150]),
+            acc("switch", "Notifications", [10, 10, 80, 30]),
+        ];
+        let (table, _) = element_table(&[to_ax(&win, app)], app, [300, 200]);
+        let rows: Vec<_> = table.iter().map(|e| (e.role.as_str(), e.title.as_deref())).collect();
+        assert_eq!(rows, [("document", Some("Page")), ("checkbox", Some("Notifications"))]);
+    }
+
+    #[test]
     fn a_button_in_a_dialog_or_alert_carries_its_text() {
         let app = TargetBinding { pid: 3, start_time: 4 };
         let acc = |role: &str, name: &str, rect| Accessible {
@@ -529,6 +628,8 @@ pub mod tests {
         pub text_reads: Vec<ObjRef>,
         pub info_reads: Vec<ObjRef>,
         pub acted: Vec<(String, ObjRef)>,
+        pub actions: Vec<String>,
+        pub chosen: Vec<String>,
     }
 
     pub fn obj(bus: &str, path: &str) -> ObjRef {
@@ -727,7 +828,12 @@ pub mod tests {
             self.text_reads.push(o.clone());
             self.nodes.get(o).and_then(|n| n.2.clone())
         }
-        fn do_action(&mut self, o: &ObjRef, _preferred: &[&str]) -> Result<(), String> {
+        fn do_action(&mut self, o: &ObjRef, preferred: &[&str]) -> Result<(), String> {
+            if !self.actions.is_empty() {
+                let canonical = |i: i32| self.actions.get(i as usize).cloned();
+                let i = press_action_index(self.actions.len(), &[], canonical, preferred).ok_or("no press action")?;
+                self.chosen.push(self.actions[i as usize].clone());
+            }
             self.acted.push(("press".into(), o.clone()));
             Ok(())
         }

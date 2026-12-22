@@ -5,6 +5,9 @@ rem Windows client in its default mode, dry-run: nothing is clicked or typed.
 rem No program of its own: cmd.exe runs this, and the brain runs through
 rem stardive-brain.cmd (python.exe -I -B).
 setlocal EnableExtensions DisableDelayedExpansion
+rem Check only the first argument. The second check catches an explicit "".
+if not "%~1"=="" goto unsupported_args
+if not "%1"=="" goto unsupported_args
 title StarDive
 set "HERE=%~dp0"
 set "CLIENT=%HERE%bin\stardive-windows.exe"
@@ -61,6 +64,11 @@ for /l %%i in (1,1,60) do (
 )
 echo The brain did not answer within a minute. Open the "StarDive brain"
 echo window on the taskbar to see why.
+rem The separate desktop app uses its own sign-in.
+if exist "%HERE%StarDiveDesktop.exe" goto stop
+if defined STARDIVE_DESKTOP_UI goto stop
+echo If you need to sign in to Raixis, run this in Command Prompt and try again.
+echo   "%HERE%brain\python\python.exe" -I -B -m freefall.cli login
 pause
 exit /b 1
 
@@ -115,3 +123,11 @@ set "TASK=!TASK:"=!"
 endlocal
 echo.
 goto ask
+
+:unsupported_args
+echo stardive.cmd takes no arguments. Open it without options for the task prompt.
+echo The run and doctor commands require the Python CLI.
+echo For client and server options, run these commands in a new terminal.
+echo   stardive-windows.exe --help
+echo   stardive-brain.cmd --help
+exit /b 2

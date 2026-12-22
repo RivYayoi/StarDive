@@ -262,12 +262,29 @@ def test_windows_desktop_session_encrypted(tmp_path, monkeypatch):
     assert store.load() is None
 
 
-def test_file_store_security_symlink_and_permissions(tmp_path):
+def _store_symlink(monkeypatch, link, target):
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError as exc:
+        if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+            raise
+        # Windows can deny symlink creation. Exercise the same refusal paths
+        # on a real, otherwise usable fixture, faking only this link's metadata.
+        if target.is_dir():
+            link.mkdir()
+        else:
+            link.write_text(json.dumps(_sample_session().to_dict()), encoding="utf-8")
+        is_link = type(link).is_symlink
+        monkeypatch.setattr(type(link), "is_symlink", lambda path: path == link or is_link(path))
+    assert link.is_symlink()
+
+
+def test_file_store_security_symlink_and_permissions(tmp_path, monkeypatch):
     target = tmp_path / "outside.txt"
     target.write_text("keep", encoding="utf-8")
     link = tmp_path / "private" / "raixis_session.json"
     link.parent.mkdir(mode=0o700)
-    link.symlink_to(target)
+    _store_symlink(monkeypatch, link, target)
     store = FileCredentialStore(link)
 
     with pytest.raises(PermissionError):
@@ -888,9 +905,10 @@ def test_file_store_and_keychain_additional_error_paths(tmp_path, monkeypatch):
     real_dir = tmp_path / "real_dir"
     real_dir.mkdir(mode=0o700)
     link_dir = tmp_path / "link_dir"
-    link_dir.symlink_to(real_dir, target_is_directory=True)
+    _store_symlink(monkeypatch, link_dir, real_dir)
     with pytest.raises(PermissionError):
         FileCredentialStore(link_dir / "session.json").save(_sample_session())
+    assert not (real_dir / "session.json").exists()
 
     # Target path is a directory -> refused on save, returns None on load.
     dir_target = tmp_path / "private_dir2" / "session.json"
@@ -1268,16 +1286,19 @@ def test_loopback_idle_hanging_client_does_not_block_callback_or_teardown(monkey
     store = FileCredentialStore(tmp_path / "raixis_session.json")
     idle_sockets: list[socket.socket] = []
     resp_headers: dict[str, str] = {}
+    client: threading.Thread | None = None
 
     def opener(url: str) -> bool:
+        nonlocal client
         qs = parse_qs(urlsplit(url).query)
         port = int(qs["port"][0])
         state = qs["state"][0]
 
+        # Open an idle TCP client that never sends bytes.
+        idle = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        idle_sockets.append(idle)
+
         def drive() -> None:
-            # Open an idle TCP client that never sends bytes.
-            idle = socket.create_connection(("127.0.0.1", port), timeout=2.0)
-            idle_sockets.append(idle)
             opener_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener_http.open(
                 f"http://127.0.0.1:{port}/callback?code=unblocked-code&state={state}", timeout=5
@@ -1287,7 +1308,9 @@ def test_loopback_idle_hanging_client_does_not_block_callback_or_teardown(monkey
                 resp_headers["csp"] = r.headers.get("Content-Security-Policy", "")
                 resp_headers["cache_control"] = r.headers.get("Cache-Control", "")
 
-        threading.Thread(target=drive, daemon=True).start()
+        reader = threading.Thread(target=drive, daemon=True)
+        reader.start()
+        client = reader
         return True
 
     monkeypatch.setattr(raixis_auth, "exchange_code", lambda code, verifier, **kw: _sample_session())
@@ -1297,11 +1320,18 @@ def test_loopback_idle_hanging_client_does_not_block_callback_or_teardown(monkey
     try:
         account = login_via_browser(store=store, browser_opener=opener, timeout_s=5.0)
     finally:
-        for sock in idle_sockets:
-            sock.close()
-    elapsed = time.monotonic() - t0
+        try:
+            for sock in idle_sockets:
+                sock.close()
+        finally:
+            # The server can finish before the client records the response headers.
+            # Time the original teardown, then wait for the reader separately.
+            elapsed = time.monotonic() - t0
+            if client is not None:
+                client.join(timeout=5.0)
     assert account["email"] == "user@example.com"
     assert elapsed < 2.5
+    assert client is not None and not client.is_alive()
     assert resp_headers == {
         "status": "200",
         "referrer_policy": "no-referrer",
@@ -2703,7 +2733,9 @@ def test_raixis_recharge_url_redaction_next_step_refresh_5xx_and_crlf_tokens(mon
 def test_session_raixis_missing_stt_wording_single_live_check_and_ping_specs(monkeypatch):
     import asyncio
     from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
+    from freefall.audio import local_speech
     from freefall.config import RAIXIS_SEED, Config
     from freefall.server.session import Session
 
@@ -2725,13 +2757,26 @@ def test_session_raixis_missing_stt_wording_single_live_check_and_ping_specs(mon
         cfg = Config(provider=RAIXIS_SEED, live_provider=RAIXIS_SEED, stt=RAIXIS_SEED, decider="fake")
         s = Session(cfg, ws=SimpleNamespace(send=send))
         try:
-            await s.listen(b"\x00\x20" * 4800, None)
+            # The login hint is for a failure with no downloaded fallback.
+            pcm = b"\x00\x20" * 4800
+            monkeypatch.setattr(local_speech, "downloaded", lambda exclude: None)
+            await s.listen(pcm, None)
             errors = [d for kind, d in emitted if kind == "error"]
             assert errors
             assert errors[-1]["code"] == "audio"
             assert errors[-1]["message"] == "Not signed in to Raixis. See Settings."
             assert "No key" not in errors[-1]["message"]
             assert "stardive login" in s.last_error
+            assert errors[-1]["speech_fallback"] is True
+
+            # A working local model can instead report silence. Do not request another fallback.
+            emitted.clear()
+            decode = AsyncMock(return_value="")
+            monkeypatch.setattr(local_speech, "downloaded", lambda exclude: "sensevoice:small")
+            monkeypatch.setattr(local_speech.LocalTranscription, "transcribe", decode)
+            await s.listen(pcm, None)
+            decode.assert_awaited_once_with(pcm, 24000)
+            assert emitted == [("error", {"code": "audio", "message": "No speech heard"})]
         finally:
             await s.close()
 
@@ -2896,6 +2941,7 @@ def test_mcp_requires_raixis_login_and_enforces_raixis_only_surface(monkeypatch,
             # 4. Standalone Bridge rejects non-Raixis local Config via enforce_raixis_config.
             from pathlib import Path
 
+            monkeypatch.setattr(freefall_mcp, "active_control_path", lambda: tmp_path / "active-control.json")
             monkeypatch.setattr(freefall_mcp, "socket_path", lambda _p: Path("/tmp/nonexistent-stardive-mcp-test.sock"))
             monkeypatch.setattr(freefall_mcp, "load_config", lambda: Config(provider="ollama:qwen3-vl:4b"))
             standalone = freefall_mcp.Bridge()
@@ -2968,8 +3014,9 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(monkeypatch, tmp
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: False)
     seen_cfgs: list[Config] = []
 
-    async def fake_serve(_host, _port, cfg):
+    async def fake_serve(_host, _port, cfg, *, on_ready):
         seen_cfgs.append(cfg)
+        on_ready(_host, _port or 48137)
 
     monkeypatch.setattr(server, "serve", fake_serve)
     assert cli.main(

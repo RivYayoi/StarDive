@@ -21,7 +21,7 @@ import pytest
 
 from freefall import cli
 from freefall.commands import parse_line
-from freefall.safety import terminal, terminal_confirm
+from freefall.safety import gate, terminal, terminal_confirm
 from freefall.safety.gate import Verdict
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="pseudo-terminals are POSIX")
@@ -78,18 +78,19 @@ def confirm_send() -> bool:
 
 
 @posix_only
-@pytest.mark.parametrize("reply", [b"\n", b"n\n"])
-def test_a_yes_typed_before_the_prompt_opens_does_not_approve(tty, reply):
+@pytest.mark.parametrize("waiting, reply", [(b"y\n", b"\n"), (b"y\n", b"n\n"), (b"Yes.\n", b"n\n")])
+def test_a_yes_typed_before_the_prompt_opens_does_not_approve(tty, waiting, reply):
     master = tty()
-    os.write(master, b"y\n")  # waiting in the terminal before the prompt
+    os.write(master, waiting)
     reader = answer_when_prompted(master, b"[y/N] ", reply)
     assert confirm_send() is False
     reader.join(5)
 
 
 @posix_only
-def test_a_yes_typed_after_the_prompt_opens_approves(tty):
-    reader = answer_when_prompted(tty(), b"[y/N] ", b"y\n")
+@pytest.mark.parametrize("reply", [b"y\n", b"Yes.\n", b"YES!\n"])
+def test_a_yes_typed_after_the_prompt_opens_approves(tty, reply):
+    reader = answer_when_prompted(tty(), b"[y/N] ", reply)
     assert confirm_send() is True
     reader.join(5)
 
@@ -189,3 +190,48 @@ def test_the_live_prompt_still_takes_live_typed_after_it(tty, monkeypatch):
     assert cli.main(["run", "--live", "--text", "hi"]) == 0
     reader.join(5)
     start.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "answer, approved",
+    [
+        ("y", True),
+        ("YES", True),
+        ("Yes.", True),
+        ("Yes! ", True),
+        ("y.", False),
+        ("Y!", False),
+        ("yes...", False),
+        ("yes\u2026", False),
+        ("yes.!", False),
+        ("yes!!", False),
+        ("yes .", False),
+        ("ye\u017f.", False),
+        ("", False),
+        (".", False),
+        ("No.", False),
+        ("Yes, but not that one.", False),
+        ("Yes?", False),
+    ],
+)
+def test_a_dictated_yes_needs_the_full_word_and_at_most_one_final_mark(monkeypatch, answer, approved):
+    monkeypatch.setattr(sys, "stdin", FakeTty())
+    monkeypatch.setattr(gate, "ask_line", lambda prompt: answer)
+    assert confirm_send() is approved
+
+
+@pytest.mark.parametrize("reply", ["yes.", "yes!"])
+def test_a_punctuated_yes_from_a_pipe_does_not_approve(monkeypatch, reply):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(reply + "\n"))
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    assert not confirm_send()
+
+
+def test_a_dictated_yes_requires_the_same_terminal(monkeypatch):
+    def switched(prompt):
+        monkeypatch.setattr(sys, "stdin", FakeTty())
+        return "Yes."
+
+    monkeypatch.setattr(sys, "stdin", FakeTty())
+    monkeypatch.setattr(gate, "ask_line", switched)
+    assert not confirm_send()

@@ -295,7 +295,7 @@ struct AgentIsland: View {
                         .font(T.title).lineLimit(1).minimumScaleFactor(0.82)
                     if state.live && state.liveReady && state.micBars != nil && state.menuBarMicWarning == nil {
                         Text(state.turnProgress == .done || state.turnProgress == .question
-                             ? signalDescription : tr("随时开口打断", "Interrupt anytime"))
+                             ? signalDescription : state.liveConfirmationNote ?? tr("说完稍停，随时开口打断", "Speak to interrupt"))
                             .font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
                     } else if !state.live && !session.transcript.isEmpty {
                         Text(session.transcript).font(T.caption).lineLimit(1)
@@ -330,6 +330,9 @@ struct AgentIsland: View {
                      : state.live && state.liveReady && state.micBars != nil && state.menuBarMicWarning == nil ? tr("可以接着说", "Keep talking") : tr("回复", "Reply"))
                     .font(T.title).foregroundStyle(phase == .problem ? problemColor : P.ink)
                 Spacer(minLength: 0)
+                if phase == .reply, state.answerNote == nil, let note = state.liveConfirmationNote {
+                    Text(note).font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
+                }
                 if phase == .reply {
                     if let note = state.answerNote { Text(note).font(T.caption).foregroundStyle(P.ink2).lineLimit(1) }
                     if state.turnProgress == .question {
@@ -493,7 +496,8 @@ struct AgentIsland: View {
                     else if state.mode != item { state.mode = item }
                 } label: {
                     let note = item == .guide ? tr("指着问，只解释和标注", "Point and ask · No actions") : item.note
-                    Label(item.title + "  " + note, systemImage: locked ? "lock" : item == state.effectiveMode ? "checkmark" : item.icon)
+                    Label(item.title + "  " + (locked ? InputMode.lockedDriveAction : note),
+                          systemImage: locked ? "lock" : item == state.effectiveMode ? "checkmark" : item.icon)
                 }
             }
             Divider()
@@ -577,13 +581,13 @@ struct AgentIsland: View {
                 else if recording && !decision.voice { Image(systemName: "mic.fill").foregroundStyle(P.success).accessibilityLabel(tr("麦克风开", "Microphone on")) }
                 Spacer()
                 TimelineView(.periodic(from: .now, by: 0.25)) { _ in
-                    let remaining = decision.remaining(at: BuddyModel.now)
+                    let (remaining, paused) = decision.countdown(at: BuddyModel.now)
                     let seconds = Int(remaining.rounded(.up))
-                    Text(decision.hoverStart == nil
+                    Text(!paused
                          ? tr("\(seconds) 秒后自动拒绝", "Auto-decline in \(seconds) s")
                          : tr("已暂停，剩余 \(seconds) 秒", "Paused, \(seconds) s left"))
                         .monospacedDigit().font(T.callout).foregroundStyle(P.hold)
-                        .accessibilityLabel(BuddyModel.Confirm.spokenCountdown(remaining: remaining, paused: decision.hoverStart != nil))
+                        .accessibilityLabel(BuddyModel.Confirm.spokenCountdown(remaining: remaining, paused: paused))
                 }
                 Button { session.send(.stop) } label: {
                     Text(tr("停止", "Stop")).font(T.caption).foregroundStyle(P.danger)

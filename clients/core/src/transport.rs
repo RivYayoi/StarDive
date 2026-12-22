@@ -31,8 +31,8 @@ pub trait Transport {
     }
 }
 
-/// Parse `ws://HOST:PORT/v1/session` and refuse anything that is not loopback.
-pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
+/// Validate the full result before dialing, preferring the default IPv4 listener.
+pub fn loopback_addrs(url: &str) -> Result<Vec<SocketAddr>, String> {
     let rest = url
         .strip_prefix("ws://")
         .ok_or("only ws:// to a local brain is supported")?;
@@ -46,15 +46,59 @@ pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
     if authority.contains('@') {
         return Err("no credentials in the brain URL".into());
     }
-    let addrs: Vec<SocketAddr> = authority
+    let mut addrs: Vec<SocketAddr> = authority
         .to_socket_addrs()
         .map_err(|e| format!("bad brain address: {e}"))?
         .collect();
-    let addr = addrs.first().copied().ok_or("bad brain address")?;
+    if addrs.is_empty() {
+        return Err("bad brain address".into());
+    }
     if !addrs.iter().all(|a| a.ip().is_loopback()) {
         return Err("the brain must be on this machine (loopback)".into());
     }
-    Ok(addr)
+    order_loopback_addrs(&mut addrs);
+    Ok(addrs)
+}
+
+/// Preserve address order within each family.
+fn order_loopback_addrs(addrs: &mut [SocketAddr]) {
+    addrs.sort_by_key(|a| !a.is_ipv4());
+}
+
+/// Parse `ws://HOST:PORT/v1/session` and return the first loopback address.
+pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
+    loopback_addrs(url).map(|addrs| addrs[0])
+}
+
+/// Divide one TCP connection deadline across attempts. A completed TCP
+/// connection goes through the existing handshake exactly once.
+fn connect_loopback<T>(
+    addrs: &[SocketAddr],
+    timeout: Duration,
+    mut connect: impl FnMut(&SocketAddr, Duration) -> io::Result<T>,
+) -> Result<T, String> {
+    if addrs.is_empty() {
+        return Err("bad brain address".into());
+    }
+    if !addrs.iter().all(|a| a.ip().is_loopback()) {
+        return Err("the brain must be on this machine (loopback)".into());
+    }
+    let deadline = deadline_after(timeout);
+    let mut last_err = None;
+    for (i, addr) in addrs.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let left = (addrs.len() - i) as u32;
+        let step = (remaining / left).max(Duration::from_nanos(1));
+        match connect(addr, step) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let reason = last_err.map_or_else(|| "timed out".into(), |e| e.to_string());
+    Err(format!("cannot reach the brain: {reason}"))
 }
 
 /// Chunks the reader thread may hand over before it waits for `recv` to catch
@@ -223,8 +267,8 @@ pub struct WsTransport {
 
 impl WsTransport {
     pub fn connect(url: &str, timeout: Duration) -> Result<Self, String> {
-        let addr = loopback_addr(url)?;
-        let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("cannot reach the brain: {e}"))?;
+        let addrs = loopback_addrs(url)?;
+        let stream = connect_loopback(&addrs, timeout, TcpStream::connect_timeout)?;
         stream.set_nodelay(true).ok();
         let mut pipe = Pipe::new(stream).map_err(|e| e.to_string())?;
         pipe.block_until = Some(deadline_after(timeout));
@@ -258,6 +302,12 @@ impl Transport for WsTransport {
                 Ok(Message::Binary(b)) => Ok(Some(Incoming::Binary(b.to_vec()))),
                 Ok(Message::Close(frame)) => {
                     self.close_reason = frame.map(|f| f.reason.to_string()).filter(|r| !r.is_empty());
+                    // A peer Close queues a reply. The caller drops us on Closed,
+                    // so try it now without losing the reason if the peer is gone.
+                    let socket = &self.ws.get_ref().tcp;
+                    if socket.set_write_timeout(Some(Duration::from_millis(100))).is_ok() {
+                        let _ = self.ws.flush();
+                    }
                     Ok(Some(Incoming::Closed))
                 }
                 Ok(_) => continue, // ping/pong: tungstenite answers on the next write
@@ -328,6 +378,80 @@ mod tests {
         assert!(loopback_addr(&with_credentials).is_err());
     }
 
+    #[test]
+    fn try_local_addresses_in_order_with_one_deadline() {
+        let a: SocketAddr = "127.0.0.1:8765".parse().unwrap();
+        let b: SocketAddr = "127.0.0.2:8765".parse().unwrap();
+        let v6: SocketAddr = "[::1]:8765".parse().unwrap();
+        let mut addrs = [v6, b, a];
+        order_loopback_addrs(&mut addrs);
+        assert_eq!(addrs, [b, a, v6]);
+        let mut attempts = Vec::new();
+        let wait = Duration::from_secs(5);
+        let chosen = connect_loopback(&addrs, wait, |peer, budget| {
+            attempts.push(*peer);
+            assert!(!budget.is_zero());
+            if *peer == b {
+                assert!(budget <= wait / 3);
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            Ok(*peer)
+        })
+        .unwrap();
+        assert_eq!(chosen, a);
+        assert_eq!(attempts, [b, a]);
+        assert!(connect_loopback(&addrs, Duration::ZERO, |_, _| -> io::Result<()> { panic!() }).is_err());
+    }
+
+    #[test]
+    fn mixed_results_never_start_a_local_attempt() {
+        let local = "127.0.0.1:8765".parse().unwrap();
+        let remote = "192.0.2.1:8765".parse().unwrap();
+        for peers in [&[local, remote][..], &[remote, local], &[]] {
+            assert!(connect_loopback(peers, Duration::from_secs(1), |_, _| -> io::Result<()> { panic!() }).is_err());
+        }
+    }
+
+    #[test]
+    fn localhost_reaches_the_default_ipv4_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://localhost:{}{SESSION_PATH}", addr.port());
+        let results = loopback_addrs(&url).unwrap();
+        if !results.contains(&addr) {
+            return; // An IPv6-only host cannot use this IPv4 fixture.
+        }
+        assert_eq!(results[0], addr);
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(socket).unwrap();
+            ws.send(Message::text("ok")).unwrap();
+            let _ = ws.close(None);
+        });
+        let mut client = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            client.recv(Duration::from_secs(2)).unwrap(),
+            Some(Incoming::Text("ok".into()))
+        );
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ws_connect_handles_a_huge_timeout() {
+        let (url, brain) = brain(|mut ws| {
+            ws.send(Message::text("ok")).unwrap();
+            let _ = ws.close(None);
+        });
+        let mut client = WsTransport::connect(&url, Duration::MAX).unwrap();
+        assert_eq!(
+            client.recv(Duration::from_secs(2)).unwrap(),
+            Some(Incoming::Text("ok".into()))
+        );
+        drop(client);
+        brain.join().unwrap();
+    }
+
     /// A pipe whose reader thread is replaced by `feed`: what it sends is what
     /// the reader would have handed over.
     fn pipe_fed_by(feed: impl FnOnce(std::sync::mpsc::SyncSender<io::Result<Vec<u8>>>)) -> Pipe {
@@ -396,6 +520,65 @@ mod tests {
     #[test]
     fn a_huge_timeout_does_not_overflow() {
         assert!(deadline_after(Duration::MAX) > Instant::now());
+    }
+
+    // Preload the Close into the reader channel and observe the client's bytes
+    // on a loopback socket. No second WebSocket read or explicit client flush.
+    fn close_bytes(sent_first: bool, broken: bool) -> Vec<u8> {
+        use tungstenite::protocol::Role;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (tx, rx) = sync_channel(1);
+        // Server Close, normal status (1000), UTF-8 reason "finished".
+        tx.send(Ok(b"\x88\x0a\x03\xe8finished".to_vec())).unwrap();
+        let pipe = Pipe {
+            tcp,
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+            done: false,
+            err: None,
+            block_until: None,
+        };
+        let mut t = WsTransport {
+            ws: WebSocket::from_raw_socket(pipe, Role::Client, None),
+            close_reason: None,
+        };
+        if sent_first {
+            t.ws.close(None).unwrap();
+        }
+        if broken {
+            t.ws.get_ref().tcp.shutdown(Shutdown::Write).unwrap();
+        }
+        assert_eq!(t.recv(Duration::ZERO).unwrap(), Some(Incoming::Closed));
+        assert_eq!(t.close_reason().as_deref(), Some("finished"));
+        drop(t);
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn ws_close_replies_once_before_drop() {
+        use tungstenite::protocol::{Role, frame::coding::CloseCode};
+
+        let bytes = close_bytes(false, false);
+        assert_eq!(bytes.len(), 8 + "finished".len()); // masked header, code, reason
+        let mut peer = WebSocket::from_raw_socket(io::Cursor::new(bytes), Role::Server, None);
+        let Message::Close(Some(frame)) = peer.read().unwrap() else {
+            panic!("expected a close reply");
+        };
+        assert_eq!(frame.code, CloseCode::Normal);
+        assert_eq!(frame.reason.as_str(), "finished");
+    }
+
+    #[test]
+    fn ws_close_does_not_reply_twice_or_lose_a_reason_on_write_failure() {
+        assert_eq!(close_bytes(true, false).len(), 6); // only the client's original empty Close
+        assert!(close_bytes(false, true).is_empty());
     }
 
     /// A brain on a loopback port that runs `serve` on the accepted socket.
