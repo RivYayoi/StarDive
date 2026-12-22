@@ -534,7 +534,7 @@ final class AppState: ObservableObject {
         guard answerIsProblem, let problem = inputProblem, problem.full == answer else { return answer }
         let message: String
         switch problem.id {
-        case "screen-recording": message = "请在「系统设置 → 隐私与安全」中允许 StarDive 录制屏幕，然后重新打开 StarDive。"
+        case "screen-recording": return Self.screenPermissionMessage
         case "accessibility": message = "请在「系统设置 → 隐私与安全 → \(ControlPermission.chineseName())」中允许 StarDive。指令未发送。"
         case "microphone": message = "麦克风不可用。可以直接打字，或在「系统设置 → 隐私与安全」中检查麦克风权限。"
         default: return answer
@@ -697,7 +697,14 @@ final class AppState: ObservableObject {
     var releaseCommandFocus: () -> Void = {}
     var dismissIsland: () -> Void = {}
     var arkPermissionNote: String? { disclosureAccepted ? nil : tr("请先确认画面和语音的数据去向。", "Confirm who receives your screen and voice first.") }
-    func retryArkAccess() { barDetail = ""; connect() }
+    func retryArkAccess() {
+        if needsScreenPermissionHelp {
+            showSettings(.privacy)
+            return
+        }
+        barDetail = ""
+        connect()
+    }
     @Published private(set) var pendingDecision: BuddyModel.Confirm?
 
     func decline(_ displayed: BuddyModel.Confirm) {
@@ -1409,7 +1416,8 @@ final class AppState: ObservableObject {
         let permissions = currentPermissions()
         if record { recordStatus(permissions) }
         guard !quietSessions else { return nil }
-        inputProblem = InputReadiness.blocking(permissions, for: input)
+        inputProblem = screenCaptureRefused ? InputReadiness.screenRecording()
+            : InputReadiness.blocking(permissions, for: input)
         return inputProblem
     }
 
@@ -1464,6 +1472,13 @@ final class AppState: ObservableObject {
         cancelLiveStart()
         arkFrameReady = false
         liveReady = false
+        if answerIsProblem && (answer == Self.screenPermissionMessage || answer == Self.screenStoppedMessage ||
+                               (inputProblem?.id == "screen-recording" && inputProblem?.full == answer)) {
+            answer = nil
+            answerIsProblem = false
+            inputProblem = nil
+            problemPane = nil
+        }
         arkCaptureIssue = nil
         reconnectWork?.cancel()  // a connect now replaces a scheduled retry
         reconnectWork = nil
@@ -1494,6 +1509,12 @@ final class AppState: ObservableObject {
         }
         if usesSeedModel && !quietSessions && !firstLook && onboarded {
             if needsTarget || needsRaixisSignIn { status = .off; return }
+        }
+        // A fresh session has no frame evidence. Starting discovery can itself
+        // display the macOS permission alert, including on a system relaunch.
+        if onboarded && !quietSessions && !firstLook && (screenCaptureRefused || !readPermissions().screenRecording) {
+            pauseForScreenAccess(.permission)
+            return
         }
         guard let url = BrainLaunch.sessionURL(brainURL) else {
             let why = tr("请在「\(BrainLaunch.serviceSettingsPath)」填写有效的连接地址。本机支持 ws://，远程服务必须使用加密的 wss://。",
@@ -1703,6 +1724,31 @@ final class AppState: ObservableObject {
         s.start()
     }
 
+    /// A refusal after a positive preflight can recur even on the next
+    /// process launch. Wait for a deliberate check instead of retrying it.
+    private func pauseForScreenAccess(_ reason: ScreenCaptureInterruption) {
+        let interruptedSession = session != nil
+        if reason == .permission, interruptedSession, readPermissions().screenRecording {
+            defaults.set(true, forKey: PermissionRepair.refusedKey)
+        }
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        reconnectAttempt = 0
+        let message = reason == .permission ? Self.screenPermissionMessage : Self.screenStoppedMessage
+        failPending(message)
+        cancelCaptureInput()
+        retireCurrentSession()
+        session?.close()
+        session = nil
+        status = .off
+        arkFrameReady = false
+        arkCaptureIssue = reason == .permission ? ScreenCapturer.needsScreenRecording : ScreenCapturer.sharingStopped
+        barDetail = message
+        showProblem(message, pane: .privacy)
+        // Discovery can be refused asynchronously after the launch check.
+        if interruptedSession && reason == .permission { showSettings(.privacy) }
+    }
+
     /// What the app does with a session's events. Separate from opening it,
     /// so tests can drive a session that never connects anywhere.
     func wire(_ s: ClientSession) {
@@ -1797,14 +1843,22 @@ final class AppState: ObservableObject {
             self.arkFrameReady = false
             self.barDetail = "窗口已跨屏，上次任务已停止。请核对新画面后再下达指令。"
         }
+        s.events.captureInterrupted = { [weak self, weak s] reason in
+            guard let self, let s, self.session === s else { return }
+            self.pauseForScreenAccess(reason)
+        }
         s.events.sharingEnded = { [weak self, weak s] reason in
             guard let self, let s, self.session === s else { return }
+            self.linkedDisplays = nil
+            self.reviewDisplays = true
+            if reason == "screen_recording" || reason == "sharing_stopped" {
+                self.pauseForScreenAccess(reason == "screen_recording" ? .permission : .stopped)
+                return
+            }
             self.retireCurrentSession()
             self.session = nil
             self.cancelCaptureInput()
             self.arkFrameReady = false
-            self.linkedDisplays = nil
-            self.reviewDisplays = true
             self.status = .off
             self.barDetail = reason == "display_handshake"
                 ? tr("多屏联动需要新版内置服务。请检查设置后重新选择。", "Use the updated built-in service, then select displays again.")
@@ -1980,6 +2034,11 @@ final class AppState: ObservableObject {
         }
         s.events.error = { [weak self, weak s] e in
             guard let self, let s, self.session === s else { return }
+            if e.code == "capture_start" && (e.message == ScreenCapturer.needsScreenRecording || e.message == ScreenCapturer.sharingStopped) {
+                // The local captureInterrupted callback owns permission state.
+                // A server error with the same text must not change it.
+                return
+            }
             if self.usesSeedModel {
                 if e.code == "capture_start" { self.arkCaptureIssue = e.message }
                 self.barDetail = self.voiceErrorNotice(for: e)?.short ?? e.message
@@ -2539,7 +2598,8 @@ final class AppState: ObservableObject {
     }
 
     var canInvokeLive: Bool {
-        onboarded && !firstLook && automaticIslandVoice && !listeningPaused && !canStop && !waitingForDecision && !needsRaixisSignIn
+        onboarded && !firstLook && automaticIslandVoice && !listeningPaused && !canStop && !waitingForDecision
+            && !needsRaixisSignIn && !needsScreenPermissionHelp && arkCaptureIssue != ScreenCapturer.sharingStopped
     }
 
     /// Returns false when automatic voice wake could not start because no
@@ -3479,7 +3539,7 @@ final class PermissionsModel: ObservableObject {
         let current = state.currentPermissions()
         // Only a system grant retires the pending repair. A recent frame
         // suppresses repeat requests but never confirms a saved switch.
-        if current.screenRecording { state.finishPermissionRepair(.screenRecording) }
+        if current.screenRecording && !state.screenCaptureRefused { state.finishPermissionRepair(.screenRecording) }
         if current.accessibility { state.finishPermissionRepair(.accessibility) }
         grants = current
     }

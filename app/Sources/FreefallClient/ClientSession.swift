@@ -111,6 +111,8 @@ public struct SessionEvents {
     public var clock: (ClockReport) -> Void = { _ in }
     public var say: (String) -> Void = { _ in }
     public var error: (ErrorEvent) -> Void = { _ in }
+    /// Local capture only. A remote error message is never permission evidence.
+    public var captureInterrupted: (ScreenCaptureInterruption) -> Void = { _ in }
     // Local overlay only. Policy replies never represent a user decision.
     public var confirmationShown: (ConfirmRequest) -> Void = { _ in }
     public var confirmationAnswered: (String, Bool) -> Void = { _, _ in }
@@ -457,11 +459,8 @@ public final class ClientSession {
         connection.onOpen = nil
         connection.onClose = nil
         halt(nack: nil)
-        (appObservers + screenObservers).forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
-        appObservers.removeAll()
-        screenObservers.removeAll()
+        stopCaptureRetries()
         capturing = true  // no more retries
-        cancelCaptureRestart()
         capturer?.stop()
         // Electron apps and browsers asked for their accessibility tree go
         // back as they were: here, not on a capture restart inside the session.
@@ -731,10 +730,10 @@ public final class ClientSession {
                 }
             }
         }
-        c.onStop = { [weak self, weak c] _ in
+        c.onStop = { [weak self, weak c] error in
             DispatchQueue.main.async {
                 guard let self, let c else { return }
-                self.captureStopped(c)
+                self.captureStopped(c, error: error)
             }
         }
         cancelCaptureRestart()  // this start replaces it (Private mode's own retry)
@@ -743,7 +742,7 @@ public final class ClientSession {
         Task {
             do { try await c.start() } catch {
                 await MainActor.run {
-                    self.captureStartFailed(c, error: error, permitted: ScreenCapturer.hasPermission)
+                    self.captureStartFailed(c, error: error, permitted: c.options.preflight())
                 }
             }
         }
@@ -773,8 +772,13 @@ public final class ClientSession {
     /// place of a sleeping monitor). Without a restart the brain keeps the
     /// last frame for good and the model acts on a picture of the lock
     /// screen.
-    func captureStopped(_ source: ScreenCapturer) {
-        guard restartsCapture(source), captureRestart == nil else { return }
+    func captureStopped(_ source: ScreenCapturer, error: Error? = nil) {
+        guard restartsCapture(source) else { return }
+        if let error, ScreenCaptureInterruption.reason(for: error) != nil {
+            captureStartFailed(source, error: error, permitted: false)
+            return
+        }
+        guard captureRestart == nil else { return }
         scheduleCaptureRestart(of: source, why: "capture: stopped by the system")
     }
 
@@ -789,6 +793,13 @@ public final class ClientSession {
     func cancelCaptureRestart() {
         captureRestart?.cancel()
         captureRestart = nil
+    }
+
+    private func stopCaptureRetries() {
+        cancelCaptureRestart()
+        (appObservers + screenObservers).forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        appObservers.removeAll()
+        screenObservers.removeAll()
     }
 
     /// A frame got through: the last interruption is over, and the next one
@@ -854,11 +865,17 @@ public final class ClientSession {
         capturing = false
         let cause = error as NSError
         let message: String
-        if !permitted {
-            // A later wake must not retry a stream that no longer has permission.
-            cancelCaptureRestart()
+        let interruption = ScreenCaptureInterruption.reason(for: error) ?? (permitted ? nil : .permission)
+        if let interruption {
+            // Opening System Settings itself can trigger a private-app retry.
+            // Wait for an explicit reconnect, even if preflight still says yes.
+            stopCaptureRetries()
             captureRestarts = 0
-            message = "Check Screen Recording permission"
+            captureEpoch = UUID()
+            source.stop()
+            lastScreenFrameAt = nil
+            clearLinkedHistory()
+            message = interruption.message
         } else if cause.domain == "StarDive", cause.code == 2 {
             message = source.options.targetApp == nil ? "Choose an app to share" : "Show the shared app's window"
         } else {
@@ -881,6 +898,7 @@ public final class ClientSession {
         lastCaptureFailure = message
         overlay?.model.showError(message)
         events.error(ErrorEvent(code: "capture_start", message: message))
+        if let interruption { events.captureInterrupted(interruption) }
     }
 
     /// False when target-app capture refused (app not on screen yet) or the
@@ -896,7 +914,7 @@ public final class ClientSession {
         let ws = NSWorkspace.shared.notificationCenter
         let retry: (Notification) -> Void = { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                guard let self, self.connection.isOpen, !self.capturing else { return }
+                guard let self, !self.appObservers.isEmpty, self.connection.isOpen, !self.capturing else { return }
                 self.capturer?.stop()
                 self.events.log("capture: retrying target app")
                 self.startCapture()

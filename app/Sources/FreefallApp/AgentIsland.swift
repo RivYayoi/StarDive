@@ -459,6 +459,10 @@ struct AgentIsland: View {
                         .buttonStyle(SeedActionLink())
                 }
                 Spacer(minLength: 0)
+            } else if state.needsScreenPermissionHelp {
+                Button(tr("检查录屏权限", "Check Screen Recording")) { state.showSettings(.privacy) }
+                    .buttonStyle(SeedPrimaryButton())
+                Spacer(minLength: 0)
             } else {
                 if state.needsTarget {
                     Button(tr("选择应用…", "Choose app…")) { state.showSettings(.privacy) }

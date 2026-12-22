@@ -1,3 +1,4 @@
+import FreefallClient
 import FreefallCore
 import SwiftUI
 
@@ -18,18 +19,57 @@ enum PermissionRepair {
         }
     }
 
+    static let refusedKey = "screenCaptureRefusedAfterPreflight"
     static let resumeKey = "permissionsToCheckAfterRestart"
 }
 
 extension AppState {
+    static var screenPermissionMessage: String {
+        tr("当前 StarDive 的录屏权限未生效，请检查授权。", "Screen Recording is unavailable for this copy of StarDive.")
+    }
+
+    static var screenStoppedMessage: String {
+        tr("屏幕共享已停止。需要继续时，请重新连接。", "Screen sharing stopped. Reconnect to resume.")
+    }
+
+    var screenCaptureRefused: Bool { defaults.bool(forKey: PermissionRepair.refusedKey) }
+    var needsScreenPermissionHelp: Bool {
+        arkCaptureIssue == ScreenCapturer.needsScreenRecording ||
+            (answerIsProblem && inputProblem?.id == "screen-recording" && inputProblem?.full == answer)
+    }
+
     var resettingPermission: Bool { permissionRepairs.values.contains(.resetting) }
 
     /// A stream that failed to start while permission was off does not
     /// recover just because preflight changes. Never reconnect over a task.
     func canReconnectCapture(_ grants: InputReadiness.Permissions) -> Bool {
         grants.screenRecording && grants.accessibility && !grants.screenFramesSeen
-            && status == .connected && arkCaptureIssue != nil && !canStop && !needsTarget
+            && (status == .connected || (status == .off && needsScreenPermissionHelp))
+            && arkCaptureIssue != nil && !canStop && !needsTarget && !needsRaixisSignIn
             && !resettingPermission && disclosureAccepted
+    }
+
+    /// Opening settings is separate from requesting authorization. Only an
+    /// explicit first-run request may present a recording permission dialog.
+    @MainActor
+    func openScreenRecordingSettings(
+        fromSetup: Bool = false,
+        open: @MainActor (Bool, Date?) -> Void = { request, frame in
+            PermissionActions.openSettings(for: PermissionKind.screenRecording.settingsPane,
+                                           lastScreenFrame: frame, requestScreenRecording: request)
+        }
+    ) {
+        let request = fromSetup && !onboarded && !screenCaptureRefused &&
+            permissionRepairs[.screenRecording] == nil && !needsScreenPermissionHelp
+        open(request, permissionFrame)
+    }
+
+    /// Only the permission panel can explicitly retry a refused capture.
+    func reconnectAfterPermissionCheck() {
+        guard canReconnectCapture(currentPermissions()) else { return }
+        defaults.removeObject(forKey: PermissionRepair.refusedKey)
+        barDetail = ""
+        connect()
     }
 
     @MainActor
@@ -108,12 +148,26 @@ struct PermissionRepairControls: View {
         return names.isEmpty ? nil : names.joined(separator: tr("」和「", " and "))
     }
 
+    private var showScreenHelp: Bool {
+        state.screenCaptureRefused || missing.contains(.screenRecording)
+    }
+
     @ViewBuilder private var guidance: some View {
-        if missing.contains(where: { state.permissionRepairs[$0] == nil }) {
+        if showScreenHelp {
+            let path = preview ? "/Applications/StarDive.app" : (Bundle.main.bundlePath as NSString).abbreviatingWithTildeInPath
+            Text(verbatim: "StarDive \(StarDive.version)  ·  \(path)")
+                .font(T.callout).foregroundStyle(P.ink2).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            PreferenceHint(tr("请在「录屏与系统录音」中打开 StarDive。开关已打开却仍弹窗？请重新添加当前应用。",
+                              "Turn on StarDive in Screen & System Audio Recording. If it’s already on and the prompt returns, add this copy again."), color: P.hold)
+            PreferenceHint(tr("1. 退出其他副本，弹出安装镜像。在访达中核对当前应用。\n2. 打开录屏的系统设置。如果有旧的 StarDive，选中后点「−」移除。\n3. 点「+」添加访达中显示的这份应用，打开开关，按系统提示重启。",
+                              "1. Quit other copies and eject the installer. Reveal this copy in Finder.\n2. In Screen Recording settings, select the old StarDive entry if present and click −.\n3. Click + to add this copy, turn it on and restart if prompted."))
+        }
+        if !showScreenHelp && missing.contains(where: { state.permissionRepairs[$0] == nil }) {
             PreferenceHint(tr("开关已打开？请先重启 StarDive 检查权限。升级后仍未生效时，再单独重置对应权限。",
                               "Already switched on? Restart StarDive first. If access still fails after an update, reset only the affected permission."))
         }
-        if let name = names(at: .checked) {
+        if !showScreenHelp, let name = names(at: .checked) {
             PreferenceHint(tr("如果「\(name)」开关已打开，请重置对应的旧记录，再为当前版本授权。",
                               "If StarDive is already enabled under \(name), reset that entry and allow this copy of StarDive."))
         }
@@ -132,13 +186,17 @@ struct PermissionRepairControls: View {
         if failed != nil || manual != nil {
             let failure = failed.map { tr("未能重置「\($0)」。", "Couldn’t reset \($0). ") } ?? ""
             let recheck = manual.map { tr("重启后「\($0)」仍未生效。", "StarDive still can’t use \($0) after restart. ") } ?? ""
-            PreferenceHint(failure + recheck + tr("请在系统设置中用「−」移除旧条目，再用「+」添加访达中显示的这份 StarDive，开启后重启。",
-                                                  "Remove the old entry with − in System Settings. Use + to add the copy shown in Finder, turn it on and restart StarDive."), color: P.hold)
+            if !showScreenHelp || state.permissionRepairs[.accessibility] == .manual || state.permissionRepairs[.accessibility] == .failed {
+                PreferenceHint(failure + recheck + tr("请在系统设置中用「−」移除旧条目，再用「+」添加访达中显示的这份 StarDive，开启后重启。",
+                                                      "Remove the old entry with − in System Settings. Use + to add the copy shown in Finder, turn it on and restart StarDive."), color: P.hold)
+            } else if failed != nil {
+                PreferenceHint(failure, color: P.danger)
+            }
         }
     }
 
     var body: some View {
-        if !missing.isEmpty {
+        if !missing.isEmpty || state.screenCaptureRefused {
             VStack(alignment: .leading, spacing: 9) {
                 guidance
                 HStack(spacing: 14) {

@@ -91,6 +91,7 @@ extension SettingsView {
     }
 
     @ViewBuilder var privacy: some View {
+        permissionsSection
         PreferenceGroup(tr("共享范围", "Sharing scope"), icon: "rectangle.on.rectangle") {
             SharingControls(state: state, apps: apps)
             Label(state.sendingText, systemImage: state.captureMode == .app ? "lock" : "display")
@@ -102,7 +103,6 @@ extension SettingsView {
                              tr("关闭后，模型看不到指针、提示和指令面板。系统截图仍会显示它们。",
                                 "When off, the model cannot see the pointer, notices or command panel. They still appear in macOS screenshots."), $state.letModelSeeFreefall)
         }.onAppear { apps = preview ? ["Notes", "Safari"] : Self.appChoices(state.privateApp) }
-        permissionsSection
         memorySection
         appNotesSection
     }
@@ -154,9 +154,13 @@ extension SettingsView {
                 }
             }
 
-            permissionRow(.screenRecording, granted.screenRecording,
-                          sawFrame: !granted.screenRecording && InputReadiness.framesSeen(lastFrame: state.permissionFrame)) {
-                PermissionsModel.open("Privacy_ScreenCapture", lastScreenFrame: state.permissionFrame)
+            let refused = state.screenCaptureRefused
+            PermissionSettingRow(name: PermissionKind.screenRecording.displayName(),
+                                 allowed: granted.screenRecording && !refused, request: false,
+                                 sawFrame: !granted.screenRecording && InputReadiness.framesSeen(lastFrame: state.permissionFrame),
+                                 repair: refused ? .manual : state.permissionRepairs[.screenRecording]) {
+                guard !preview else { return }
+                state.openScreenRecordingSettings()
             }
             .disabled(state.resettingPermission)
             permissionRow(.accessibility, granted.accessibility) {
@@ -166,15 +170,15 @@ extension SettingsView {
             if !preview, let note = ControlPermission.displayNote() {
                 PreferenceHint(note)
             }
-            PermissionRepairControls(state: state, missing: missingResettable)
             if state.canReconnectCapture(granted) {
-                PreferenceRow(tr("权限已开启，但还没收到共享画面", "Access is allowed, but no shared frame has arrived")) {
-                    Button(tr("重新连接", "Reconnect")) {
-                        guard !preview, state.canReconnectCapture(state.currentPermissions()) else { return }
-                        state.retryArkAccess()
+                PreferenceRow(tr("重新验证当前应用能否录屏", "Verify capture for this copy of StarDive")) {
+                    Button(tr("验证录屏并连接", "Check and reconnect")) {
+                        guard !preview else { return }
+                        state.reconnectAfterPermissionCheck()
                     }
                 }
             }
+            PermissionRepairControls(state: state, missing: missingResettable)
             permissionRow(.microphone, preview ? granted.microphone == .allowed : mic.status == .authorized,
                           request: preview ? granted.microphone == .notAsked : mic.status == .notDetermined) {
                 Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }

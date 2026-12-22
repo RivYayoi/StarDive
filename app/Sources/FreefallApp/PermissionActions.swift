@@ -21,7 +21,8 @@ enum PermissionActions {
     }
 
     @MainActor
-    static func openSettings(for pane: String, forcePrompt: Bool = false, lastScreenFrame: Date? = nil) {
+    static func openSettings(for pane: String, forcePrompt: Bool = false, lastScreenFrame: Date? = nil,
+                             requestScreenRecording: Bool = false) {
         registerCurrentBundle()
         switch PermissionKind(settingsPane: pane) {
         case .microphone:
@@ -30,9 +31,11 @@ enum PermissionActions {
                 return
             }
         case .screenRecording:
-            if PermissionsModel.shouldRequestScreenRecording(preflight: CGPreflightScreenCaptureAccess(),
-                                                             lastFrame: lastScreenFrame),
-               prompted.insert(.screenRecording).inserted || forcePrompt {
+            // Recovery is navigation only. A refused or stale entry must
+            // never bring back the same modal on top of System Settings.
+            if requestScreenRecording,
+               PermissionsModel.shouldRequestScreenRecording(preflight: CGPreflightScreenCaptureAccess(), lastFrame: lastScreenFrame),
+               prompted.insert(.screenRecording).inserted {
                 _ = CGRequestScreenCaptureAccess()
             }
         case .accessibility:

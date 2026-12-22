@@ -299,7 +299,7 @@ struct OnboardingView: View {
         return perms.grants ?? state.currentPermissions()
     }
     var axGranted: Bool { reportedPermissions.accessibility }
-    var screenGranted: Bool { reportedPermissions.screenRecording }
+    var screenGranted: Bool { reportedPermissions.screenRecording && (previewGrants != nil || !state.screenCaptureRefused) }
     var micGranted: Bool { previewGrants?[2] ?? (mic.status == .authorized) }
     var grants: [Bool] { [axGranted, screenGranted, micGranted] }
     var grantedCount: Int { grants.filter { $0 }.count }
@@ -387,8 +387,10 @@ struct OnboardingView: View {
                     openedPanes.insert(p.pane)
                     if isMic {
                         Task { await mic.resolve { PermissionsModel.open(p.pane) } }
+                    } else if i == 1 {
+                        state.openScreenRecordingSettings(fromSetup: true)
                     } else {
-                        PermissionsModel.open(p.pane, lastScreenFrame: state.permissionFrame)
+                        PermissionsModel.open(p.pane)
                     }
                 }
                 .buttonStyle(SeedSecondaryButton())
