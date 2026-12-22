@@ -695,6 +695,7 @@ public final class ClientSession {
         }
         c.onError = { [weak self] e in
             DispatchQueue.main.async {
+                self?.initialRequest?.preview = false
                 self?.events.log(e)
                 if e.contains("target app exited") { self?.capturing = false }
                 if e == ScreenCapturer.needsAccessibility {
@@ -816,6 +817,40 @@ public final class ClientSession {
             refreshElements(seq: frame.seq, mapping: latest)
         }
         tap?.resetKillSwitch()
+    }
+
+    // The headless client's --text is one request. For a preview, a state
+    // report can start it before the fallback if the screen context is ready.
+    var reportedTableFrame: UInt32?
+    struct InitialTextFocus: Equatable {
+        let frame: UInt32
+        let app: ProcessIdentity
+
+        func matches(_ previous: Self?, pid: pid_t?, invalidThrough: UInt32?) -> Bool {
+            previous == self && app.pid == pid && (invalidThrough.map { frame > $0 } ?? true)
+        }
+    }
+    private var initialRequest: (preview: Bool, focus: InitialTextFocus?, submit: () -> Void)?
+
+    package func afterInitialContext(live: Bool, submit: @escaping () -> Void) {
+        guard !stopped, !takeoverPending else { return }
+        let preview = !live && config.captureEnabled && (config.mode == .guide || config.mode == .dryRun)
+        initialRequest = (preview, nil, submit)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.submitInitialRequest() }
+    }
+
+    func submitInitialRequest(after state: ClientState? = nil) {
+        guard let request = initialRequest else { return }
+        if let state {
+            guard request.preview, let frame = history.latest, framesHeld == nil,
+                  connection.droppedFrames == 0, lastCaptureFailure == nil, state.ax_focus != nil else { return }
+            if config.targetApp != nil {
+                guard reportedTableFrame == frame.seq else { return }
+            } else if state.frontmost_app == nil { return }
+        }
+        initialRequest = nil
+        guard !stopped, !takeoverPending else { return }
+        request.submit()
     }
 
     /// `replay: true` (History's replay) asks the brain to start it as a
@@ -1182,6 +1217,7 @@ public final class ClientSession {
 
     func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool) {
         guard connection.isOpen else { return }
+        reportedTableFrame = seq
         let size = [mapping.shotW, mapping.shotH]
         // Adding or removing a row beyond the limit can change only the truncation flag.
         if let last = lastTable, last.size == size, last.truncated == truncated,
@@ -1277,12 +1313,19 @@ public final class ClientSession {
         // command may have made stale, however late the read arrives.
         let trusted = AXPermission.trusted
         let mayRefresh = trusted && !stopped && framesHeld == nil
+        var currentPreview: InitialTextFocus?
         if trusted, !readingFocus, linkedSelection == nil || mayRefresh {
             readingFocus = true
             let app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
             let after = reports.command
             let began = clock.now()
-            let identity = reports.needsIdentity(at: began) && mayRefresh ? app.flatMap { ProcessIdentity.of($0.processIdentifier) } : nil
+            // A focus read finishes asynchronously. The next state may belong
+            // to another process or to another screen.
+            let previewFrame = initialRequest?.preview == true && mayRefresh && !force ? history.latest?.seq : nil
+            let identity = (previewFrame != nil || reports.needsIdentity(at: began)) && mayRefresh
+                ? app.flatMap { ProcessIdentity.of($0.processIdentifier) } : nil
+            let preview = previewFrame.flatMap { seq in identity.map { InitialTextFocus(frame: seq, app: $0) } }
+            currentPreview = preview
             let ticket = generation
             let session = sessionID
             DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -1296,6 +1339,7 @@ public final class ClientSession {
                     self.linkedFocusPID = scoped ? app?.processIdentifier : nil
                     self.lastFocusAfter = after
                     self.reports.read(started: began, app: identity)
+                    self.initialRequest?.focus = preview
                 }
             }
         }
@@ -1324,6 +1368,10 @@ public final class ClientSession {
             data = .object(o)
         }
         connection.send(Envelope(type: EventType.clientState, session: sessionID, ts: clock.now(), data: data))
+        if let currentPreview, lastFocusAfter == reports.command, capturer?.stopped == false,
+           currentPreview.matches(initialRequest?.focus, pid: focusPID, invalidThrough: invalidThrough) {
+            submitInitialRequest(after: s)
+        }
     }
 
     // MARK: - Incoming
@@ -2099,6 +2147,7 @@ public final class ClientSession {
     /// Never blocks the main thread indefinitely if `work` is stuck in a slow AX IPC call:
     /// waits briefly for in-flight execution to drain, then falls back to thread-safe direct release.
     func halt(nack scope: NackScope?) {
+        if scope != nil { initialRequest = nil }
         decisionAudio.removeAll()
         let interruptPlan = scope == .userInput && config.interruptsOnInput && (planning || seedResponding) && !takeoverPending
         planning = false
