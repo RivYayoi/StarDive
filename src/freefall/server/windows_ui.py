@@ -15,19 +15,53 @@ import sys
 import threading
 import uuid
 
+from ..windows_pipe import lines
+
 _enabled = False
 _loop = None
 _session = None
 _pending = {}
+_previous = None
+_prepared_mic = None
+
+
+def take_microphone():
+    """Each live agent gets a fresh detector, never a previous call's buffers."""
+    global _prepared_mic
+    if _prepared_mic is not None:
+        mic, _prepared_mic = _prepared_mic, None
+        return mic
+    from ..audio.windows_frontend import Microphone
+
+    return Microphone()
 
 
 def start():
-    global _enabled
+    global _enabled, _previous, _prepared_mic
     _enabled = True
+    if os.environ.get("STARDIVE_FILTER_MIC") == "1":
+        # No dependency on the UI sending PCM: the island waits for live_on.
+        send("mic_loading")
+        try:
+            _prepared_mic = take_microphone()
+        except Exception:
+            send("mic_failed")
+            raise RuntimeError("Windows microphone initialization failed") from None
+        send("mic_ready")
+    incoming = lines(sys.stdin.buffer)
+    # One launcher-owned pipe per job. Consume the optional private preamble
+    # before starting the regular reader; history cannot be an approval/PCM message.
+    if os.environ.pop("STARDIVE_CONTEXT_PIPE", "") == "1":
+        _previous = json.loads(next(incoming))
+    if os.environ.get("STARDIVE_SPEAKER", "off") != "off":
+        # Import native speech libraries before the input reader blocks in stdin.
+        from importlib import import_module
+
+        import_module("freefall.audio.windows_speaker")
 
     def reader():
         try:
-            for line in sys.stdin.buffer:
+            for line in incoming:
                 if not _loop or len(line) > 4096:
                     continue
                 try:
@@ -48,11 +82,72 @@ def attach(session):
         return False
     _loop = asyncio.get_running_loop()
     _session = session
+    provider = os.environ.get("STARDIVE_MEMORY_PROVIDER")
+    if provider in ("ark", "raixis") and session.cfg.provider.startswith(provider + ":"):
+        from .windows_memory import Memory
+
+        try:
+            store = Memory(provider)
+            if store.enabled:
+                session.desktop_memory = store
+                session.set_memory(store.context())
+                restore_context(session, _previous)
+        except (OSError, ValueError):
+            send("status", label="本机记忆不可用")
     # Only this launcher's authenticated session may use its safety preference.
     # The gate still denies forbidden actions and asks for close/quit.
     if os.environ.get("STARDIVE_CONFIRM_RISKY") == "0":
         session.confirmations = False
     return True
+
+
+def restore_context(session, previous):
+    """Rebase monotonic stamps between Windows' one-job Python processes."""
+    from .session import GUIDE_HISTORY, HISTORY_TTL_S, TASK_HISTORY
+
+    if not isinstance(previous, dict) or session.desktop_memory is None:
+        return
+    now = session.clock.now()
+    for stamp, mode, question, answer, user in previous.get("tasks", [])[-TASK_HISTORY:]:
+        t = session.clock.from_mono(stamp)
+        if 0 <= now - t <= HISTORY_TTL_S:
+            session._history.append((t, mode, question, answer, user))
+    for stamp, question, answer in previous.get("guide", [])[-GUIDE_HISTORY:]:
+        t = session.clock.from_mono(stamp)
+        if 0 <= now - t <= HISTORY_TTL_S:
+            session._guide_history_times.append(t)
+            session.guide_history.append((question, answer))
+
+
+def save_context(session):
+    from .windows_memory import clean
+
+    # Only the native process receives this bounded state. No task logs or webviews.
+    t0 = session.clock.t0_mono
+    tasks = [
+        [t0 + t, mode, question, answer, user]
+        for t, mode, q, a, user in session._history
+        if (question := clean(q, 300)) and (answer := clean(a, 400))
+    ]
+    guide = [
+        [t0 + t, question, answer]
+        for t, (q, a) in zip(session._guide_history_times, session.guide_history, strict=True)
+        if (question := clean(q, 300)) and (answer := clean(a, 600))
+    ]
+    send("private_context", value=dict(tasks=tasks, guide=guide))
+
+
+async def _filter_packets(session, agent):
+    # Keep stop requests and screen acknowledgements independent of CPU inference.
+    try:
+        while agent.mic_packets and session.live is agent and not session._closed:
+            pcm = await asyncio.to_thread(agent.windows_input.push, agent.mic_packets.popleft())
+            if session.live is agent and not session._closed and not agent.mic_overflow:
+                agent.feed_audio(pcm)
+    except Exception:
+        if session.live is agent:
+            send("problem", code="audio", text="本地语音过滤异常，已停止通话。")
+            await session.live_stop()
 
 
 def _receive(msg):
@@ -72,6 +167,21 @@ def _receive(msg):
             except ValueError:
                 return
             if len(pcm) == 2048:
+                stream = getattr(session.live, "windows_input", None)
+                if stream is not None:
+                    agent = session.live
+                    if agent.mic_overflow:
+                        return
+                    if len(agent.mic_packets) >= 8:
+                        agent.mic_overflow = True
+                        agent.mic_packets.clear()
+                        send("problem", code="audio", text="本机处理积压，已停止通话。")
+                        asyncio.create_task(session.live_stop())
+                        return
+                    agent.mic_packets.append(pcm)
+                    if agent.mic_task is None or agent.mic_task.done():
+                        agent.mic_task = asyncio.create_task(_filter_packets(session, agent))
+                    return
                 session.live.feed_audio(pcm)
         return
     key = msg.get("id")
