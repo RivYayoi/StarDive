@@ -242,10 +242,25 @@ def test_size_over_cap_refused_and_deleted(gh, feed_dir, key, tmp_path):
     priv, keys = key
     d = release(feed_dir, "0.3.0", priv)
     (d / "StarDive-macOS.dmg").write_bytes(DMG + b"more")
+    # The client rejects this response before reading its body. Do not wait for a second request.
+    gh.close_after = {"StarDive-macOS.dmg"}
     out_dir = tmp_path / "dl"
     with pytest.raises(UpdateError, match="larger than the signed manifest"):
         update.download("0.2.0", out_dir, "macos-arm64", feed(gh, keys))
     assert list(out_dir.iterdir()) == []
+
+
+def test_only_the_designated_asset_ends_the_connection(gh, feed_dir):
+    folder = feed_dir / "v0.3.0"
+    folder.mkdir()
+    gh.close_after = {"oversized"}
+    for name in ("oversized", "ordinary"):
+        (folder / name).write_bytes(b"sample")
+        path = f"/{update.FEED_REPO}/releases/download/v0.3.0/{name}"
+        request = Mock(headers={}, path=path, close_connection=False)
+        gh.server.RequestHandlerClass.do_GET(request)
+        request._send.assert_called_once_with(b"sample", "application/octet-stream")
+        assert request.close_connection is (name == "oversized")
 
 
 def test_short_download_refused(gh, feed_dir, key, tmp_path):
@@ -282,6 +297,16 @@ def test_timeout(gh, feed_dir, key):
     gh.delay = 1.0
     with pytest.raises(UpdateError, match="did not answer"):
         update.check("0.2.0", "macos-arm64", feed(gh, keys), timeout=0.2)
+
+
+def test_shutdown_discards_a_pending_delayed_reply(feed_dir):
+    # An accepted handler can reach the delay after teardown has already begun.
+    with FakeGitHub(feed_dir) as gh:
+        gh.delay = 0.01
+        pending = Mock(headers={}, path=f"/api/repos/{update.FEED_REPO}/releases", close_connection=False)
+    gh.server.RequestHandlerClass.do_GET(pending)
+    pending._send.assert_not_called()
+    assert pending.close_connection is True
 
 
 def test_requests_carry_no_cookies_auth_or_body(gh, feed_dir, key, tmp_path, monkeypatch):
