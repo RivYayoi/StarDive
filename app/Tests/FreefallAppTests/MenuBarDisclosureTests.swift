@@ -25,3 +25,20 @@ import Testing
     state.status = .off
     #expect(!state.menuBarAccessibilityLabel(sending: next.detail).contains(next.detail))
 }
+
+@Test func raixisDisclosesTheReportedHostIndependentlyOfASavedLocalAddress() {
+    var lookups: [String] = []
+    func recipients(_ saved: String?) -> [String] {
+        Disclosure.recipients(provider: RaixisAccount.providerName, liveProvider: nil, openAIKey: false,
+                              localBaseURL: saved, brainSpecs: ["ollama:fixture", "off"],
+                              baseURL: { vendor in
+                                  lookups.append(vendor)
+                                  return "https://reported.example.test"
+                              })
+    }
+    let current = recipients(nil)
+    #expect(current == ["Raixis", "the Ollama server at reported.example.test"])
+    #expect(recipients("https://previous.example.test") == current)
+    #expect(lookups == ["ollama", "ollama"])
+    #expect(!Disclosure.Consent(accepted: ["Raixis"]).covers(current))
+}
