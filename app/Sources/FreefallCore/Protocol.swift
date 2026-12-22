@@ -524,6 +524,7 @@ public struct GuidePoints: Codable, Equatable, Sendable {
 public struct SessionCreated: Codable, Equatable, Sendable {
     public var display_segments: Bool? = nil
     public var discard_audio: Bool? = nil
+    public var speech_fallback_id: Bool? = nil
     public var guide_points: Bool? = nil
     public var routines: Bool? = nil
     public var session: String
@@ -551,6 +552,8 @@ public enum AgentLabel: String, Codable, CaseIterable, Sendable {
 public struct LabelUpdated: Codable, Equatable, Sendable {
     public var label: String
     public var detail: String?
+    /// A malformed optional acknowledgement must not prevent handling a pause.
+    public var nack_id: JSONValue?
     public init(label: String, detail: String? = nil) {
         self.label = label
         self.detail = detail
@@ -769,11 +772,13 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
     /// Push to talk only: the brain could not transcribe the recording, so the
     /// app may transcribe its own copy on device (docs/PROTOCOL.md).
     public var speech_fallback: Bool?
+    public var audio_end_id: String?
 
-    public init(code: String, message: String, speech_fallback: Bool? = nil) {
+    public init(code: String, message: String, speech_fallback: Bool? = nil, audio_end_id: String? = nil) {
         self.code = code
         self.message = message
         self.speech_fallback = speech_fallback
+        self.audio_end_id = audio_end_id
     }
 }
 

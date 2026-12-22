@@ -337,6 +337,7 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = StarDive.capabilities
+        if config.onDeviceSpeech != nil { c.append("audio.fallback_id") }
         if supportsSingleWindow { c.append("input.single_window") }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
@@ -431,7 +432,7 @@ public final class ClientSession {
         captureEpoch = UUID()
         tableEpoch = UUID()
         stopped = true
-        speechGeneration = UUID()
+        invalidateTalk()
         linkedCapture?.stop()
         linkedCapture = nil
         Self.clearCurrentIf(self)
@@ -526,6 +527,7 @@ public final class ClientSession {
         brainVerified = true
         guidePointsEnabled = c.guide_points == true && config.mode == .guide
         canDiscardAudio = c.discard_audio == true
+        requiresAudioEndID = c.speech_fallback_id == true
         if let selected = linkedSelection {
             startLinkedCapture(selected)
             guard linkedCapture != nil else { return false }
@@ -601,6 +603,8 @@ public final class ClientSession {
     private var captureEpoch = UUID()
     private var guidePointsEnabled = false
     private var canDiscardAudio = false
+    private var requiresAudioEndID = false
+    private var pendingEscapeID: String?
     private var _surfaceEpoch = UUID()
     private var invalidThrough: UInt32?
     private var surfaceEpoch: UUID { generationLock.withLock { _surfaceEpoch } }
@@ -908,9 +912,9 @@ public final class ClientSession {
 
     // MARK: - Outgoing
 
-    func send<T: Encodable>(_ type: String, _ payload: T) {
+    func send<T: Encodable>(_ type: String, _ payload: T, id: String = Envelope.newID()) {
         guard mayTalk, let data = try? JSONValue.from(payload) else { return }
-        connection.send(Envelope(type: type, session: sessionID, ts: clock.now(), data: data))
+        connection.send(Envelope(type: type, id: id, session: sessionID, ts: clock.now(), data: data))
     }
 
     /// Keep the upstream in-place stream retarget. Retire the audio, commands,
@@ -1023,16 +1027,36 @@ public final class ClientSession {
         private let lock = NSLock()
         private var pcm = Data()
         private var keeping = false
+        private var endID: String?
 
-        func begin(keeping on: Bool) { lock.withLock { pcm = Data(); keeping = on } }
-        func end() { lock.withLock { keeping = false } }
+        func begin(keeping on: Bool) {
+            lock.withLock {
+                pcm = Data()
+                keeping = on
+                endID = nil
+            }
+        }
+
+        func end(id: String) {
+            lock.withLock {
+                if keeping { endID = id }
+                keeping = false
+            }
+        }
         func keep(_ chunk: Data) {
             lock.withLock {
                 if keeping, pcm.count + chunk.count <= SpeechFallback.maxBytes { pcm.append(chunk) }
             }
         }
-        /// The recording, emptied: used once.
-        func take() -> Data { lock.withLock { defer { pcm = Data() }; return pcm } }
+        /// Only the matching release can consume this recording. Older brains omit the ID.
+        func take(id: String?, required: Bool) -> Data? {
+            lock.withLock {
+                guard let endID, id == endID || (!required && id == nil) else { return nil }
+                self.endID = nil
+                defer { pcm = Data() }
+                return pcm
+            }
+        }
         var copy: Data { lock.withLock { pcm } }
     }
 
@@ -1062,7 +1086,7 @@ public final class ClientSession {
     }
 
     func finishOnDevice(_ text: String, after e: ErrorEvent, token: UUID) {
-        guard speechGeneration == token, !stopped else { return }
+        guard speechGeneration == token, !closed, !stopped else { return }
         guard !text.isEmpty else {
             overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
             events.error(e)
@@ -1085,10 +1109,15 @@ public final class ClientSession {
         talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
+    private func invalidateTalk() {
+        speechGeneration = UUID()
+        talk.begin(keeping: false)
+    }
+
     /// Cancel just this recording if an approval intervenes. Older brains
     /// cannot discard an utterance separately, so use their safe stop path.
     public func discardAudio() {
-        talk.begin(keeping: false)
+        invalidateTalk()
         if canDiscardAudio {
             send(EventType.inputAudioEnd, ["discard": true])
         } else {
@@ -1101,8 +1130,8 @@ public final class ClientSession {
     /// carries none: the pointer is then on the popover, not on the app.
     @discardableResult
     public func endAudio(references: GuidePoints? = nil) -> Bool {
-        talk.end()
-        let p = Displays.pointer
+        let id = Envelope.newID()
+        talk.end(id: id)
         struct End: Encodable {
             let pointer: ClientState.Point?
             let guide_points: GuidePoints?
@@ -1113,8 +1142,14 @@ public final class ClientSession {
         }
         // A Guide question has no instant click. In particular, never attach
         // a global cursor outside a privately shared window as a fallback.
-        let pointer: ClientState.Point? = config.mode == .guide ? nil : .init(x: p.x.rounded(), y: p.y.rounded())
-        send(EventType.inputAudioEnd, End(pointer: pointer, guide_points: references))
+        let pointer: ClientState.Point?
+        if config.mode == .guide {
+            pointer = nil
+        } else {
+            let p = Displays.pointer
+            pointer = .init(x: p.x.rounded(), y: p.y.rounded())
+        }
+        send(EventType.inputAudioEnd, End(pointer: pointer, guide_points: references), id: id)
         return true
     }
 
@@ -1160,6 +1195,8 @@ public final class ClientSession {
 
     /// Start Live. Send audio to the brain with `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil) {
+        // Switching to continuous audio retires a delayed push-to-talk retry.
+        invalidateTalk()
         resumeInput()
         if mayTalk, LiveProviders.isDoubao(provider) || provider == LiveProviders.seedRealtime {
             requestedDoubaoProvider = provider
@@ -1553,7 +1590,17 @@ public final class ClientSession {
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
                 if l.label == "Paused" || l.label == "Listening" {
-                    if l.label == "Paused" { speechGeneration = UUID() }
+                    if l.label == "Paused" {
+                        // A local stop already discarded its recording. Its acknowledgement
+                        // may arrive after a fresh press. Other pauses still revoke the copy.
+                        let acknowledged = pendingEscapeID != nil && l.nack_id?.string == pendingEscapeID
+                        pendingEscapeID = nil
+                        if !acknowledged || stopped || env.session != sessionID || sessionID == nil {
+                            invalidateTalk()
+                        } else {
+                            speechGeneration = UUID()
+                        }
+                    }
                     ordinaryTakeover = false
                     halt(nack: nil)
                 }
@@ -1710,8 +1757,9 @@ public final class ClientSession {
         case EventType.error:
             if let e = try? env.payload(ErrorEvent.self) {
                 if e.code == "audio", e.speech_fallback == true, config.onDeviceSpeech != nil {
-                    let pcm = talk.take()
-                    if stopped { return }
+                    guard !closed, !stopped,
+                          env.session == nil ? !requiresAudioEndID : env.session == sessionID,
+                          let pcm = talk.take(id: e.audio_end_id, required: requiresAudioEndID) else { return }
                     if !pcm.isEmpty {
                         let token = UUID()
                         speechGeneration = token
@@ -2357,8 +2405,7 @@ public final class ClientSession {
                 clearLinkedHistory()
             }
             events.stoppedInput()
-            speechGeneration = UUID()
-            talk.begin(keeping: false)
+            invalidateTalk()
             flushVoice()
             escapePressed()
         }
@@ -2400,7 +2447,9 @@ public final class ClientSession {
                     ordinaryTakeover = true
                 }
             }
-            send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released))
+            let id = Envelope.newID()
+            if scope == .escape && requiresAudioEndID { pendingEscapeID = id }
+            send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released), id: id)
             events.log("nack \(scope.rawValue) cmds=\(ids) released=\(released)")
         }
     }
