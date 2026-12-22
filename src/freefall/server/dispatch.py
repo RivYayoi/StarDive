@@ -16,7 +16,7 @@ from .. import draw
 from ..windows_timing import mark as timeline_mark
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
-from ..brain.completion import FolderGoal, folder_shortcut, result_only_navigation
+from ..brain.completion import folder_shortcut, result_only_navigation, selection_target
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain, chord_keys, opens_by_double_click
 from ..capture.ring import shows_after
 from ..clock import ActionTiming
@@ -762,7 +762,8 @@ class WireSink(Executor):
         opening = cmd.verb == "press" and chord_keys(cmd.args["keys"]) == {"cmd", "o"}
         goal = None
         if not action and task and (cmd.verb in ("click", "el_press", "el_point", "double") or opening):
-            goal, issue = FolderGoal.resolve(task, source)
+            allow_file = s.mode == "drive" and s.private_capture and (selecting or opening)
+            goal, issue = selection_target(task, source, allow_file=allow_file)
             # A missing or ambiguous source cannot authorize opening whatever
             # the shared window happens to have selected. Plain shortcuts
             # outside a named navigation request do not use this guard.
@@ -800,7 +801,7 @@ class WireSink(Executor):
                 if source.frame_seq < frame.seq or not latest or latest.frame_seq < source.frame_seq:
                     trace_guard("table_missing" if not latest else "table_stale")
                     return ExecResult(cmd, error="folder_target_changed")
-                current, issue = FolderGoal.resolve(task, latest)
+                current, issue = selection_target(task, latest, allow_file=allow_file)
                 if goal != current:
                     trace_guard(
                         issue

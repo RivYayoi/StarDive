@@ -552,3 +552,75 @@ def test_folder_demo_only_confirms_acknowledged_steps(monkeypatch, mode, task, r
             await s.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "file",
+        "quoted",
+        "plain_open",
+        "wrong_row",
+        "no_receipt",
+        "ambiguous",
+        "moved",
+        "became_folder",
+        "explicit_folder",
+    ],
+)
+def test_drive_file_open_requires_matching_selected_row(monkeypatch, case):
+    from brain_host import as_brain_host
+    from freefall.types import Frame
+    from test_completion_feedback import listing
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await folder_session("drive")
+        try:
+            s.platform = "macos"
+            names = ["Archive.txt", "Archive.txt" if case == "ambiguous" else "Archive old.txt"]
+
+            def refresh(change=False):
+                f = s.ring.push(Frame(b"new" if change else b"home", 1280, 831, s.clock.now()))
+                table = listing(f.seq, "Home", names)
+                table.elements[5]["value"] = "Folder" if change and case == "became_folder" else "Text"
+                table.elements[7]["value"] = "Text"
+                if change and case == "moved":
+                    table.elements[4]["y"] += 5
+                s.elements.put(table)
+
+            refresh()
+            select = "press #6" if case == "wrong_row" else "press #4"
+            brain = s.brain(model=FakeProvider(script=[select + "\npress cmd+o\n"]), planning=True)
+            brain.cfg.max_turns = 1
+            brain.cfg.app_response_timeout_s = 0.05
+            actions = []
+
+            async def request(*args, cmds):
+                assert "open_folder" not in cmds[0]
+                actions.append(cmds[0]["line"])
+                if case in ("moved", "became_folder"):
+                    refresh(True)
+                if case == "no_receipt":
+                    return dict(ok=True, observed={"via": "ax-focus"})
+                return dict(ok=True, observed={"via": "ax-value", "ax_result": "selected"})
+
+            s.request = request
+            task = {
+                "explicit_folder": "选中Archive.txt文件夹，然后按 Command+O",
+                "quoted": "选中「Archive.txt」，然后按 Command+O",
+                "plain_open": "打开Archive.txt",
+            }.get(case, "选中Archive.txt，然后按 Command+O")
+            result = await brain.run(task)
+            if case in ("file", "quoted", "plain_open"):
+                assert actions == ["press #4", "press cmd+o"]
+            else:
+                assert "press cmd+o" not in actions
+                if case == "wrong_row":
+                    assert not actions
+            assert result.status != "done"  # a selection receipt alone cannot prove the file opened
+        finally:
+            await s.close()
+
+    asyncio.run(run())
