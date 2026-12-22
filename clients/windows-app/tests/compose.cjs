@@ -6,10 +6,11 @@ const src=readFileSync(require.resolve("../ui/app.js"),"utf8");
 function island(prefs,defaultAsk=false,reply){
   const events={}, ids={}, tasks=[];
   const getElementById=id=>id==="settings"?null:(ids[id]??={
-    value:"",firstElementChild:{},lastElementChild:{},focus(){}
+    value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};}
   });
   const tauri={
     core:{invoke(name,payload){
+      if(name==="journal_ui")return Promise.resolve(true);
       if(name==="confirmation_default")return {catch(){return this;},then(fn){fn(defaultAsk);}};
       if(name==="request"){
         tasks.push(payload.req);
@@ -19,21 +20,22 @@ function island(prefs,defaultAsk=false,reply){
     event:{listen(name,fn){events[name]=fn;}}
   };
   vm.runInNewContext(src,{
+    crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
     window:{__TAURI__:tauri},document:{getElementById},addEventListener(){},
     localStorage:{getItem:()=>JSON.stringify(prefs),setItem(){}}
   });
   return {events,ids,tasks};
 }
-const p={drive:true,mode:"drive",scope:"app",label:"Sample",target:"123,456",provider:"ark"};
+const p={drive:true,mode:"drive",scope:"app",label:"Sample",target:"123,456",provider:"raixis"};
 const enter={key:"Enter",isTrusted:true};
-for(const provider of ["deepseek","unavailable"]){
+for(const provider of ["deepseek","ark","unavailable"]){
   const {ids,tasks}=island({...p,provider});
   ids.keyboard.onclick();
   ids.prompt.value="仅测试";
   ids.prompt.onkeydown(enter);
-  assert.equal(tasks.length,0);
-  assert.equal(ids.prompt.value,"仅测试");
-  assert.match(ids.caption.firstElementChild.textContent,/请选择模型服务/);
+  assert.equal(tasks.length,1);
+  assert.equal(tasks[0].provider,"raixis");
+  assert.equal(tasks[0].text,"仅测试");
 }
 for(const path of ["keyboard","caption","shortcut"]){
   const {events,ids,tasks}=island(p);
@@ -42,7 +44,7 @@ for(const path of ["keyboard","caption","shortcut"]){
   events.input({});
   assert.equal(tasks.length,0,"opening the editor must not launch a task or a permission dialog");
   assert.equal(ids.prompt.hidden,false);
-  assert.match(ids.destination.textContent,/方舟直连.*Sample/);
+  assert.match(ids.destination.textContent,/锐识网关.*Sample/);
   ids.prompt.onkeydown(enter);
   assert.equal(tasks.length,0);
   ids.prompt.value="查看样例";

@@ -229,3 +229,33 @@ def test_interleaved_call_cannot_change_which_reply_hit_the_limit(monkeypatch, n
     if name in ("computer", "vercel"):
         assert bool(output) is not limited
     assert provider.timing.truncated is limited
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_raixis_stop_during_an_incomplete_response(monkeypatch, stopped):
+    from freefall.config import RAIXIS_SEED, Config
+    from freefall.providers import get_provider
+
+    monkeypatch.setenv("RAIXIS_ACCESS_TOKEN", "offline-placeholder")
+    brain, _, backend, _ = make("", max_turns=1, verify_done=False)
+    brain.provider = get_provider(RAIXIS_SEED, Config(base_urls={"raixis": "https://example.invalid"}))
+
+    class Reply(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield data({"type": "response.output_text.delta", "delta": "click 640 3"})
+            if stopped:
+                brain.killswitch.trigger("user")
+
+    async def go():
+        async with responses(monkeypatch, Reply()) as requests:
+            result = await brain.run("select the item")
+            assert len(requests) == 1
+            return result
+
+    try:
+        result = asyncio.run(go())
+    finally:
+        brain.tasks.close()
+    assert _clicks(backend) == 0
+    assert result.status == ("stopped" if stopped else "error")
+    assert bool(result.failed_model) is not stopped

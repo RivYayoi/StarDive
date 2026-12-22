@@ -216,6 +216,38 @@ async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
         yield "".join(buffer)
 
 
+async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
+    """Mark event boundaries with None, including a missing final blank line."""
+    saw_data = False
+    async for line in _sse_lines(resp):
+        if not line:
+            yield None
+        elif line.startswith("data:"):
+            data = line[5:].strip()
+            if not data:
+                continue
+            saw_data = True
+            if data == "[DONE]":
+                yield data  # Let the caller distinguish a Chat terminator from EOF.
+                break
+            yield data
+    if not saw_data:
+        kind = resp.headers.get("content-type", "").split(";")[0] or "no content type"
+        raise ProviderError(f"{resp.url.host} sent no stream events (reply type {kind})")
+    yield None
+
+
+def model_not_found_hint(model_spec: str) -> str:
+    """After a 404: which model StarDive asked for, and where that name is
+    set (public #1276: a config model that was not the one used)."""
+    vendor = model_spec.partition(":")[0]
+    return (
+        f' StarDive asked this server for the model "{model_spec}", from the `provider` setting.'
+        " Pick a model the server has: in the app, Settings > Models; in ~/.config/stardive/config.toml,"
+        f' provider = "{vendor}:<model name>".'
+    )
+
+
 @dataclass
 class _StreamEnd:
     """Completion applies to one request, even on a shared adapter."""
@@ -225,7 +257,11 @@ class _StreamEnd:
     finished: bool = False
     done: bool = False
 
-    def observe(self, event: dict) -> None:
+    def observe(self, event: object) -> None:
+        if not isinstance(event, dict):
+            if self.started:
+                raise ProviderError(f"invalid event before {self.field}")
+            return
         chat = self.field == "finish_reason"
         for part in event.get("choices" if chat else "candidates") or ():
             # We request one result. A different candidate cannot finish it.
@@ -246,39 +282,6 @@ class _StreamEnd:
             self.finished = True
 
 
-async def _sse_data(resp: httpx.Response, end: _StreamEnd | None = None) -> AsyncIterator[str | None]:
-    """Mark event boundaries with None, including a missing final blank line."""
-    saw_data = False
-    async for line in _sse_lines(resp):
-        if not line:
-            yield None
-        elif line.startswith("data:"):
-            data = line[5:].strip()
-            if not data:
-                continue
-            saw_data = True
-            if data == "[DONE]":
-                if end is not None and end.field == "finish_reason":
-                    end.done = True
-                break
-            yield data
-    if not saw_data:
-        kind = resp.headers.get("content-type", "").split(";")[0] or "no content type"
-        raise ProviderError(f"{resp.url.host} sent no stream events (reply type {kind})")
-    yield None
-
-
-def model_not_found_hint(model_spec: str) -> str:
-    """After a 404: which model StarDive asked for, and where that name is
-    set (public #1276: a config model that was not the one used)."""
-    vendor = model_spec.partition(":")[0]
-    return (
-        f' StarDive asked this server for the model "{model_spec}", from the `provider` setting.'
-        " Pick a model the server has: in the app, Settings > Models; in ~/.config/stardive/config.toml,"
-        f' provider = "{vendor}:<model name>".'
-    )
-
-
 async def sse_json(
     url: str,
     *,
@@ -288,12 +291,32 @@ async def sse_json(
     base_url: str = "",
     model_spec: str = "",
     map_http_error: Callable[[httpx.Response], ProviderError | None] | None = None,
+    journal_request: tuple[str, int] | None = None,
     finish: Literal["finish_reason", "finishReason"] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
     `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
     c = client(base_url or _origin(url))
-    async with c.stream("POST", url, headers=headers, json=payload) as resp:
+    extra = {}
+    if journal_request:
+        from ..windows_timing import mark
+
+        route, number = journal_request
+        posting = False
+
+        async def progress(name, info):
+            nonlocal posting
+            # A proxy tunnel has its own CONNECT body. Only time the actual POST.
+            if name.endswith("send_request_body.started"):
+                posting = getattr(info.get("request"), "method", None) == b"POST"
+            elif posting and name.endswith("send_request_body.complete"):
+                posting = False
+                mark(route + "_upload_complete", request=number)
+
+        extra["extensions"] = {"trace": progress}
+    async with c.stream("POST", url, headers=headers, json=payload, **extra) as resp:
+        if journal_request:
+            mark(route + "_headers", request=number)
         if timing:
             timing.mark_headers()
         if resp.status_code >= 400:
@@ -308,14 +331,18 @@ async def sse_json(
                 status=resp.status_code,
                 retry_after=parse_retry_after(resp.headers.get("retry-after")),
             )
-        pending: list[str] = []
         end = _StreamEnd(finish) if finish else None
-        async for data in _sse_data(resp, end):
+        pending: list[str] = []
+        async for data in _sse_data(resp):
             if data is None:
                 if not pending:
                     continue
                 raw = "\n".join(pending)
                 pending.clear()
+            elif data == "[DONE]":
+                if end is not None and end.field == "finish_reason":
+                    end.done = True
+                continue
             elif pending:
                 pending.append(data)
                 continue
@@ -332,12 +359,11 @@ async def sse_json(
                     # A lost delta can leave a valid but unintended last line.
                     raise ProviderError(f"incomplete event before {end.field}") from None
                 continue
+            if end is not None:
+                end.observe(event)
             if isinstance(event, dict):
-                if end is not None:
-                    end.observe(event)
                 yield event
-            elif end is not None and end.started:
-                raise ProviderError(f"invalid event before {end.field}")
+
         if end is not None and not (end.done or end.finished):
             suffix = " or [DONE]" if end.field == "finish_reason" else ""
             raise ProviderError(f"stream ended without {end.field}{suffix}")

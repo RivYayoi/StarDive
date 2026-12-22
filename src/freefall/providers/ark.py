@@ -4,15 +4,21 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Sequence
 from hashlib import sha256
-from typing import Any
+import os
+from typing import Any, TypedDict
 
 import httpx
 
 from ..commands import NORM1000
+from ..windows_timing import mark as timeline_mark, request_number
 from ..config import Config
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 from .openai_responses import inputs
+
+
+class _JournalArgs(TypedDict, total=False):
+    journal_request: tuple[str, int]
 
 
 class _TextPart:
@@ -138,15 +144,33 @@ class ArkProvider:
     ) -> AsyncIterator[str]:
         received = sha256()
         part = _TextPart()
+        # Both Ark and Raixis stream through this adapter. Voice classification
+        # uses JSON output too, so identify it by the input type, never by text.
+        audio_input = any(
+            isinstance(item, dict)
+            and isinstance(item.get("content"), list)
+            and any(isinstance(part, dict) and part.get("type") == "input_audio" for part in item["content"])
+            for item in (payload.get("input") or [])
+        )
+        route = "asr" if transcript or audio_input else "assessment" if buffered is not None else "model"
+        request = request_number()
+        trace: _JournalArgs = {"journal_request": (route, request)} if os.environ.get("STARDIVE_JOURNAL") == "1" else {}
         events = (sse or sse_json)(
             f"{self.base_url}/responses",
             headers=headers,
             payload=payload,
             timing=timing,
             base_url=self.base_url,
+            **trace,
         )
+        first = True
+        complete = False
+        timeline_mark(route + "_request", request=request)
         try:
             async for event in events:
+                if first:
+                    timeline_mark(route + "_first_event", request=request)
+                    first = False
                 kind = event.get("type")
                 if buffered is None and kind in ("response.output_text.delta", "response.output_text.done"):
                     if not part.select(event):
@@ -159,6 +183,8 @@ class ArkProvider:
                         data = delta.encode()
                         received.update(data)
                         part.checksum.update(data)
+                        if timing.first_token_at is None:
+                            timeline_mark(route + "_first_text", request=request)
                         timing.mark_token()
                         if buffered is not None:
                             buffered.append(delta)
@@ -196,6 +222,8 @@ class ArkProvider:
                         break
                     timing.input_tokens, timing.output_tokens = counts
                     timing.mark_done()
+                    complete = True
+                    timeline_mark(route + "_completed", request=request)
                     if buffered is not None:
                         yield "".join(buffered)
                     return
@@ -215,6 +243,8 @@ class ArkProvider:
             raise ProviderError(f"{error_prefix} transport failed", vendor=vendor) from None
         finally:
             # Stop or replan can close the planner halfway through a reply.
+            if not complete:
+                timeline_mark(route + "_aborted", request=request)
             if close := getattr(events, "aclose", None):
                 await close()
         raise ProviderError(f"{error_prefix} did not return a complete response", vendor=vendor)
