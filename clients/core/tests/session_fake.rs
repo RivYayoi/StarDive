@@ -1156,3 +1156,26 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
 }
+
+#[test]
+fn a_nearby_twin_on_either_read_refuses_the_element_action() {
+    let one = button("Next", [10, 20, 30, 40], true);
+    let twin = button("Next", [11, 20, 30, 40], true);
+    for appeared in [false, true] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        let lone = vec![one.clone()];
+        let both = vec![one.clone(), twin.clone()];
+        let (before, after) = if appeared { (lone, both) } else { (both, lone) };
+        *h.tree.borrow_mut() = before;
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        *h.tree.borrow_mut() = after;
+        let cmd = json!({"cmd_id":"c1","line":"press #1","frame_seq":1,"mode":"background",
+            "element":{"table":table["table"],"n":1}});
+        let result = command(&mut brain, &mut c, json!([cmd]));
+        assert_eq!(result[0]["error"], "off_target_element: more than one element matches");
+        assert!(h.acted.borrow().is_empty() && h.posted.borrow().is_empty());
+    }
+}

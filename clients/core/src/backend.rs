@@ -47,7 +47,22 @@ pub enum AxAction {
     Insert(String),
 }
 
+/// An optional native identity. Kept in the client, never serialized.
+#[derive(PartialEq, Eq)]
+pub enum ElementSource {
+    Untracked,
+    Ambiguous,
+    // A change to the allowed actions also invalidates an old table row.
+    Object(String, String, &'static [&'static str]),
+}
+
 pub trait Accessibility {
+    /// Resolve a row against the most recent tree, including candidates
+    /// beyond the numbered table. An ambiguous row is never actionable.
+    fn element_source(&self, _element: &AxElement) -> ElementSource {
+        ElementSource::Untracked
+    }
+
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.

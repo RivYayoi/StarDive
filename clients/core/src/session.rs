@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, ElementSource};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -119,6 +119,13 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+struct SentTable {
+    name: String,
+    rows: Vec<AxElement>,
+    size: [u32; 2],
+    sources: Vec<ElementSource>,
+}
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
@@ -129,8 +136,7 @@ pub struct Client<T: Transport> {
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
-    tables: VecDeque<(String, Vec<AxElement>)>,
-    last_table: Option<(Vec<AxElement>, [u32; 2])>,
+    tables: VecDeque<SentTable>,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
@@ -168,7 +174,6 @@ impl<T: Transport> Client<T> {
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
-            last_table: None,
             table_serial: 0,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
@@ -396,10 +401,13 @@ impl<T: Transport> Client<T> {
             eprintln!("SDMASK {}", json!({"seq":seq,"masks":secure,"pid":target.pid}));
         }
         let (elements, truncated) = privacy::element_table(&tree, target, size);
-        if self.last_table.as_ref() == Some(&(elements.clone(), size))
-            && let Some((table, _)) = self.tables.back()
+        let sources: Vec<_> = elements.iter().map(|e| self.b.ax.element_source(e)).collect();
+        if let Some(last) = self.tables.back()
+            && last.rows == elements
+            && last.size == size
+            && last.sources == sources
         {
-            let table = table.clone();
+            let table = last.name.clone();
             return self.send(
                 ev::AX_ELEMENTS,
                 &AxElements {
@@ -423,11 +431,15 @@ impl<T: Transport> Client<T> {
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        self.tables.push_back((table.clone(), elements.clone()));
+        self.tables.push_back(SentTable {
+            name: table.clone(),
+            rows: elements.clone(),
+            size,
+            sources,
+        });
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.last_table = Some((elements.clone(), size));
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {
@@ -745,8 +757,10 @@ impl<T: Transport> Client<T> {
         if n != r.n {
             return Err("bad_command: element id differs from the table reference".into());
         }
-        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
-        let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
+        let sent = self.tables.iter().find(|t| t.name == r.table).ok_or("stale_target")?;
+        let table = &sent.rows;
+        let index = table.iter().position(|e| e.n == Some(n)).ok_or("stale_target")?;
+        let el = &table[index];
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
@@ -769,7 +783,18 @@ impl<T: Transport> Client<T> {
                 && (e.w - el.w).abs() <= 1
                 && (e.h - el.h).abs() <= 1
         };
-        let current = now.into_iter().find(same).ok_or("stale_target")?;
+        let mut live = now.into_iter().filter(same);
+        let current = live.next().ok_or("stale_target")?;
+        // A row has to name one control. Twins with the same role, names and
+        // frame cannot be told apart, in the table the planner read or on
+        // this re-read, so the line is refused before anything is acted on.
+        if live.next().is_some() || table.iter().filter(|e| same(e)).count() > 1 {
+            return Err("off_target_element: more than one element matches".into());
+        }
+        let source = &sent.sources[index];
+        if *source == ElementSource::Ambiguous || *source != self.b.ax.element_source(&current) {
+            return Err("stale_target".into());
+        }
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
