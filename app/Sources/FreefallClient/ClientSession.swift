@@ -42,9 +42,8 @@ public struct SessionConfig {
     /// Without an overlay (stardive-client), confirmations are answered by this policy.
     public var autoConfirm: Bool? = nil
     public var staleMs: Double = 1500
-    /// The companion flies to each pointer or element action. It flies
-    /// alongside the action: the action never waits for it to land.
-    public var flyToTargets = true
+    /// Show a static target during safety review.
+    public var previewTargets = true
     /// Stop a running command when the user touches the mouse or keyboard.
     /// nil = by mode: on for drive and dry-run, off for background (the user
     /// keeps working while StarDive acts inside another app; Esc twice still
@@ -1350,7 +1349,7 @@ public final class ClientSession {
                 events.safety(s, env.type == EventType.safetyFinished)
                 // Blocked, or allowed and then not sent after all (stale target,
                 // repeat guard): no click comes, so the Drop goes back now.
-                if s.outcome == "block" || s.withdrawn == true { overlay?.model.cancelPreview() }
+                if s.outcome == "block" || s.withdrawn == true { overlay?.model.cancelPreview(commandID: s.cmd_id) }
                 if s.outcome == "block" { overlay?.model.showError(s.reason ?? "Blocked for safety") }  // showError fits it in 40
             }
         case EventType.confirmRequest:
@@ -1478,16 +1477,11 @@ public final class ClientSession {
         }
     }
 
-    /// The gate is deciding a line that acts at a point: fly the Drop there
-    /// now, so the user sees where it will act before the decision lands.
-    /// Feedback only: nothing is posted until the line itself arrives, and
-    /// the preview lands with no click ripple. A block, a declined or timed
-    /// out confirmation, a withdrawn line or Stop takes it back
-    /// (`BuddyModel.cancelPreview`).
+    /// Feedback only. Dispatch or cancellation dismisses the marker.
     func preview(_ s: SafetyEvent) {
-        guard !takeoverPending, !stopped, config.flyToTargets, let o = overlay,
+        guard !takeoverPending, !stopped, config.previewTargets, let o = overlay,
               let p = Self.previewPoint(s, mapping: s.frame_seq.flatMap { frames[$0] } ?? latest) else { return }
-        o.model.preview(to: p)
+        o.model.preview(to: p, commandID: s.cmd_id)
     }
 
     /// The global point a `computer.safety.started` target names, or nil.
@@ -1600,7 +1594,7 @@ public final class ClientSession {
         }
     }
 
-    /// Show a point or `clear`. The overlay flies, the real pointer never moves.
+    /// Show a point or `clear`. The real pointer never moves.
     /// Draw lines go through `runDraw`, which can refuse them.
     func show(_ c: Command, mapping: Mapping?, outcome out: ExecOutcome) {
         guard let mark = Self.mark(for: c, mapping: mapping, area: out.area, at: out.cursor) else { return }
@@ -1615,7 +1609,7 @@ public final class ClientSession {
         case "point":
             guard let p = mark.point else { return }
             o.model.point(to: p)
-            var below = p.y + 34  // under the companion, which lands on the point
+            var below = p.y + 34  // under the guide marker
             if let r = mark.rect, r.width > 2, r.height > 2 {  // an element: outline it too
                 try? store.add(DrawItem(spec: DrawSpec(shape: .box), place: DrawPlacement(rect: r.insetBy(dx: -4, dy: -4)), start: now))
                 below = max(below, r.maxY + 8)
@@ -1710,12 +1704,11 @@ public final class ClientSession {
                     done(ExecOutcome(ok: false, error: "draw_secure_field: never drawn over a password field", via: "none"))
                     return
                 }
-                var start = BuddyModel.now
+                let start = BuddyModel.now
                 var drawTime = 0.45
                 if spec.shape.isInk || spec.shape == .stroke {
                     let speed = Double(spec.speed ?? (spec.shape == .marker ? 900 : spec.shape == .stroke ? 1400 : 700))
                     drawTime = Polyline.duration(place.points, speed: speed)
-                    if spec.shape.isInk { start += o.model.trace(place.points, duration: drawTime) }
                 }
                 let item = DrawItem(spec: spec, place: place, start: start, drawTime: drawTime, window: win?.id,
                                     onElement: element != nil)
@@ -1806,6 +1799,7 @@ public final class ClientSession {
         waitingForDisplay = nil
         let cmd = queue.removeFirst()
         inFlight = cmd
+        overlay?.model.cancelPreview(commandID: cmd.cmd_id)
         busy = true
         events.commandBegan(cmd)
         if refuseTarget {
@@ -1851,6 +1845,20 @@ public final class ClientSession {
         }
         let liveID = seedLive ? cmd.cmd_id : nil
         let directPixels = (seedLive || linkedSelection != nil) && command.point != nil && !command.isGuideSafe
+        // A result-only directory open is bound to a table entry and a
+        // point. Never degrade a missing reference to a pixel double-click.
+        let folder: ElementEntry<AXNode>?
+        if let ref = cmd.open_folder {
+            guard backend.mode == .background, !seedLive, !directPixels, linkedSelection == nil,
+                  cmd.mode == "background", cmd.element == nil, cmd.after_click == nil,
+                  cmd.ax_only != true, framesHeld == nil, let original, original == latest,
+                  Executor.isFolderGesture(command), ref.n > 0,
+                  let entry = tables.lookup(table: ref.table, n: ref.n) else {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
+            folder = entry
+        } else { folder = nil }
         if let prior = cmd.after_click {
             guard case .type = command, seedLive, backend.mode == .background,
                   prior == reports.command, framesHeld == nil, let original, original == latest,
@@ -1901,8 +1909,7 @@ public final class ClientSession {
             return
         }
         if command.isShow {
-            // Point and ink: the executor checks the mode (and posts nothing),
-            // then the overlay shows it; the ack does not wait for the flight.
+            // The executor checks the mode and posts nothing.
             let out = backend.execute(command, mapping: mapping)
             if out.ok, case .draw(let d) = command {
                 runDraw(cmd, d, mapping: mapping, element: nil, ticket: ticket)
@@ -1911,11 +1918,6 @@ public final class ClientSession {
             if out.ok { show(command, mapping: mapping, outcome: out) }
             finish(cmd, out)
             return
-        }
-        // The action runs now; the Drop flies to the target alongside it.
-        if let pt = command.point, let m = mapping, let o = overlay, config.flyToTargets {
-            let g = m.toGlobal(Double(pt.x), Double(pt.y))
-            o.model.fly(to: CGPoint(x: g.x, y: g.y))
         }
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
@@ -1932,7 +1934,8 @@ public final class ClientSession {
             } else {
                 guard self.generation == ticket else { return }
                 out = backend.execute(command, mapping: mapping, directPixels: directPixels,
-                                      commandID: liveID, afterClick: cmd.after_click)
+                                      commandID: liveID, afterClick: cmd.after_click,
+                                      folder: folder)
             }
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
@@ -1952,9 +1955,6 @@ public final class ClientSession {
             return
         }
         let mapping = latest
-        if let o = overlay, let c = entry.snapshot.center, config.flyToTargets, !command.isShow {
-            o.model.fly(to: CGPoint(x: c.x, y: c.y))
-        }
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
@@ -1992,7 +1992,7 @@ public final class ClientSession {
         // it then shows the error without the name.
         if let note = out.localNote {
             events.log("cmd \(cmd.cmd_id): \(note)")
-            if let o = overlay { o.model.showError(o.visibleToCapture ? "Blocked by another app" : note) }
+            overlay?.model.showError(config.capture.includeOwnWindows ? "Blocked by another app" : note)
         }
         events.commandDone(cmd, out)
         if !queue.isEmpty {

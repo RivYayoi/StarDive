@@ -81,6 +81,30 @@ import Testing
         #expect(model.state == .idle && model.labelText.isEmpty)
     }
 
+    @Test(arguments: [0.03, 0.35])
+    func microphoneMeterSettlesAfterSilenceAndCanRestart(_ level: Double) {
+        let model = BuddyModel(initialPointer: .zero)
+        model.islandMode = true
+        model.setMicLevel(level)
+        model.advance(pointer: .zero, now: 1)
+        let peak = model.micLevel
+        model.setMicLevel(0)
+        model.advance(pointer: .zero, now: 1 + 1.0 / 60)
+        #expect(model.micLevel > 0 && model.micLevel < peak)
+        for step in 2...120 {
+            model.advance(pointer: .zero, now: 1 + Double(step) / 60)
+        }
+        #expect(model.micLevel == 0 && model.isIdleStatic)
+
+        let settled = model.pose
+        model.setMicLevel(0.001)
+        model.advance(pointer: .zero, now: 4)
+        #expect(model.micLevel == 0 && model.pose == settled)
+        model.setMicLevel(level)
+        model.advance(pointer: .zero, now: 5)
+        #expect(model.micLevel > 0 && !model.isIdleStatic)
+    }
+
     @Test func restingLabelInLiveModeShowsListening() throws {
         let s = session()
         let model = try #require(s.overlay?.model)
