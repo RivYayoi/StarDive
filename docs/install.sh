@@ -9,7 +9,7 @@
 # ~/Applications when /Applications is not writable), and opens it with the
 # normal macOS launch checks.
 # Linux: puts the AppImage in ~/.local/bin/stardive after the same check.
-# Windows: prints the MSI link.
+# Windows: prints links to the desktop download page and CLI installer.
 #
 # A checksum that is missing or does not match stops the script before
 # anything is mounted or installed. It never uses sudo.
@@ -253,7 +253,8 @@ main() {
     Darwin | darwin) install_macos ;;
     Linux | linux) install_linux ;;
     MINGW* | MSYS* | CYGWIN* | Windows* | windows)
-      say "On Windows, download and run the installer:"
+      say "For the Windows desktop app with voice control (EXE), visit https://www.starixs.com/downloads/stardive/en"
+      say "For the Windows command-line client (MSI), download and run"
       say "  $BASE/$MSI_NAME"
       say "Check it against $BASE/$SUMS_NAME"
       ;;

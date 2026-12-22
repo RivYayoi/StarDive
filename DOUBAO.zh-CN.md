@@ -1,6 +1,8 @@
 # StarDive 0.0.14 · 锐识账号与桌面操作
 
-本页适用于 [Starixs/StarDive 的 main 分支](https://github.com/starixs/StarDive)。[base 分支](https://github.com/starixs/StarDive/tree/base)保留更换界面前的代码与安装名。项目网站的 0.5.x 录像只说明当时的实验。
+本页介绍 [Starixs/StarDive 主分支](https://github.com/starixs/StarDive)的 macOS 客户端与命令行。[base 分支](https://github.com/starixs/StarDive/tree/base)保留更换界面前的代码与安装名。项目网站的 0.5.x 录像只说明当时的实验。
+
+使用 Windows 时，在[主分支桌面版](clients/windows-app/README.md)的「模型与语音 → 模型与服务」中登录锐识账号。[旧版 0.0.6](windows-ui/README.md) 不支持锐识账号登录。[命令行版（MSI）](clients/windows/README.md)有独立的登录步骤。
 
 ## 在 macOS 安装
 

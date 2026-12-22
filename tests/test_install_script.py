@@ -227,9 +227,11 @@ def test_linux_other_arch_is_refused(tmp_path, linux_release):
     assert r.returncode != 0 and "x86_64" in r.stderr
 
 
-def test_windows_prints_the_msi_link(tmp_path, linux_release):
+def test_windows_distinguishes_the_desktop_download_from_the_msi(tmp_path, linux_release):
     r = run(tmp_path, linux_release, tmp_path / "x", FREEFALL_OS="MINGW64_NT-10.0")
     assert r.returncode == 0
+    assert "https://www.starixs.com/downloads/stardive/en" in r.stdout
+    assert "EXE" in r.stdout and "command-line" in r.stdout
     assert linux_release.as_uri() + "/StarDive-windows-x64.msi" in r.stdout
     assert not (tmp_path / "x").exists()
 

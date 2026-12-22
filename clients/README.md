@@ -1,4 +1,6 @@
-# StarDive clients for Windows and Linux
+# StarDive command-line clients for Windows and Linux
+
+For voice control on Windows, see the [desktop app on main](windows-app/README.md).
 
 Rust workspace: `core` (shared, OS-neutral), `windows`, `linux`. The macOS app is the Swift package in `app/`. Cargo package names keep the upstream prefix. Built executables use the StarDive name.
 

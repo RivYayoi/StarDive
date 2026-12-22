@@ -22,6 +22,16 @@ def test_current_desktop_and_preview_platforms_are_distinguished():
     assert "macOS, Windows and Linux" in read("docs/llms.txt")
 
 
+def test_windows_desktop_and_cli_have_distinct_documentation_links():
+    for name in ("README.md", "README.en.md", "docs/README.md", "docs/llms.txt"):
+        page = read(name)
+        assert "clients/windows-app/README.md" in page, name
+        assert "clients/windows/README.md" in page, name
+    for name in ("README.md", "README.en.md"):
+        intro = read(name).split("## ", 1)[0]
+        assert "macOS" in intro and "Windows" in intro, name
+
+
 def test_bilingual_guides_identify_the_source_product_and_document_the_profile():
     version = tomllib.loads(read("pyproject.toml"))["project"]["version"]
     for name in ("README.md", "README.en.md", "DOUBAO.zh-CN.md", "docs/llms.txt"):
@@ -52,6 +62,10 @@ def test_published_source_links_resolve():
         "README.en.md",
         "DOUBAO.zh-CN.md",
         "MCP-CLIENTS.md",
+        "clients/README.md",
+        "clients/windows/README.md",
+        "clients/windows-app/README.md",
+        "windows-ui/README.md",
         "docs/base/README.md",
         "docs/README.md",
         "docs/design/implementation.md",

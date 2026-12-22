@@ -144,7 +144,7 @@ Run `opencode --version` and edit [`~/.config/opencode/opencode.json`](https://o
 
 Run `opencode mcp list` and look for Freefall to show `connected`. On 2.6.0 the first check could show an empty list while the server was starting. Check again on the same running server. On 1.19.6 a wrong token returned HTTP 401 even though the command exited successfully.
 
-**Windows preview, source install.** In PowerShell with the Python environment active, run `(Get-Command stardive.exe).Source`. Use that path as the first item in `command`, doubling each backslash in JSON. The MSI launcher [`stardive-brain.cmd`](clients/windows/packaging/stardive-brain.cmd) starts `serve`, so it cannot replace the CLI here. The [Windows client](clients/windows/README.md) defaults to dry-run, which plans without clicking or typing. Background mode needs a named private app. The headless client cannot grant Drive consent.
+**Windows CLI, source install.** In PowerShell with the Python environment active, run `(Get-Command stardive.exe).Source`. Use that path as the first item in `command`, doubling each backslash in JSON. The MSI launcher [`stardive-brain.cmd`](clients/windows/packaging/stardive-brain.cmd) starts `serve`, so it cannot replace the CLI here. The [Windows command-line client](clients/windows/README.md) defaults to dry-run, which plans without clicking or typing. Background mode needs a named private app. The headless client cannot grant Drive consent.
 
 ```json
 {
