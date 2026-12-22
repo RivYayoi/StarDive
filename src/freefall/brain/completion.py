@@ -13,7 +13,7 @@ from ..elements import ElementTable
 def navigation_target(task: str) -> str | None:
     # Opt in only for simple requests. A delay, condition or second step is
     # part of the user's instructions, never an optional observation wait.
-    m = re.fullmatch(r"(?:请|帮我)?(?:打开|双击|进入|open\s+|double[- ]click\s+)(.+?)。?", task.strip(), re.I)
+    m = re.fullmatch(r"(?:请帮我|请|帮我)?(?:打开|双击|进入|open\s+|double[- ]click\s+)(.+?)。?", task.strip(), re.I)
     if not m:
         m = re.fullmatch(
             r"(?:选中|选择|select\s+)(.+?)(?:[，, ]*然后按|,? then press)\s*(?:command|cmd|⌘)\s*\+?\s*o[。.]?",
@@ -36,7 +36,7 @@ def navigation_target(task: str) -> str | None:
 def result_only_navigation(task: str) -> bool:
     """Only plain open/enter requests allow a native equivalent gesture."""
     return navigation_target(task) is not None and bool(
-        re.match(r"(?:请|帮我)?(?:打开|进入|open\s+)", task.strip(), re.I)
+        re.match(r"(?:请帮我|请|帮我)?(?:打开|进入|open\s+)", task.strip(), re.I)
     )
 
 
@@ -183,6 +183,21 @@ def selection_target(task: str, table: ElementTable | None, *, allow_file: bool)
         return None, "header_ambiguous"
     if not name or header["value"] == name or (raw != name and _row(elements, raw)):
         return None, "target_ambiguous"
+    if folder_required and not quoted and name.startswith(("那个", "这个")) and len(name) > 2:
+        # A spoken demonstrative can also be part of a literal folder
+        # name. Do not strip it if either spelling could select another row.
+        short = name[2:]
+        candidates = {_spoken_name(name), _spoken_name(short)}
+        matches = [
+            el["value"]
+            for el in elements
+            if element_role(el) == "textfield"
+            and isinstance(el.get("value"), str)
+            and _spoken_name(el["value"]) in candidates
+        ]
+        if len(matches) != 1:
+            return None, "target_ambiguous" if matches else "target_missing"
+        name = matches[0]
     rows = _row(elements, name)
     exact = bool(rows)
     if not rows and not quoted:

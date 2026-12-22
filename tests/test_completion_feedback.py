@@ -365,3 +365,57 @@ def test_no_inferred_folder_when_evidence_is_insufficient(mode, case, monkeypatc
     brain.completion_trace = log.append
     asyncio.run(brain.run("打开Archive然后找合同" if case == "multistep" else "打开Archive"))
     assert not any("hint=folder" in entry for entry in log)
+
+
+@pytest.mark.parametrize("background", [True, False])
+def test_spoken_folder_without_ax_does_not_repeat_double_when_open_is_unverified(background):
+    brain, provider, *_ = make(
+        ["double 170 118\ndouble 170 118\n"] * 3,
+        dry_run=False,
+        platform="macos",
+        app_client=True,
+        background=background,
+        app_response_timeout_s=0.01,
+        early_done_threshold=0.8,
+    )
+    result = asyncio.run(brain.run("请帮我打开那个归档文件夹。"))
+    assert [t.command for t in result.timings] == ["double 170 118"]
+    assert result.status == "unverified"
+    assert len(provider.calls) == 1
+
+
+def test_spoken_folder_prefix_resolves_one_row_but_never_an_ambiguous_name():
+    from freefall.brain.completion import FolderGoal, navigation_target
+
+    task = "请帮我打开那个归档文件夹。"
+    assert FolderGoal.from_table(task, listing(1, "Home", ["归档"])).name == "归档"
+    assert FolderGoal.from_table(task, listing(1, "Home", ["归档", "那个归档"])) is None
+    assert navigation_target("请帮我打开归档文件夹，然后点提交") is None
+
+
+@pytest.mark.parametrize("score,expected", [(0.35, "unverified"), (0.9, "done")])
+def test_drive_screen_checks_a_fresh_folder_view_before_finishing(score, expected):
+    from freefall.decide.fake import FakeDecider
+    from freefall.types import Frame
+
+    brain, provider, *_ = make(
+        ["double 170 118\n", "double 170 118\n"],
+        dry_run=False,
+        platform="macos",
+        app_client=True,
+        background=False,
+        app_response_timeout_s=0.02,
+        decider=FakeDecider({"risk": 0, "step_done": score}),
+    )
+    execute = brain.executor.execute
+
+    async def navigate(cmd, frame):
+        receipt = await execute(cmd, frame)
+        brain.ring.push(Frame(b"next", 1280, 831, brain.clock.now()))
+        return receipt
+
+    brain.executor.execute = navigate
+    result = asyncio.run(brain.run("请帮我打开归档文件夹。"))
+    assert result.status == expected
+    assert len(provider.calls) == 1
+    assert [t.command for t in result.timings] == ["double 170 118"]

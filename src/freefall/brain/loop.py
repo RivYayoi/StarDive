@@ -424,6 +424,7 @@ class Brain:
         self._demo_lines: list[str] = []
         self._planned_folder: FolderGoal | None = None
         self._folder_request = False
+        self._named_folder = False
         self._navigation = False
         self._observing = False
         self._last_check_seq = -1
@@ -624,7 +625,7 @@ class Brain:
             if text.strip() != self.task.strip():
                 self.feedback.append(f"The user finished speaking; full request: {text!r}")
                 self._planned_folder = None
-                self._folder_request = self._navigation = self._observing = False
+                self._folder_request = self._named_folder = self._navigation = self._observing = False
                 self.task = text
 
     def _cursor_px(self, frame: Frame) -> tuple[int, int] | None:
@@ -1995,7 +1996,9 @@ class Brain:
                     await self._hold.wait()  # an overlapped step_done may still end the task
                 # A single identified folder has already received its open
                 # gesture. Do not act again on the old list while it changes.
-                if self._verify_only or (self._observing and self._folder_goal and cmd.verb in MUTATING):
+                if self._verify_only or (
+                    self._observing and (self._folder_goal or self._named_folder) and cmd.verb in MUTATING
+                ):
                     assessment.cancel()
                     continue
                 if cmd.verb == "wait" and self._observing and not self._stopping():
@@ -2553,8 +2556,26 @@ class Brain:
         return f'"{self._opened}" is not in front (the frontmost app is "{front}")'
 
     async def _folder_result(self, result: RunResult) -> bool:
-        """Finish only on a matching transition in the same private view."""
+        """Prefer a bound folder row. A screen-only gesture gets one visual check."""
         goal = self._folder_goal
+        if self._named_folder and self._observing and goal is None:
+            # Whole-screen sharing has no Finder row table. After an ACK,
+            # check the new view without giving the planner another click.
+            # A lost ACK is never treated as success from visual guesses.
+            if self._stopping():
+                return False
+            score = None
+            if not self._verify_only and self._navigation_changed() and self.decider is not None:
+                score = await self._early_done()
+            if self._stopping():
+                return False
+            threshold = self.cfg.early_done_threshold
+            if score is not None and threshold is not None and score >= max(threshold, self.cfg.done_threshold):
+                result.status, result.summary = "done", "已打开目标文件夹"
+            else:
+                result.status, result.error = "unverified", "Could not verify the folder transition after the gesture."
+            self._progress(check="folder_screen", verified=int(result.status == "done"))
+            return True
         if not (goal and self._observing and self.elements and self._seq_at_mutation is not None):
             return False
         if self._stopping() or self._frames_held_now() or self._refused_turn:
@@ -2701,14 +2722,19 @@ class Brain:
         self._verify_only = False
         self._observing = False
         # Resolving a visible target is independent of permission to operate it.
+        requested_target = navigation_target(task)
         self._folder_request = (
-            self.cfg.app_client
-            and resolve_platform(self.cfg.platform) == "macos"
-            and navigation_target(task) is not None
+            self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos" and requested_target is not None
+        )
+        self._named_folder = bool(
+            self._folder_request
+            and requested_target
+            and requested_target.endswith("文件夹")
+            and requested_target != "文件夹"
         )
         self._navigation = (
             self._folder_request
-            and (self.cfg.background or self.cfg.private_drive)
+            and (self.cfg.background or self.cfg.private_drive or self._named_folder)
             and not self.cfg.dry_run
             and not self.cfg.guide
         )
