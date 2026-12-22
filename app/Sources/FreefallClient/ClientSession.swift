@@ -406,6 +406,7 @@ public final class ClientSession {
     }
 
     public func close() {
+        closed = true
         guidePointsEnabled = false
         canDiscardAudio = false
         captureEpoch = UUID()
@@ -425,9 +426,11 @@ public final class ClientSession {
         connection.onOpen = nil
         connection.onClose = nil
         halt(nack: nil)
-        appObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        (appObservers + screenObservers).forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         appObservers.removeAll()
+        screenObservers.removeAll()
         capturing = true  // no more retries
+        cancelCaptureRestart()
         capturer?.stop()
         // Electron apps and browsers asked for their accessibility tree go
         // back as they were: here, not on a capture restart inside the session.
@@ -690,6 +693,13 @@ public final class ClientSession {
                 }
             }
         }
+        c.onStop = { [weak self, weak c] _ in
+            DispatchQueue.main.async {
+                guard let self, let c else { return }
+                self.captureStopped(c)
+            }
+        }
+        cancelCaptureRestart()  // this start replaces it (Private mode's own retry)
         capturer = c
         capturing = true
         Task {
@@ -700,6 +710,101 @@ public final class ClientSession {
             }
         }
         watchTargetApp()
+        watchScreens()
+    }
+
+    /// `close()` ran. Unlike `stopped`, which the user's Stop and Escape set
+    /// too, it never clears.
+    private var closed = false
+
+    /// Restarts since the system stopped capture, until a frame gets through;
+    /// sets the next one's delay.
+    var captureRestarts = 0
+    var captureRestart: DispatchWorkItem?
+    /// The displays sleep: a capture cannot start until they wake.
+    var screensAsleep = false
+    private var screenObservers: [NSObjectProtocol] = []
+
+    /// One second after the first stop in a row, doubling up to 30 seconds.
+    static func captureRestartDelay(after restarts: Int) -> TimeInterval {
+        min(30, pow(2, Double(min(restarts, 5))))
+    }
+
+    /// The system stopped a running capture: its display went to sleep, was
+    /// unplugged, or was replaced (a closed MacBook puts a stand-in display in
+    /// place of a sleeping monitor). Without a restart the brain keeps the
+    /// last frame for good and the model acts on a picture of the lock
+    /// screen.
+    func captureStopped(_ source: ScreenCapturer) {
+        guard restartsCapture(source), captureRestart == nil else { return }
+        scheduleCaptureRestart(of: source, why: "capture: stopped by the system")
+    }
+
+    /// A restart runs while the session is open and `source` is still its
+    /// capture. The user's Stop pauses input, not capture: a restart goes
+    /// ahead during it, so the user resumes onto the current screen.
+    func restartsCapture(_ source: ScreenCapturer) -> Bool {
+        // The source can stop locally after scheduling, for example on target exit.
+        !closed && config.captureEnabled && config.linkedDisplays == nil && capturer === source && !source.stopped
+    }
+
+    func cancelCaptureRestart() {
+        captureRestart?.cancel()
+        captureRestart = nil
+    }
+
+    /// A frame got through: the last interruption is over, and the next one
+    /// starts from the shortest wait and may report its failure again. Not
+    /// while a restart waits: that frame is the stopped stream's last one,
+    /// and forgetting the stop would make a failed restart give up.
+    func captureRecovered() {
+        guard captureRestart == nil else { return }
+        captureRestarts = 0
+        lastCaptureFailure = nil
+    }
+
+    /// Start capture again once the display system has settled, on the display
+    /// the user is on then. Each try in a row waits longer, unless `delay`
+    /// says otherwise; a newer schedule replaces a waiting one.
+    func scheduleCaptureRestart(of source: ScreenCapturer, after delay: TimeInterval? = nil, why: String) {
+        guard restartsCapture(source) else { return }
+        cancelCaptureRestart()
+        let wait = delay ?? Self.captureRestartDelay(after: captureRestarts)
+        captureRestarts += 1
+        events.log("\(why); restarting in \(Int(wait)) s")
+        let work = DispatchWorkItem { [weak self, weak source] in
+            guard let self else { return }
+            self.captureRestart = nil
+            guard let source, self.connection.isOpen, self.restartsCapture(source) else { return }
+            source.stop()
+            self.startCapture()
+        }
+        captureRestart = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+    }
+
+    /// A restart while the displays sleep fails (there is nothing to capture),
+    /// and the system stops no stream when they wake. So: know when they
+    /// sleep, and restart as soon as they wake.
+    func watchScreens() {
+        guard screenObservers.isEmpty else { return }
+        let ws = NSWorkspace.shared.notificationCenter
+        screenObservers = [
+            ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async { self?.screensAsleep = true }
+            },
+            ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async { self?.screensWoke() }
+            },
+        ]
+    }
+
+    /// The displays woke: a capture the system stopped, waiting or failed,
+    /// starts again after a second, not after its next wait.
+    func screensWoke() {
+        screensAsleep = false
+        guard captureRestarts > 0, captureRestart != nil || !capturing, let c = capturer else { return }
+        scheduleCaptureRestart(of: c, after: 1, why: "capture: the displays woke")
     }
 
     private var lastCaptureFailure: String?
@@ -712,6 +817,9 @@ public final class ClientSession {
         let cause = error as NSError
         let message: String
         if !permitted {
+            // A later wake must not retry a stream that no longer has permission.
+            cancelCaptureRestart()
+            captureRestarts = 0
             message = "Check Screen Recording permission"
         } else if cause.domain == "StarDive", cause.code == 2 {
             message = source.options.targetApp == nil ? "Choose an app to share" : "Show the shared app's window"
@@ -719,6 +827,17 @@ public final class ClientSession {
             message = "Screen capture failed. Try reconnecting."
         }
         events.log("capture failed: \(cause.domain) (\(cause.code))")
+        if captureRestarts > 0, permitted, !closed {
+            // Restarting after a system stop: the display may sleep or not be
+            // back yet. Try again instead of reporting what the user cannot
+            // fix, and report only after about a minute of tries.
+            if screensAsleep {
+                events.log("capture: waiting for the displays to wake")
+                return
+            }
+            scheduleCaptureRestart(of: source, why: "capture: restart failed")
+            guard captureRestarts > 6 else { return }
+        }
         // Launching any app can trigger a retry in Private mode.
         guard lastCaptureFailure != message else { return }
         lastCaptureFailure = message
@@ -1077,7 +1196,7 @@ public final class ClientSession {
     }
 
     func recordFrame(_ f: CapturedFrame) {
-        lastCaptureFailure = nil
+        captureRecovered()
         lastFrameSeq = max(lastFrameSeq, f.seq)
         if latest != f.mapping { invalidateSharedSurface() }
         history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
