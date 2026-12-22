@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from freefall.brain import RunResult
-from freefall.config import Config
+from freefall.config import RAIXIS_SEED, Config
 from freefall.providers import _http, get_provider
 from freefall.providers.base import Message, ProviderError
 from freefall.redact import error_text
@@ -74,7 +74,7 @@ def test_responses_http_error_keeps_the_reason(key, responses, status, body, sho
     assert msg == shown and FAKE_KEY not in msg
 
 
-@pytest.mark.parametrize("adapter, status", [("responses", 401), ("chat", 403)])
+@pytest.mark.parametrize("adapter, status", [("responses", 401), ("chat", 403), ("raixis", 402)])
 def test_a_refused_request_is_not_retried_if_the_error_body_is_cut_short(monkeypatch, key, responses, adapter, status):
     requests = []
 
@@ -91,7 +91,11 @@ def test_a_refused_request_is_not_retried_if_the_error_body_is_cut_short(monkeyp
             monkeypatch.setattr(_http, "client", lambda base_url: client)
             brain, *_ = test_brain.make("", max_turns=1)
             try:
-                brain.provider = responses(reply) if adapter == "responses" else get_provider("lmstudio:test")
+                if adapter == "raixis":
+                    monkeypatch.setenv("RAIXIS_ACCESS_TOKEN", FAKE_KEY)
+                    brain.provider = get_provider(RAIXIS_SEED)
+                else:
+                    brain.provider = responses(reply) if adapter == "responses" else get_provider("lmstudio:test")
                 return await brain.run("Read the report title")
             finally:
                 brain.tasks.close()
@@ -99,7 +103,10 @@ def test_a_refused_request_is_not_retried_if_the_error_body_is_cut_short(monkeyp
     result = asyncio.run(run())
     assert len(requests) == 1 and b"data:image/" in requests[0].content
     assert result.status == "error" and result.commands == 0
-    assert result.error.startswith("Re-enter the key") and f"HTTP {status}" in result.error
+    if status == 402:
+        assert "积分余额不足" in result.error and "充值" in result.error
+    else:
+        assert result.error.startswith("Re-enter the key") and f"HTTP {status}" in result.error
     assert "unfinished" not in result.error
 
 

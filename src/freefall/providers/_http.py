@@ -157,7 +157,7 @@ async def _http_error_text(
     try:
         body = await resp.aread()
     except httpx.RequestError:
-        if resp.status_code not in (401, 403):
+        if resp.status_code not in (401, 402, 403):
             raise
         return "error details unavailable"
     if map_http_error and (mapped := map_http_error(resp)) is not None:
