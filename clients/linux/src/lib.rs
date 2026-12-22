@@ -170,7 +170,13 @@ pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Linux backends (Linux only).
 pub fn main() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = match runner::args_from_env() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
     if runner::local_help(&args, "stardive-linux", "Linux", Some(MAX_WIDTH_USAGE)) {
         return 0;
     }
