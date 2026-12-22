@@ -6,6 +6,7 @@ import json
 import math
 import ntpath
 import os
+import re
 import struct
 import sys
 import time
@@ -27,7 +28,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.completion import FolderGoal, navigation_target, result_only_navigation, unresolved_folder
+from ..brain.completion import FolderGoal, explorer_target, navigation_target, result_only_navigation, unresolved_folder
 from ..open_links import SCHEME
 from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
@@ -365,6 +366,7 @@ class Session:
         self._conversation_tasks = {}
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
+        self.click_history = None
         self._validated_jpeg: tuple[bytes, int, int] | None = None
         # task_ids: the brain's counter, shared by every session (Hub), so an
         # id is never reused after a reconnect (public #1039).
@@ -559,12 +561,13 @@ class Session:
             self.media_seq += 1
             await self.ws.send(HEADER.pack(kind, self.clock.now(), self.media_seq) + payload)
 
-    async def label(self, value):
+    async def label(self, value, *, nack_id=None):
         if value in ("Paused", "Listening"):
             self.held.clear()
-        if value != self.status:
+        # Two stops can bracket new PCM even when the label has not changed.
+        if value != self.status or (value == "Paused" and "audio.fallback_id" in self.capabilities):
             self.status = value
-            await self.emit("computer.label.updated", label=value)
+            await self.emit("computer.label.updated", label=value, **({"nack_id": nack_id} if nack_id else {}))
 
     async def request(self, key, kind, timeout, **data):
         if self.desktop and kind == "confirm.request":
@@ -680,6 +683,7 @@ class Session:
             voice_local=voice_stays_local(self.cfg),
             guide_points=True,
             discard_audio=True,
+            **({"speech_fallback_id": True} if "audio.fallback_id" in self.capabilities else {}),
             **({"display_segments": True} if self.display_inbox else {}),
             **({"routines": True} if "routines" in self.capabilities else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
@@ -957,7 +961,17 @@ class Session:
             return None
         return DisplayRequest(location.sources, read_only=True, unresolved=True)
 
-    async def listen(self, pcm, early=None, transcript: str | None = None, *, selection=None, pointer=None):
+    async def listen(
+        self,
+        pcm,
+        early=None,
+        transcript: str | None = None,
+        *,
+        selection=None,
+        pointer=None,
+        audio_end_id: str | None = None,
+    ):
+        fallback_id = None
         try:
             failure = None
             text = transcript
@@ -969,7 +983,12 @@ class Session:
                     self.telemetry.event("stt_early", wait_ms=round(early.stats.wait_ms, 1))
             if text is None:
                 # Silence is never transcribed (nor sent to a cloud speech service).
-                text = await self.transcribe(pcm) if heard_speech(pcm, 24000) else ""
+                text = ""
+                if heard_speech(pcm, 24000):
+                    # Only failure of this recording's transcription can request its local copy.
+                    fallback_id = audio_end_id
+                    text = await self.transcribe(pcm)
+                    fallback_id = None
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
@@ -997,6 +1016,7 @@ class Session:
                     "Not signed in to Raixis for speech to text. Sign in in Settings > Models or run `stardive login`, "
                     "or pick a speech model on this Mac in Settings > Voice. You can still type.",
                     fallback=True,
+                    audio_end_id=fallback_id,
                 )
             else:
                 await self.audio_error(
@@ -1008,6 +1028,7 @@ class Session:
                     f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
                     "a speech model on this Mac in Settings > Voice. You can still type.",
                     fallback=True,
+                    audio_end_id=fallback_id,
                 )
         except SpeechOff:
             if self.cfg.provider.startswith("ark:") and not is_ark_live_spec(self.cfg.provider):
@@ -1017,6 +1038,7 @@ class Session:
                     "restore the default Doubao desktop model and select Live A/V under Doubao Live. "
                     "For push to talk with a custom endpoint, select a local speech model.",
                     fallback=True,
+                    audio_end_id=fallback_id,
                 )
                 return
             # public #1220: a local planner sends no voice to a hosted service.
@@ -1026,6 +1048,7 @@ class Session:
                 "speech service. Pick a speech model on this computer in Settings > Voice, or set stt to "
                 "choose one. Nothing was sent. You can still type.",
                 fallback=True,
+                audio_end_id=fallback_id,
             )
         except AudioTooLong as exc:
             # DeepSeek takes 120 s at most: say so instead of failing silently.
@@ -1035,7 +1058,12 @@ class Session:
                 f"{exc.limit_s:.0f} s at a time. Nothing was sent. Say it in shorter parts, or type it.",
             )
         except LocalSpeechError as exc:
-            await self.audio_error(_fit(str(exc), "Speech model not ready. See Settings."), exc.detail, fallback=True)
+            await self.audio_error(
+                _fit(str(exc), "Speech model not ready. See Settings."),
+                exc.detail,
+                fallback=True,
+                audio_end_id=fallback_id,
+            )
         except MissingKey as exc:
             # Speech was recognized; the model has no key. Same code and words
             # as a typed request, so the app can send the user to Settings.
@@ -1046,9 +1074,12 @@ class Session:
                 failure or _transcription_error(self.cfg.stt, exc),
                 f"{type(exc).__name__}: {exc}"[:300],
                 fallback=failure is None,  # only when transcription itself failed
+                audio_end_id=fallback_id,
             )
 
-    async def audio_error(self, short: str, detail: str, fallback: bool = False) -> None:
+    async def audio_error(
+        self, short: str, detail: str, fallback: bool = False, *, audio_end_id: str | None = None
+    ) -> None:
         """A push-to-talk failure: `short` is the whole line the app's overlay
         shows (at most OVERLAY_CHARS), `detail` the reason, kept for brain.log.
         `fallback`: this computer's speech-to-text could not transcribe the
@@ -1056,7 +1087,13 @@ class Session:
         (`speech_fallback`, Apple's on-device speech on macOS)."""
         self.last_error = detail
         log(f"push to talk: {short} {redact(detail)}" if detail != short else f"push to talk: {short}")
-        await self.emit("error", code="audio", message=short, **({"speech_fallback": True} if fallback else {}))
+        fields: dict[str, object] = {}
+        if fallback:
+            if "audio.fallback_id" not in self.capabilities:
+                fields["speech_fallback"] = True
+            elif audio_end_id is not None and not self.stopping and not self._closed:
+                fields.update(speech_fallback=True, audio_end_id=audio_end_id)
+        await self.emit("error", code="audio", message=short, **fields)
 
     def _lookup_task(self, key: object) -> Task | None:
         # Never truncate a fractional id or treat True as task 1. The wire
@@ -1075,6 +1112,16 @@ class Session:
         # of a new request may reopen desktop commands without a voice reply.
         if isinstance(self.live, SeedRealtimeAgent):
             await self.emit("live.activity", who="user", active=False, manual_input=True)
+
+    def _speech_event_id(self, event) -> str | None:
+        key = event.get("id")
+        if (
+            "audio.fallback_id" in self.capabilities
+            and isinstance(key, str)
+            and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", key)
+        ):
+            return key
+        return None
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
@@ -1116,6 +1163,27 @@ class Session:
                             floor = d.get("mapping_floor")
                             self.mapping_floor = floor if type(floor) is int and 0 <= floor <= f.seq else None
                         f.meta["meta_received"] = True
+                        if (
+                            self.desktop
+                            and self.platform == "windows"
+                            and self.owner
+                            and self.mode == "drive"
+                            and self.capture_mode == "screen"
+                            and not self.private_capture
+                            and isinstance(self.live, ArkConversation)
+                            and self.cfg.provider.startswith("raixis:")
+                            and f is self.ring.newest()
+                            and getattr(self, "mapping_floor", None) is not None
+                            and self.frame_hold(f) is None
+                        ):
+                            from .windows_click import ClickHistory
+                            from .windows_ui import surface
+
+                            if self.click_history is None:
+                                self.click_history = ClickHistory()
+                            self.click_history.record(f, surface(self, f)["region"])
+                        else:
+                            self.click_history = None
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
@@ -1149,8 +1217,10 @@ class Session:
                 pointer = self.request_pointer = _point(d.get("pointer"))
                 early, self.early = self.early, None
                 selection = self._guide_selection(d.get("guide_points"))
+                # The next press can arrive before this task finishes. Keep its ID with the PCM.
+                end_id = self._speech_event_id(event)
                 self.transcription = asyncio.create_task(
-                    self.listen(bytes(self.audio), early, selection=selection, pointer=pointer)
+                    self.listen(bytes(self.audio), early, selection=selection, pointer=pointer, audio_end_id=end_id)
                 )
                 self.drop_audio()
             case "input.text.append":
@@ -1223,6 +1293,8 @@ class Session:
             case "computer.input.nack":
                 if isinstance(self.live, SeedRealtimeAgent):
                     await self.live.takeover("escape" if d.get("scope") == "escape" else "input")
+                elif d.get("scope") == "escape" and (nack_id := self._speech_event_id(event)):
+                    await self.stop(nack_id=nack_id)
                 else:
                     await self.stop()
                 if d.get("scope") == "escape":
@@ -1664,7 +1736,14 @@ class Session:
         if (
             intent is None
             or intent.kind != "open"
-            or resolve_platform(self.platform) != "macos"
+            or not (
+                resolve_platform(self.platform) == "macos"
+                or (
+                    self.private_capture
+                    and resolve_platform(self.platform) == "windows"
+                    and explorer_target(self.target_app)
+                )
+            )
             or SCHEME.match(intent.text)
             or not result_only_navigation(text)
         ):
@@ -1809,6 +1888,7 @@ class Session:
                 from ..windows_timing import mark
 
                 mark("instant_match", verb=intent.kind)
+                validate_voice()
                 started = self.start_instant(
                     text, intent, mode, decider, user=user or voice_turn is not None, pointer=pointer
                 )
@@ -1834,6 +1914,7 @@ class Session:
         except Exception:
             self.mode = previous
             raise
+        validate_voice()
         if voice_turn is not None and key is not None:
             previous_task = self.tasks.get(key)
             if previous_task is None or key != voice_turn.task_id:
@@ -2297,6 +2378,7 @@ class Session:
         "open_scheme_refused": "only HTTP, HTTPS and mailto drafts are supported",
         "open_invalid_url": "check the link or mail address",
         "open_not_found": "no app or folder by that name",
+        "focus_unverified": "focus_unverified: foreground window not confirmed",
         "off_target_app": "this session only acts in its target app",
         "stale_target": "the screen changed; try again",
         "mode_unavailable": "that mode is not available",
@@ -2352,6 +2434,7 @@ class Session:
         client acknowledgements as a model's lines; no model is called."""
         b = None
         status = "stopped"
+        reason = "instant operation was not confirmed"
         try:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
@@ -2377,6 +2460,44 @@ class Session:
                 await self.publish_tasks()
                 await b.raw(lines, frame=frame if mapped else None)
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                if (
+                    intent.kind == "open"
+                    and len(b.timings) == len(failed) == 1
+                    and failed[0].extra.get("error") in ("open_needs_location", "open_not_found")
+                    and self.desktop
+                    and self.platform == "windows"
+                    and self.owner
+                    and self.mode == "drive"
+                    and not self.private_capture
+                    and (
+                        (isinstance(self.live, ArkConversation) and self.live.job is asyncio.current_task())
+                        or (
+                            isinstance(self.live, SeedRealtimeAgent)
+                            and self.live.hosted
+                            and self.job is asyncio.current_task()
+                            and self.current == t.id
+                            and self.voice_context.owner
+                            and self._conversation_tasks.get(t.id) == self.voice_context.owner
+                        )
+                    )
+                    and self.cfg.provider.startswith("raixis:")
+                    and not self.stopping
+                    and not self._closed
+                    and not b.cfg.dry_run
+                    and not self.guard_tripped()
+                    and self.frame_hold() is None
+                ):
+                    # Only an already shared gateway session may continue, and only
+                    # when the native client explicitly reports no input was sent.
+                    from ..windows_timing import mark
+                    from .dispatch import RECOVERY_HINTS
+
+                    mark("open_visual_plan")
+                    planner = self.brain(decider=decider, planning=True)
+                    planner.hints.append(RECOVERY_HINTS["open_needs_location"])
+                    planner.executor.locate_open = True
+                    status = "visual"
+                    return await self.plan(planner, t)
                 ran = not failed and len(b.timings) >= len(lines)
                 # A scroll the client accepted can still move nothing (the
                 # point is over a part that does not scroll, or the app
@@ -2384,11 +2505,19 @@ class Session:
                 moved = True
                 if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
                     moved = await b.screen_moved()
+                if ran and intent.kind == "open" and getattr(getattr(b, "executor", None), "open_receipt", None):
+                    from ..windows_timing import mark
+
+                    outcome = await b._activation_state()
+                    mark("goal_" + outcome)
+                    if outcome != "confirmed":
+                        ran = False
+                        reason = "focus_unverified"
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if ran and moved is not True:
                 self.stopped.add(t.id)
                 status = "no_change" if moved is False else "unchecked"
-                why = self.SCROLL_NOT_SEEN[status]
+                reason = why = self.SCROLL_NOT_SEEN[status]
                 self.tasks.note(why, t.id)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
             elif not ran:
@@ -2397,13 +2526,16 @@ class Session:
                     failed[0].extra.get("error")
                     if failed and failed[0].extra.get("error")
                     else (
-                        "guide_mode"
+                        "focus_unverified"
+                        if reason == "focus_unverified"
+                        else "guide_mode"
                         if failed and b.cfg.guide
                         else "blocked by the safety gate"
                         if failed
                         else "stopped"
                     )
                 )
+                reason = self.INSTANT_ERRORS.get(why.split(":")[0], reason)
                 why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
             else:
@@ -2412,8 +2544,10 @@ class Session:
                     self.desktop
                     and self.platform == "windows"
                     and self.owner
-                    and isinstance(self.live, ArkConversation)
-                    and self.live.job is asyncio.current_task()
+                    and (
+                        (isinstance(self.live, ArkConversation) and self.live.job is asyncio.current_task())
+                        or (isinstance(self.live, SeedRealtimeAgent) and t.id in self._conversation_tasks)
+                    )
                     and self.cfg.provider.startswith("raixis:")
                     and not self.stopping
                     and not b.cfg.dry_run
@@ -2446,6 +2580,11 @@ class Session:
                 self.voice_context.remember("task", f"{t.title[:300]} — {status}")
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
+        if self.platform == "windows" and self.mode != "guide":
+            outcome = "done" if status == "done" else f"not finished ({status}); {reason}"
+            self.remember(t, outcome)
+            if self.desktop_memory is not None:
+                self.desktop.save_context(self)
         self.tasks.done(t.id)
         self.current = None
         self.finishing_job = asyncio.current_task()
@@ -2571,9 +2710,9 @@ class Session:
                     if cand_vendor == "raixis" and self.desktop and os.environ.get("STARDIVE_LIVE") == "1":
                         agent.vad.guard_quiet_onsets = True
                         if "STARDIVE_WINDOWS_ASR" in os.environ:
-                            from ..audio.windows_asr import recognizer
+                            from .windows_ui import take_asr
 
-                            agent.local_asr = recognizer(
+                            agent.local_asr = take_asr(
                                 os.environ["STARDIVE_WINDOWS_ASR"], os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
                             )
                         if microphone is not None:
@@ -2586,6 +2725,8 @@ class Session:
                             preload(agent.captioner.name)
                     break
                 if cand_vendor in ("seed-realtime", "raixis-realtime"):
+                    if candidate == RAIXIS_REALTIME and self.desktop and not self.owner:
+                        raise ValueError("Hosted realtime requires the desktop owner")
                     if candidate not in REALTIME_SPECS or not is_ark_live_spec(cfg.provider):
                         raise ValueError("Seed-Realtime requires a supported Ark desktop planner")
                     if candidate == RAIXIS_REALTIME and split_spec(cfg.provider)[0] != "raixis":
@@ -2618,7 +2759,16 @@ class Session:
                 if microphone is not None:
                     from ..audio.windows_frontend import LiveInput
 
-                    agent.windows_input = LiveInput(microphone)
+                    speaker = None
+                    if candidate == RAIXIS_REALTIME:
+                        speaker_mode = os.getenv("STARDIVE_SPEAKER", "session")
+                        if speaker_mode not in ("saved", "session", "off"):
+                            raise ValueError("Invalid speaker mode")
+                        if speaker_mode != "off":
+                            from ..audio.windows_speaker import Speaker
+
+                            speaker = await asyncio.to_thread(Speaker, speaker_mode == "saved")
+                    agent.windows_input = LiveInput(microphone, speaker=speaker, notify=self.desktop.send)
                     agent.mic_packets = deque()
                     agent.mic_task = None
                     agent.mic_overflow = False
@@ -2658,6 +2808,7 @@ class Session:
 
     async def live_stop(self, notify=True, *, disconnected=False):
         agent, self.live = self.live, None
+        self.click_history = None
         if agent is None:
             return
         if isinstance(agent, SeedRealtimeAgent):
@@ -2707,7 +2858,12 @@ class Session:
         self.ax_frame = reply.get("frame")
         if self.frame_guard is not None:
             self.frame_guard.learn(self.ax_frame, self.ax_windows)
-        return [e for e in reply.get("elements", []) if isinstance(e, dict)]
+        elements = [e for e in reply.get("elements", []) if isinstance(e, dict)]
+        if getattr(self, "platform", None) == "windows":
+            from ..live.seed_context import windows_controls
+
+            return windows_controls(elements)
+        return elements
 
     async def refresh_guard(self):
         """Fetch window rects for the client's newest frame size; the guard
@@ -2821,7 +2977,7 @@ class Session:
         self.job = asyncio.create_task(run())
         return self.job
 
-    async def stop(self, notify=True):
+    async def stop(self, notify=True, *, nack_id=None):
         async with self._stop_lock:
             self.stopping = True
             self._invalidate_observations()
@@ -2866,7 +3022,10 @@ class Session:
                 try:
                     await self.publish_tasks()
                 finally:
-                    await self.label("Paused")
+                    if nack_id is None:
+                        await self.label("Paused")
+                    else:
+                        await self.label("Paused", nack_id=nack_id)
 
     def _capture_active(self) -> bool:
         return (

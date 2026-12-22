@@ -24,7 +24,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.directory", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "routines", "seed.direct", "seed.jev", "input.single_window"],
+  "x-capabilities": ["ax.query", "ax.directory", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "routines", "seed.direct", "seed.jev", "input.single_window", "audio.fallback_id"],
   "x-display-segments": "Owner-only extension of live.shared-displays in screen mode. Requires both capabilities and session.created.display_segments=true. session.create lists ONLY explicitly selected logical sources (2..64), foreground first. That selection is immutable for the connection. Use kind 4 instead of kind 1 and separate media.frame.meta. Audio remains one ordinary kind 2 stream and can interrupt at every segment. Globally unique increasing sequence numbers on enqueue, delivery ordered within each display only. source_seq starts at one per display and advances before coalescing. Never skip a discontinuity in the foreground evidence. Max body 4 MiB, incomplete messages expire at 1.5 s. Only complete, validated foreground images enter the command history. Reference images are read-only and separately scheduled, never targets. Clear on hold/stop. Close and renegotiate when the sharing scope or layout changes.",
   "x-shared-displays": "Without screen.segments.v1, the legacy grouping below is optional for Seed-Realtime. Only an owner client in screen mode whose user has selected multiple displays for sharing may advertise live.shared-displays. Send one privacy-filtered JPEG with media.frame.meta per shared display, distinct increasing seq and the same client ts for the group. The first session display is the active one. Always send it last in a group. Previous group members are read-only context, never input targets. Send changed displays and the active one for later groups. A list of display geometries alone does not enable this behavior.",
   "x-client-errors": ["stale_target", "strategy_frame_advanced", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
@@ -156,7 +156,8 @@
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "hex HMAC-SHA256(owner token, \"freefall owner app\\n\" + owner_nonce). The token itself is never sent."}
       },
       "examples": [{"client": "Freefall.app/0.3", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "modes": ["dry-run"], "mode": "dry-run", "input_backend": "dry-run", "capabilities": ["ax.query", "ax.elements", "live", "voice.out"]},
-                   {"client": "StarDive.app", "platform": "macos", "mode": "background", "modes": ["dry-run", "background"], "input_backend": "ax+pid", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "capture": "app", "target_app": "FixtureApp", "capabilities": ["ax.elements", "input.single_window"]}]
+                   {"client": "StarDive.app", "platform": "macos", "mode": "background", "modes": ["dry-run", "background"], "input_backend": "ax+pid", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "capture": "app", "target_app": "FixtureApp", "capabilities": ["ax.elements", "input.single_window"]},
+                   {"client": "StarDive.app", "platform": "macos", "modes": ["dry-run"], "mode": "dry-run", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "input_backend": "dry-run", "capabilities": ["audio.fallback_id"]}]
     },
     "Display": {
       "x-swift": "DisplayInfo", "x-direction": "client-to-brain",
@@ -387,6 +388,7 @@
       "type": "object", "required": ["query_id", "elements"], "additionalProperties": false,
       "properties": {
         "query_id": {"type": "string"},
+        "open_state": {"enum": ["foreground", "background", "hidden", "minimized", "unknown"]},
         "app": {"type": ["string", "null"]},
         "directory_token": {"type": "string", "pattern": "^dir_[a-zA-Z0-9-]{1,60}$"},
         "directory_status": {"enum": ["ready", "missing", "ambiguous", "stale", "pending", "opened", "not_front", "blocked"]},
@@ -422,22 +424,27 @@
         "stt": {"type": ["string", "null"], "description": "speech-to-text spec; the app names its company in the disclosure unless voice_local"},
         "routines": {"type": "boolean", "description": "The brain accepts routines.set from this client."},
         "discard_audio": {"type": "boolean", "description": "Supports discard on input.audio.end."},
+        "speech_fallback_id": {"type": "boolean", "description": "Echo the recording end event ID in a request for on-device transcription. Only for audio.fallback_id clients."},
         "display_segments": {"type": "boolean", "description": "Accepts kind 4 for the selected display set after mutual owner verification."},
         "guide_points": {"type": "boolean", "description": "Accepts guide_points on Guide audio end and ordinary typed questions."},
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"},
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"freefall owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."}
       },
       "examples": [{"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false},
-                   {"session": "s_2", "brain": "freefall/0.2", "display_segments": true}]
+                   {"session": "s_2", "brain": "freefall/0.2", "display_segments": true},
+                   {"session": "s_3", "brain": "freefall/0.2", "speech_fallback_id": true}]
     },
     "LabelUpdated": {
       "x-events": ["computer.label.updated"], "x-direction": "brain-to-client", "x-swift": "LabelUpdated",
       "type": "object", "required": ["label"], "additionalProperties": false,
       "properties": {
         "label": {"type": "string", "description": "\"Listening\" is the resting label: the brain sends it between tasks whether or not the client's microphone is open, and a client drops its pending commands and releases held input on it (as on \"Paused\"). A client shows it as listening only while its microphone is capturing, and as idle otherwise.", "examples": ["Listening", "Thinking", "Working", "Paused", "Waiting for you", "Idle"]},
-        "detail": {"type": "string"}
+        "detail": {"type": "string"},
+        "nack_id": {"type": "string", "minLength": 1, "maxLength": 128, "not": {"pattern": "[^A-Za-z0-9_.:-]"}, "description": "The envelope id of the local Escape stop acknowledged by this Paused label."}
       },
-      "examples": [{"label": "Listening"}]
+      "if": {"required": ["nack_id"]},
+      "then": {"properties": {"label": {"const": "Paused"}}},
+      "examples": [{"label": "Listening"}, {"label": "Paused", "nack_id": "evt_stop1"}]
     },
     "Commands": {
       "x-events": ["computer.commands"], "x-direction": "brain-to-client", "x-swift": "CommandsEvent",
@@ -562,8 +569,16 @@
     "Error": {
       "x-events": ["error"], "x-direction": "brain-to-client", "x-swift": "ErrorEvent",
       "type": "object", "required": ["code", "message"], "additionalProperties": false,
-      "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "speech_fallback": {"type": "boolean"}},
-      "examples": [{"code": "dry_run_only", "message": "a scripted model plans in dry-run only"}, {"code": "audio", "message": "No key for OpenAI speech. See Settings.", "speech_fallback": true}]
+      "properties": {
+        "code": {"type": "string"},
+        "message": {"type": "string"},
+        "speech_fallback": {"type": "boolean"},
+        "audio_end_id": {"type": "string", "minLength": 1, "maxLength": 128, "not": {"pattern": "[^A-Za-z0-9_.:-]"}, "description": "The envelope id of the failed input.audio.end in this session."}
+      },
+      "if": {"required": ["audio_end_id"]},
+      "then": {"required": ["speech_fallback"], "properties": {"code": {"const": "audio"}, "speech_fallback": {"const": true}}},
+      "examples": [{"code": "dry_run_only", "message": "a scripted model plans in dry-run only"}, {"code": "audio", "message": "No key for OpenAI speech. See Settings.", "speech_fallback": true},
+                   {"code": "audio", "message": "Transcription failed. Try typing.", "speech_fallback": true, "audio_end_id": "evt_talk1"}]
     },
     "LiveState": {
       "x-events": ["live.state"], "x-direction": "brain-to-client", "x-swift": "LiveState",
@@ -606,6 +621,7 @@
       "description": "Only sent to clients whose session.create capabilities include ax.query. With ax.directory, a scoped query returns only a matching visible directory row, or a status for its token. Otherwise the answer holds only the bound target app's elements, or the frontmost app's in a session without a target.",
       "type": "object", "required": ["query_id"], "additionalProperties": false,
       "properties": {"query_id": {"type": "string"}, "app": {"type": ["string", "null"]},
+        "open_cmd_id": {"type": "string", "description": "Read only the last Windows Drive activation receipt. Never enumerate controls for this query."},
         "directory_names": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "string", "minLength": 1, "maxLength": 255}},
         "directory_frame": {"type": "integer", "minimum": 0},
         "directory_gesture": {"enum": ["open","double","shortcut"]},

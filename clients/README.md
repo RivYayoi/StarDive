@@ -1,4 +1,6 @@
-# StarDive clients for Windows and Linux
+# StarDive command-line clients for Windows and Linux
+
+For voice control on Windows, see the [desktop app on main](windows-app/README.md).
 
 Rust workspace: `core` (shared, OS-neutral), `windows`, `linux`. The macOS app is the Swift package in `app/`. Cargo package names keep the upstream prefix. Built executables use the StarDive name.
 
@@ -129,15 +131,18 @@ with a native Rust toolchain. Use the version in [CONTRIBUTING.md](../CONTRIBUTI
 On Ubuntu, install `build-essential pkg-config libpipewire-0.3-dev clang curl file`.
 The release workflow and Linux installer still target x86_64.
 
-To try the local build, first make sure no other brain is listening on port 8765.
-This example uses the offline demo model and a simulated screen.
+After the build, check both entry points offline. These commands print the
+client and brain help without signing in, starting a server or sharing a
+screen. The client still needs the host's PipeWire library.
 
 ```sh
-make appimage-linux
 image=".scratch/appimage/StarDive-$(uname -m).AppImage"
-FREEFALL_PROVIDER=fake:demo FREEFALL_DECIDER=local FREEFALL_STT=off \
-  "$image" --appimage-extract-and-run --fake --mode dry-run --text hi
+"$image" --appimage-extract-and-run --help
+"$image" --appimage-extract-and-run brain --help
 ```
+
+`--fake` simulates the desktop. Running a task still requires a brain
+signed in to Raixis.
 
 The AppImage script remaps build paths in the binary (`--remap-path-prefix`),
 drops pip's `direct_url.json`, and fails if the home or repo path appears in

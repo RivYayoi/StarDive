@@ -1389,11 +1389,13 @@ class SeedRealtimeAgent(LiveAgent):
             ):
                 outcome = "submitted" if result.get("ok") else "rejected"
             operation = op if op in ("start", "supplement", "replace") else "invalid"
+            timeline_mark("voice_submit_" + operation)
+            timeline_mark("voice_submit_" + outcome)
             log(f"voice_submit op={operation} result={outcome} active={int(self.s.current is not None)}")
         if self.hosted and ev.name == SUBMIT.name and not result.get("ok"):
             self.hosted.resume.set()
             if not self.closed and outcome == "needs_clarification":
-                await self.s.emit("say", text="上一个任务已结束。请告诉我接下来要做什么。")
+                await self.s.emit("say", text="请说完整的操作和目标，我还没有执行这句话。")
             elif not self.closed and outcome != "no_current_request":
                 message = {
                     "busy": "当前任务还在进行，请说明要补充还是改做其他任务。",

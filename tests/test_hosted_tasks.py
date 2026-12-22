@@ -385,7 +385,27 @@ def test_new_spoken_goal_after_completion(monkeypatch, mode, op, draining):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("words", ["只看昨天的", "打开它", "打开了吗", "然后呢", "再试一次", "打开归档文件夹了吗？"])
+@pytest.mark.parametrize("words", ["帮我从浏览器上打开抖音", "请用浏览器打开公开示例", "在浏览器里搜索天气"])
+def test_new_request_keeps_full_scope_and_target(monkeypatch, words):
+    from freefall import instant
+    from freefall.server.windows_outcome import activation_goal
+
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, events):
+            monkeypatch.setattr(s, "start", AsyncMock(return_value={"task_id": 2}))
+            request(peer, words, op="start")
+            assert (await result(peer))["ok"]
+            s.start.assert_awaited_once()
+            assert s.start.await_args.args[0] == words
+            assert instant.match(words, platform="windows") is None
+            assert activation_goal(words) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "words", ["只看昨天的", "打开它", "打开了吗", "然后呢", "再试一次", "打开归档文件夹了吗？", "从浏览器上打开它"]
+)
 def test_late_fragment_does_not_replay_completed_task(monkeypatch, words):
     async def run():
         async with hosted(monkeypatch) as (s, peer, events):
