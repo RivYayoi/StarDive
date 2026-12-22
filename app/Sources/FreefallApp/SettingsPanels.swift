@@ -41,7 +41,7 @@ extension SettingsView {
         }
         PreferenceGroup(tr("中断与取消", "Stop and dismiss"), icon: "stop.circle") {
             PreferenceRow(tr("立即停止所有任务", "Stop everything")) {
-                SeedKeycap(text: "Esc"); SeedKeycap(text: "Esc")
+                StopShortcutHint()
             }
             PreferenceRow(tr("另一组停止快捷键", "Also stop with")) {
                 ShortcutRecorder(current: state.companion.stop, others: [state.companion.talk, state.companion.open], clearable: true) {
@@ -113,15 +113,14 @@ extension SettingsView {
         return names
     }
 
-    func permissionRow(_ name: String, _ ok: Bool, request: Bool = false, sawFrame: Bool = false, action: @escaping () -> Void) -> some View {
-        PermissionSettingRow(name: name, allowed: ok, request: request, sawFrame: sawFrame, action: action)
+    func permissionRow(_ kind: PermissionKind, _ ok: Bool, request: Bool = false, sawFrame: Bool = false, action: @escaping () -> Void) -> some View {
+        PermissionSettingRow(name: kind.displayName(), allowed: ok, request: request, sawFrame: sawFrame,
+                             repair: state.permissionRepairs[kind], action: action)
     }
 
     var permissionsSection: some View {
         PreferenceGroup(tr("系统权限", "Permissions"), icon: "hand.raised") {
-            let _ = (perms.accessibility, perms.screen)
-            let granted = state.currentPermissions()
-            let controlName = ControlPermission.displayName()
+            let granted = perms.grants ?? state.currentPermissions()
             let missingResettable = PermissionRecovery.missingResettablePermissions(from: granted)
 
             if !preview, case .differentInstall(let peers) = runningConflict {
@@ -155,43 +154,28 @@ extension SettingsView {
                 }
             }
 
-            permissionRow(tr("屏幕录制", "Screen Recording"), granted.screenRecording,
+            permissionRow(.screenRecording, granted.screenRecording,
                           sawFrame: !granted.screenRecording && InputReadiness.framesSeen(lastFrame: state.permissionFrame)) {
                 PermissionsModel.open("Privacy_ScreenCapture", lastScreenFrame: state.permissionFrame)
             }
-            permissionRow(controlName, granted.accessibility) {
+            .disabled(state.resettingPermission)
+            permissionRow(.accessibility, granted.accessibility) {
                 PermissionsModel.open("Privacy_Accessibility")
             }
+            .disabled(state.resettingPermission)
             if !preview, let note = ControlPermission.displayNote() {
                 PreferenceHint(note)
             }
-            if let stale = InputReadiness.staleGrantNote(granted) {
-                PreferenceHint(
-                    tr("如果系统设置里「\(controlName)」或「屏幕录制」已经打开但仍显示未授权，通常是旧版本权限记录冲突。可点击下方按钮重置旧记录并重新打开系统设置。",
-                       stale),
-                    color: P.hold
-                )
-                if !preview && !missingResettable.isEmpty {
-                    HStack(spacing: 14) {
-                        Button(resettingPermissions
-                               ? tr("正在重置权限…", "Resetting permissions…")
-                               : tr("重置旧权限并重开设置", "Reset stale permission & open Settings")) {
-                            resetStalePermissions(missingResettable)
-                        }
-                        .buttonStyle(SeedSecondaryButton())
-                        .disabled(resettingPermissions)
-
-                        Button(tr("在访达中显示 StarDive", "Reveal StarDive in Finder")) {
-                            PermissionActions.revealAppInFinder()
-                        }
-                        .buttonStyle(SeedActionLink())
+            PermissionRepairControls(state: state, missing: missingResettable)
+            if state.canReconnectCapture(granted) {
+                PreferenceRow(tr("权限已开启，但还没收到共享画面", "Access is allowed, but no shared frame has arrived")) {
+                    Button(tr("重新连接", "Reconnect")) {
+                        guard !preview, state.canReconnectCapture(state.currentPermissions()) else { return }
+                        state.retryArkAccess()
                     }
                 }
             }
-            if let note = permissionActionNote {
-                PreferenceHint(note, color: permissionActionIsError ? P.danger : P.ink2)
-            }
-            permissionRow(tr("麦克风", "Microphone"), preview ? granted.microphone == .allowed : mic.status == .authorized,
+            permissionRow(.microphone, preview ? granted.microphone == .allowed : mic.status == .authorized,
                           request: preview ? granted.microphone == .notAsked : mic.status == .notDetermined) {
                 Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
             }
@@ -199,7 +183,7 @@ extension SettingsView {
         }
         .onAppear {
             guard !preview else { return }
-            perms.poll()
+            perms.poll(state)
             mic.refresh()
             refreshInstallState()
         }
@@ -218,50 +202,6 @@ extension SettingsView {
     private func refreshInstallState() {
         installStatus = AppInstallLifecycle.currentInstallStatus()
         runningConflict = AppInstallLifecycle.currentRunningConflict()
-    }
-
-    private func resetStalePermissions(_ kinds: [PermissionKind]) {
-        guard !resettingPermissions, !kinds.isEmpty else { return }
-        resettingPermissions = true
-        permissionActionNote = nil
-        permissionActionIsError = false
-        let firstName = kinds[0].displayName()
-        let includesScreen = kinds.contains(.screenRecording)
-        PermissionActions.resetPermissions(kinds, reopenPane: kinds[0].settingsPane) { outcome in
-            resettingPermissions = false
-            perms.refresh()
-            switch outcome {
-            case .succeeded:
-                permissionActionIsError = false
-                if includesScreen && kinds.count == 1 {
-                    permissionActionNote = tr(
-                        "已清除旧记录并重新打开「\(firstName)」，开启后请退出并重新打开 StarDive。",
-                        "Cleared the stale entry and reopened \(firstName). After turning it on, quit and reopen StarDive."
-                    )
-                } else {
-                    permissionActionNote = tr(
-                        "已清除旧记录并重新打开「\(firstName)」，请在列表中打开 StarDive 开关。",
-                        "Cleared the stale entry and reopened \(firstName). Turn on StarDive in the list."
-                    )
-                }
-            case .cancelled:
-                permissionActionIsError = false
-                permissionActionNote = tr("已取消重置权限。", "Permission reset was cancelled.")
-            case .invalidBundleID:
-                permissionActionIsError = true
-                permissionActionNote = tr(
-                    "无法识别当前应用包标识，请在访达中确认从「应用程序」里的 StarDive.app 启动。",
-                    "Could not read this app's bundle identifier. Launch StarDive.app from Applications and try again."
-                )
-            case .failed(let message):
-                permissionActionIsError = true
-                let detail = message.isEmpty ? "" : "（\(message)）"
-                permissionActionNote = tr(
-                    "未能自动重置旧记录\(detail)。请点击「在访达中显示 StarDive」，在系统设置中用左下角减号移除旧条目后重新拖入。",
-                    "Could not reset automatically\(message.isEmpty ? "" : " (\(message))"). Reveal StarDive in Finder, remove the old entry with -, and add this copy."
-                )
-            }
-        }
     }
 
     var memorySection: some View {
@@ -410,10 +350,16 @@ struct PermissionSettingRow: View {
     let allowed: Bool
     let request: Bool
     var sawFrame = false
+    var repair: PermissionRepair?
     let action: () -> Void
 
+    var status: String {
+        if allowed { return tr("已授权", "Allowed") }
+        if sawFrame { return tr("已收到画面", "Frame received") }
+        return repair?.status ?? tr("未授权", "Not granted")
+    }
+
     var body: some View {
-        let status = sawFrame ? tr("已收到画面", "Frame received") : (allowed ? tr("已授权", "Allowed") : tr("未授权", "Not granted"))
         let title = request ? tr("允许", "Allow") : tr("系统设置", "System Settings")
         return PreferenceRow(name) {
             StatusTag(text: status, color: allowed ? P.success : P.hold)

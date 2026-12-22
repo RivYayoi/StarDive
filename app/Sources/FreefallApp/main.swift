@@ -122,17 +122,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if state.usesRaixis || state.usesHostedJev {
             state.refreshRaixisAccount()
         }
+        let checkingPermissions = state.resumePermissionRepairs()
         if !state.onboarded {
             state.pickFirstModel {}
             show("onboarding")
         } else {
+            if checkingPermissions { state.showSettings(.privacy) }
             state.pickFirstModel { [weak self] in
                 guard let self else { return }
                 if self.state.edition.supportsChatGPTPlan, self.state.modelOffer != nil, self.state.chatgptSignIn == .unchecked {
                     self.state.checkChatGPTPlan()
                 }
                 self.state.connect()
-                if !self.state.defaults.bool(forKey: "islandIntroduced") { self.showInvitation() }
+                if !checkingPermissions && !self.state.defaults.bool(forKey: "islandIntroduced") { self.showInvitation() }
             }
         }
     }

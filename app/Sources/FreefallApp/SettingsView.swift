@@ -59,9 +59,6 @@ struct SettingsView: View {
     @StateObject var perms = PermissionsModel()
     @StateObject var mic = MicrophonePermission()
     @StateObject var appNotes = AppNotesModel()
-    @ViewState var resettingPermissions = false
-    @ViewState var permissionActionNote: String?
-    @ViewState var permissionActionIsError = false
     @ViewState var installStatus: AppInstallGuard.InstallStatus = .ok
     @ViewState var runningConflict: AppInstallGuard.RunningConflict = .none
     @ViewState var reportNote: String?
@@ -93,10 +90,7 @@ struct SettingsView: View {
                         .accessibilityAddTraits(.isHeader)
                     Spacer()
                     if selected.section == .privacy || selected.section == .general {
-                        HStack(spacing: 4) {
-                            SeedKeycap(text: "Esc"); SeedKeycap(text: "Esc")
-                            Text(tr("停止", "Stop")).font(T.label).foregroundStyle(P.danger)
-                        }
+                        StopShortcutHint(showsAction: true)
                     }
                 }.frame(height: 56).padding(.top, 16).padding(.horizontal, 28)
                 Rectangle().fill(P.hairline).frame(height: 1)
@@ -329,7 +323,7 @@ struct SettingsView: View {
                                  tr("此模式会操作真实键盘和鼠标。授权后仍需手动切换模式。", "Drive uses the real mouse and keyboard. Select it separately after allowing it."),
                                  $state.driveConsent)
                 PreferenceRow(tr("紧急停止", "Stop everything")) {
-                    SeedKeycap(text: "Esc"); SeedKeycap(text: "Esc")
+                    StopShortcutHint()
                 }
                 PreferenceRow(tr("鼠标接管灵敏度", "Pointer tolerance")) {
                     SetupSegments(label: tr("接管灵敏度", "Pointer tolerance"),
@@ -521,6 +515,23 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+}
+
+struct StopShortcutHint: View {
+    var showsAction = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(tr("1 秒内连按两次", "Press"))
+            SeedKeycap(text: "Esc")
+            if !SeedLanguage.chinese { Text("twice within 1 second") }
+            if showsAction {
+                Text(tr("即可停止任务", "to stop the task")).foregroundStyle(P.danger)
+            }
+        }
+        .font(T.label)
+        .accessibilityElement(children: .combine)
     }
 }
 

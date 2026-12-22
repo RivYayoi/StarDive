@@ -872,6 +872,8 @@ final class AppState: ObservableObject {
     static let keyPresence = KeyPresence(lookup: { KeychainStore.has(account: $0) })
     /// This app's own grants, read without prompting; replaced in tests.
     var readPermissions: () -> InputReadiness.Permissions = { PermissionsModel.current }
+    /// Settings and onboarding share the same process and the same pending repairs.
+    @Published var permissionRepairs: [PermissionKind: PermissionRepair] = [:]
     /// Models Ollama has pulled on this Mac (loopback only, no proxy); replaced in tests.
     lazy var listOllamaModels: (@escaping ([String]) -> Void) -> Void = { [unowned self] done in
         AppState.pulledOllamaModels(baseURL: self.localBaseURL, done: done)
@@ -3421,23 +3423,29 @@ final class HistoryStore: Sendable {
 
 /// Permission checks; none of these prompt.
 final class PermissionsModel: ObservableObject {
-    @Published var screen = CGPreflightScreenCaptureAccess()
-    @Published var accessibility = AXIsProcessTrusted()
-    // Microphone state lives in MicrophonePermission (FreefallClient/Audio.swift).
+    @Published private(set) var grants: InputReadiness.Permissions?
+    private weak var state: AppState?
     private var timer: Timer?
 
-    func poll() {
+    func poll(_ state: AppState) {
         stopPolling()
+        self.state = state
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
     }
     func stopPolling() {
         timer?.invalidate()
         timer = nil
+        state = nil
     }
     func refresh() {
-        screen = CGPreflightScreenCaptureAccess()
-        accessibility = AXIsProcessTrusted()
+        guard let state else { return }
+        let current = state.currentPermissions()
+        // Only a system grant retires the pending repair. A recent frame
+        // suppresses repeat requests but never confirms a saved switch.
+        if current.screenRecording { state.finishPermissionRepair(.screenRecording) }
+        if current.accessibility { state.finishPermissionRepair(.accessibility) }
+        grants = current
     }
     /// This app's grants as `InputReadiness` reads them (no prompt).
     static var current: InputReadiness.Permissions {
@@ -3460,7 +3468,7 @@ final class PermissionsModel: ObservableObject {
         !preflight && !InputReadiness.framesSeen(lastFrame: lastFrame, now: now)
     }
 
-    static func open(_ pane: String, forcePrompt: Bool = false, lastScreenFrame: Date? = nil) {
-        PermissionActions.openSettings(for: pane, forcePrompt: forcePrompt, lastScreenFrame: lastScreenFrame)
+    @MainActor static func open(_ pane: String, lastScreenFrame: Date? = nil) {
+        PermissionActions.openSettings(for: pane, lastScreenFrame: lastScreenFrame)
     }
 }

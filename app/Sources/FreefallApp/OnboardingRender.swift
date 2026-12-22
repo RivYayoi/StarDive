@@ -84,6 +84,9 @@ enum OnboardingRender {
         Shot(name: "1-share-private", step: .share) { s in s.captureMode = .app; s.privateApp = "Safari" },
         Shot(name: "2-permissions", step: .permissions),
         Shot(name: "2-permissions-none", step: .permissions, grants: [false, false, false]),
+        Shot(name: "2-permissions-repair", step: .permissions, grants: [false, false, true]) {
+            $0.permissionRepairs = [.accessibility: .manual, .screenRecording: .checked]
+        },
         Shot(name: "2-permissions-all", step: .permissions, grants: [true, true, true]),
         Shot(name: "1-offline", step: .agent) { $0.provider = "Demo" },
     ]
@@ -91,6 +94,7 @@ enum OnboardingRender {
     /// A fresh state shaped like a first launch: OpenAI picked, no key, Live
     /// off, consent given (so the later steps show their normal state).
     static func reset(_ s: AppState) {
+        s.permissionRepairs = [:]
         s.keyIsSaved = { _ in false }  // a first launch: no key saved, no Keychain read
         s.provider = Doubao.name
         s.model = Doubao.model

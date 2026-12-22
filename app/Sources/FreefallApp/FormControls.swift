@@ -8,7 +8,9 @@ import SwiftUI
 extension View {
     func seedPicker(_ title: String, value: String, monospaced: Bool = false) -> some View {
         Menu {
-            self.labelsHidden().pickerStyle(.inline)
+            // Inline choices are toggles. Inheriting SeedSwitch splits each
+            // menu item into a disabled title, a spacer and an empty button.
+            self.labelsHidden().pickerStyle(.inline).toggleStyle(.automatic)
         } label: {
             HStack(spacing: 8) {
                 Text(verbatim: value).font(monospaced ? T.mono : T.body).foregroundStyle(P.ink)
