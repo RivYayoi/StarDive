@@ -2178,7 +2178,10 @@ public final class ClientSession {
         // it then shows the error without the name.
         if let note = out.localNote {
             events.log("cmd \(cmd.cmd_id): \(note)")
-            overlay?.model.showError(config.capture.includeOwnWindows ? "Blocked by another app" : note)
+            let sharedNote = out.error == "read_only_display"
+                ? tr("请指定操作屏。参考屏只能读取。", "Choose the input display.")
+                : "Blocked by another app"
+            overlay?.model.showError(config.capture.includeOwnWindows ? sharedNote : note)
         }
         events.commandDone(cmd, out)
         if !queue.isEmpty {
