@@ -346,9 +346,11 @@ final class AppState: ObservableObject {
         return shownRecipients.map(Self.recipientLabel).joined(separator: "、")
     }
     static func recipientLabel(_ name: String) -> String {
+        if name == "Raixis" || name == "Raixis (Doubao Seed)" {
+            return SeedLanguage.chinese ? "星图锐识" : "Raixis"
+        }
         guard SeedLanguage.chinese else { return name }
         if name == "Raixis (Jev)" { return "锐识网关（Jev）" }
-        if name == "Raixis (Doubao Seed)" { return "星图锐识（豆包 Seed）" }
         if name == Disclosure.seedRealtimeRecipient { return "豆包语音（Seed-Realtime）" }
         if name == "Volcengine Ark (Doubao)" { return "火山方舟（豆包）" }
         if name == "Alibaba Cloud" { return "阿里云（千问）" }
@@ -628,6 +630,7 @@ final class AppState: ObservableObject {
     @Published var settingsPane: SettingsView.Pane? = .general
     var showSettings: (SettingsView.Pane) -> Void = { _ in }
     var showHistory: () -> Void = {}
+    var quitApp: () -> Void = {}
     var releaseCommandFocus: () -> Void = {}
     var dismissIsland: () -> Void = {}
     var arkPermissionNote: String? { disclosureAccepted ? nil : tr("请先确认画面和语音的数据去向。", "Confirm who receives your screen and voice first.") }
@@ -685,6 +688,7 @@ final class AppState: ObservableObject {
             HistoryStore.shared.save(tasks, session: brainSession)
         }
         brainSession = nil
+        brainReportsTranscriptionOff = false
     }
 
     private var canRestoreDraft: Bool {
@@ -866,7 +870,11 @@ final class AppState: ObservableObject {
         }
     }
     var forcedMode: InputMode?
-    var session: ClientSession?
+    var session: ClientSession? {
+        didSet {
+            if oldValue !== session && brainReportsTranscriptionOff { brainReportsTranscriptionOff = false }
+        }
+    }
     let mic: any MicrophoneStreaming
     var audioSeq: UInt32 = 0
     /// Monotonic clock for the microphone arrival watchdog; replaced in tests.
@@ -917,15 +925,16 @@ final class AppState: ObservableObject {
         mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
         brainURL = d.string(forKey: "brainURL") ?? StarDive.defaultBrainURL
         localModelBaseURL = d.string(forKey: "localModelBaseURL") ?? ""
+        let initialProvider: String
         if let saved = d.string(forKey: "provider") {
             let normalized = saved == "Doubao (Ark)" ? Doubao.name : saved
             if edition.allows(providerName: normalized) {
-                provider = normalized
+                initialProvider = normalized
                 model = d.string(forKey: "model") ?? BrainLaunch.provider(named: normalized, edition: edition).defaultModel
             } else {
                 let fallback = edition.fallbackProvider
                 let fallbackModel = ModelChoice.preselectedModel(provider: fallback, edition: edition)
-                provider = fallback
+                initialProvider = fallback
                 model = fallbackModel
                 d.set(fallback, forKey: "provider")
                 d.set(fallbackModel, forKey: "model")
@@ -936,14 +945,14 @@ final class AppState: ObservableObject {
                 // only when it changed: its implicit choice was OpenAI. Keep it
                 // (and save it), so the consent it gave names the same company.
                 let kept = d.string(forKey: "model") ?? "gpt-6-luna"
-                provider = "OpenAI"
+                initialProvider = "OpenAI"
                 model = kept
                 d.set("OpenAI", forKey: "provider")
                 d.set(kept, forKey: "model")
             } else {
                 let fallback = edition.fallbackProvider
                 let fallbackModel = ModelChoice.preselectedModel(provider: fallback, edition: edition)
-                provider = fallback
+                initialProvider = fallback
                 model = fallbackModel
                 d.set(fallback, forKey: "provider")
                 d.set(fallbackModel, forKey: "model")
@@ -955,7 +964,7 @@ final class AppState: ObservableObject {
             // this provider's company.
             let first = ModelChoice.firstWorking(keySaved: { AppState.keyPresence.has($0) }, chatgpt: .unchecked,
                                                  ollamaModels: [], edition: edition)
-            provider = first.provider
+            initialProvider = first.provider
             model = first.model
             // didSet does not run in init: save the pick, or the next launch
             // would see an existing install and fall back to OpenAI.
@@ -963,6 +972,7 @@ final class AppState: ObservableObject {
             d.set(first.model, forKey: "model")
             d.set(true, forKey: "providerPickedForMe")
         }
+        provider = initialProvider
         driveConsent = d.bool(forKey: "driveConsent")
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
         let storedCountdown = d.object(forKey: "countdown") as? Int ?? 3
@@ -980,8 +990,8 @@ final class AppState: ObservableObject {
         speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"), edition: edition)
         realtimeOnWake = d.string(forKey: "realtimeOnWake")
-        seedRealtime = d.bool(forKey: "seedRealtime")
-        doubaoLive = d.bool(forKey: "doubaoLive")
+        seedRealtime = edition.allows(providerName: Doubao.name) ? d.bool(forKey: "seedRealtime") : false
+        doubaoLive = d.object(forKey: "doubaoLive") as? Bool ?? (initialProvider == RaixisAccount.providerName)
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
         voiceLocal = d.bool(forKey: "voiceLocal")
@@ -1024,46 +1034,28 @@ final class AppState: ObservableObject {
             UserDefaults(suiteName: "com.apple.HIToolbox")?.array(forKey: "AppleEnabledInputSources") as? [[String: Any]])
     }
 
-    var providerSpec: String { BrainLaunch.spec(provider: provider, model: model, edition: edition) }
+    /// Internal `--self-test` offline smoke check uses the scripted Demo model
+    /// while normal user launches stay strictly on Raixis.
+    private var selfTestDemo: Bool { quietSessions && provider == "Demo" }
+
+    var providerSpec: String {
+        selfTestDemo ? "fake:demo" : BrainLaunch.spec(provider: provider, model: model, edition: edition)
+    }
 
     /// Voice flags for the brain we start (a brain someone else runs keeps its own).
     /// The voice is set to stay on this Mac: the Whisper server or a speech
     /// model downloaded in Settings > Voice. Live sends audio to its model, so it stays off.
     var voiceKeptLocal: Bool { voiceLocal || !speechModel.isEmpty }
-
-    /// Cloud speech can be off by choice or because its service has no key.
-    @Published private(set) var brainReportsSpeechOff: Bool? {
-        didSet {
-            if useChatGPTPlan, (oldValue == true) != (brainReportsSpeechOff == true) { recordStatus() }
-        }
+    var brainArguments: [String] {
+        let args = BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments
+        return (selfTestDemo || firstLook) ? args + ["--self-test"] : args
     }
-
-    var cloudTranscriptionHint: String? {
-        guard useChatGPTPlan, !voiceKeptLocal, !voiceStaysLocal, !firstLook else { return nil }
-        if status == .connected, let off = brainReportsSpeechOff {
-            guard off else { return nil }
-            if !brainIsRunning() {
-                return tr("连接的服务已关闭云端转写。请检查该服务的语音设置，或改用键盘输入。",
-                      "Cloud speech is off in the connected brain. Check its speech settings or type your request.")
-            }
-            if keyIsSaved("OPENAI_API_KEY") {
-                return tr("本次连接已关闭云端转写。你可以选择本机转写模型。",
-                      "Cloud speech is off for this connection. You can choose a speech model on this Mac.")
-            }
-            return tr("云端转写已关闭。默认转写需要单独的 OpenAI API 密钥，ChatGPT 订阅不包含这项服务。也可选择本机转写模型。",
-                      "Cloud speech is off. Default transcription needs an OpenAI API key separate from your ChatGPT plan. You can also choose a model on this Mac.")
-        }
-        guard !startingLocalService, autoStartBrain, BrainLaunch.localEndpoint(brainURL) != nil,
-              !keyIsSaved("OPENAI_API_KEY") else { return nil }
-        return tr("默认云端转写需要单独的 OpenAI API 密钥，ChatGPT 订阅不包含这项服务。也可选择本机转写模型。",
-                      "Default cloud transcription needs an OpenAI API key separate from your ChatGPT plan. You can also choose a model on this Mac.")
-    }
-
-    var brainArguments: [String] { BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments }
 
     /// What the connected brain says about its speech-to-text
     /// (`session.created.voice_local`); nil before it says so or for an older brain.
     @Published var brainReportsVoiceLocal: Bool?
+    /// Only the primary push-to-talk transcriber. Local fallback and Live are separate.
+    @Published private(set) var brainReportsTranscriptionOff = false
     /// A same-service override can change the planner without changing the disclosure.
     private var reportedPlanner: String?
     /// The planner, safety check and speech-to-text the connected brain
@@ -1336,15 +1328,14 @@ final class AppState: ObservableObject {
         guard !startingLocalService else { return }
         let account = BrainLaunch.provider(named: provider, edition: edition).keyAccount
         let key = account.map { keyIsSaved($0) ? "saved" : "missing" } ?? "not-needed"
-        var snapshot = InputReadiness.Status(checkedAt: Date(), appPath: Bundle.main.bundlePath,
-                                             permissions: permissions ?? currentPermissions(), provider: provider,
-                                             modelKey: key, talkShortcutProblem: shortcutNote)
-        if useChatGPTPlan, !voiceKeptLocal, brainReportsSpeechOff == true { snapshot.problems.append("cloud-speech-off") }
-        recordReadiness(snapshot)
+        recordReadiness(InputReadiness.Status(checkedAt: Date(), appPath: Bundle.main.bundlePath,
+                                              permissions: permissions ?? currentPermissions(), provider: provider,
+                                              modelKey: key, talkShortcutProblem: shortcutNote))
     }
 
     /// Plain-words check before a real run: does the picked provider have a key?
     var missingKey: String? {
+        if selfTestDemo { return nil }
         let p = BrainLaunch.provider(named: provider, edition: edition)
         guard let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
         return "\(p.name) needs a key. Paste it in Settings > Models."
@@ -1374,7 +1365,6 @@ final class AppState: ObservableObject {
         session = nil
         reportedPlanner = nil
         brainReportsVoiceLocal = nil  // the next brain says for itself
-        brainReportsSpeechOff = nil
         brainReportsSpecs = []
         brainReportsDecider = nil
         if !firstLook, let issue = seedPlannerIssue {
@@ -1636,7 +1626,9 @@ final class AppState: ObservableObject {
                 self.showDisclosure()
                 return
             }
-            self.brainReportsSpeechOff = self.firstLook ? nil : created.stt.map { $0 == "off" }
+            // Match the service name before the first colon, as in split_spec.
+            let speechVendor = created.stt?.prefix { $0 != ":" }.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.brainReportsTranscriptionOff = !self.firstLook && speechVendor?.lowercased() == "off"
             self.rememberedTaskIDs.removeAll()
             if !self.firstLook { self.sendMemory() }  // before any queued request, so its plan gets it
             if !self.usesSeedModel || self.quietSessions || self.firstLook {
@@ -1738,7 +1730,9 @@ final class AppState: ObservableObject {
             if matched && self.usesSeedRealtime {
                 self.liveDetail = tr("豆包实时音视频传输中", "Streaming screen and audio to Doubao Voice")
             } else if l.on && LiveProviders.isDoubao(l.provider) {
-                self.liveDetail = tr("锐识 Dive 正在按句听写", "Raixis Dive: speak, then pause")
+                self.liveDetail = self.usesRaixis
+                    ? tr("星图锐识正在按句听写", "Raixis: speak, then pause")
+                    : tr("锐识 Dive 正在按句听写", "Raixis Dive: speak, then pause")
             } else {
                 self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "")，\(Int((l.fps ?? 1).rounded())) fps" }
             }
@@ -1746,7 +1740,8 @@ final class AppState: ObservableObject {
                 self.endLive(notify: false)
                 // endLive clears the overlay. Keep Doubao's refusal visible.
                 if self.usesDoubaoLive, let reason = l.error, !reason.isEmpty {
-                    self.notify(CompanionNotice(short: "Doubao Live is off", full: reason), state: .error, pane: .voice)
+                    let short = self.usesRaixis ? tr("连续语音已关闭", "Hands-free voice is off") : "Doubao Live is off"
+                    self.notify(CompanionNotice(short: short, full: reason), state: .error, pane: .voice)
                 }
             }
         }
@@ -1956,10 +1951,12 @@ final class AppState: ObservableObject {
     var demoSaid = ""
     var demoTaskID: String?
 
-    /// Onboarding's "Use the Demo model": the scripted model, no key, no network.
+    /// Onboarding's "Use the Demo model": retained for internal `--self-test`
+    /// and open-source library callers; user-facing official builds stay on Raixis.
     func useDemoModel() {
+        guard quietSessions || edition.allows(providerName: "Demo") else { return }
         provider = "Demo"
-        model = BrainLaunch.provider(named: "Demo").defaultModel
+        model = BrainLaunch.provider(named: "Demo", edition: .openSource).defaultModel
     }
 
     /// A safe first run: a dry-run session (nothing is posted to any app) with
@@ -1998,7 +1995,8 @@ final class AppState: ObservableObject {
 
     /// Offered when the app can start its own brain on this Mac and nothing is connected.
     var firstLookAvailable: Bool {
-        OnboardingFlow.firstLookAllowed(autoStartBrain: autoStartBrain, brainURL: brainURL, sessionOpen: session != nil)
+        !RaixisAccount.isRaixisOnly(edition: edition)
+            && OnboardingFlow.firstLookAllowed(autoStartBrain: autoStartBrain, brainURL: brainURL, sessionOpen: session != nil)
     }
 
     /// Keychain accounts read for the brain we start: none during the first look.
@@ -2006,7 +2004,7 @@ final class AppState: ObservableObject {
 
     /// The model spec the brain we start gets: the Demo model during the first look.
     var brainProviderSpec: String {
-        firstLook ? BrainLaunch.spec(provider: OnboardingFlow.firstLookProvider, model: "") : providerSpec
+        firstLook ? BrainLaunch.spec(provider: OnboardingFlow.firstLookProvider, model: "", edition: .openSource) : providerSpec
     }
 
     /// A session that captures nothing: plain gray frames, no input tap, no
@@ -2251,7 +2249,7 @@ final class AppState: ObservableObject {
         if usesSeedRealtime { return seedRealtimeNote }
         return usesDoubaoLive
             ? (usesRaixis
-               ? tr("豆包连续语音会在停顿后向星图锐识发送录音片段。", "Doubao Live would send a voice clip to Raixis after you pause.")
+               ? tr("连续语音会在停顿后向星图锐识发送录音片段。", "Hands-free voice sends a voice clip to Raixis after you pause.")
                : tr("豆包连续语音会在停顿后向火山方舟发送录音片段。", "Doubao Live would send a voice clip to Volcengine Ark after you pause."))
             : tr("连续语音会向模型实时传输音频。", "Live would stream your voice to its model.")
     }
@@ -2269,7 +2267,7 @@ final class AppState: ObservableObject {
         guard usesDoubaoLive else { return nil }
         if status == .connected, let reportedPlanner, reportedPlanner != providerSpec {
             if usesRaixis {
-                return CompanionNotice(short: tr("豆包连续语音已关闭", "Doubao Live is off"),
+                return CompanionNotice(short: tr("连续语音已关闭", "Hands-free voice is off"),
                                        full: tr("本机服务当前使用了其他模型，请重启服务或重新登录后再开启连续语音。",
                                                 "The local service is using a different model. Restart the service or sign in to Raixis again to use hands-free voice."))
             }

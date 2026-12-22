@@ -50,8 +50,9 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     #expect(state.selectedLiveProvider == "raixis:doubao-seed-2-2-turbo")
     #expect(state.keyAccountsForBrain == [])
     #expect(state.brainBaseURL(vendor: "raixis") == nil)
-    #expect(state.recipients(includeLive: true) == ["Raixis (Doubao Seed)"])
-    #expect(AppState.recipientLabel("Raixis (Doubao Seed)") == (SeedLanguage.chinese ? "星图锐识（豆包 Seed）" : "Raixis (Doubao Seed)"))
+    #expect(state.recipients(includeLive: true) == ["Raixis"])
+    #expect(AppState.recipientLabel("Raixis") == (SeedLanguage.chinese ? "星图锐识" : "Raixis"))
+    #expect(AppState.recipientLabel("Raixis (Doubao Seed)") == (SeedLanguage.chinese ? "星图锐识" : "Raixis"))
     #expect(applied == 1)
 }
 
@@ -196,14 +197,14 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
         "on": true, "provider": .string("raixis:doubao-seed-2-2-turbo")
     ]))
     #expect(state.liveReady)
-    #expect(state.liveDetail == tr("锐识 Dive 正在按句听写", "Raixis Dive: speak, then pause"))
+    #expect(state.liveDetail == tr("星图锐识正在按句听写", "Raixis: speak, then pause"))
 
-    let refusal = "Local speech is on. Doubao Live would send a voice clip to Raixis after you pause."
+    let refusal = "Local speech is on. Hands-free voice sends a voice clip to Raixis after you pause."
     session.handle(Envelope(type: EventType.liveState, ts: 2, data: [
         "on": false, "provider": .string("raixis:doubao-seed-2-2-turbo"), "error": .string(refusal)
     ]))
     #expect(!state.live)
-    #expect(state.overlay.model.state == .error && state.overlay.model.labelText == "Doubao Live is off")
+    #expect(state.overlay.model.state == .error && state.overlay.model.labelText == tr("连续语音已关闭", "Hands-free voice is off"))
     #expect(state.answer == refusal && state.answerIsProblem)
 
     // Planner mismatch refusal under Raixis must not expose internal config.toml / FREEFALL_PROVIDER / Ark jargon.
@@ -235,7 +236,7 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     island.send(.invoke)
     #expect(island.phase == .problem)
     #expect(!state.live && !state.listening)
-    #expect(island.content == .text(tr("请先登录锐识账号后再使用豆包 Seed。", "Sign in with your Raixis account to use Doubao Seed.")))
+    #expect(island.content == .text(tr("请先登录锐识账号后再使用 StarDive。", "Sign in with your Raixis account to use StarDive.")))
 
     // Rendering the signed-out, signing-in, and failed island views must succeed cleanly.
     for status in [RaixisAccount.Status.signedOut, .signingIn, .failed("sign-in error")] {
@@ -289,7 +290,7 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
 }
 
 @MainActor
-@Test func unifiedBuildOffersPeerChoiceInOnboardingAndSettings() async {
+@Test func officialBuildShowsRaixisOnlyWhileOpenSourceRetainsPeerChoice() async {
     let suite = "com.starixs.StarDive.raixis-peer-mode"
     KeychainStore.service = suite
     AppState.keyPresence.clear()
@@ -299,68 +300,51 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     store.set("OpenRouter", forKey: "provider")
     store.set("anthropic/claude-haiku-5.5", forKey: "model")
 
-    let state = AppState(store: store)
+    // 1. Default/official build migrates OpenRouter to Raixis and exposes Raixis sign-in only.
+    let official = AppState(store: store)
+    official.keyIsSaved = { _ in false }
+    official.raixisStatus = .signedOut
+    official.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]
+    #expect(official.provider == RaixisAccount.providerName)
+
+    let officialEntries = await spoken(.agent, official)
+    let officialLabels = officialEntries.map(\.label)
+    #expect(officialLabels.contains(tr("登录 / 注册锐识账号", "Sign in / Sign up with Raixis")))
+    #expect(!officialLabels.contains(tr("接入方式，自有密钥或开源方式", "Connection: Own key or open-source")))
+    #expect(!officialLabels.contains(tr("其他模型", "Configure manually")))
+
+    official.settingsPane = .models
+    OBAccessibilityLog.entries = []
+    OBAccessibilityLog.recording = true
+    let officialSettingsImg: CGImage?
+    do {
+        defer { OBAccessibilityLog.recording = false }
+        let r = ImageRenderer(content: SettingsView(state: official).environment(\.onboardingStatic, true))
+        r.scale = 0.25
+        officialSettingsImg = r.cgImage
+    }
+    #expect(officialSettingsImg != nil)
+    let officialSettingsLabels = OBAccessibilityLog.entries.map(\.label)
+    #expect(officialSettingsLabels.contains(tr("登录 / 注册锐识账号", "Sign in / Sign up with Raixis")))
+    #expect(!officialSettingsLabels.contains { $0.contains(tr("自有密钥 / 开源方式", "Own key / Open-source")) })
+    #expect(!officialSettingsLabels.contains(tr("管理方舟密钥", "Manage Ark keys")))
+
+    // 2. Open-source edition retains the peer connection switcher in code.
+    let ossStore = UserDefaults(suiteName: suite + ".oss")!
+    ossStore.removePersistentDomain(forName: suite + ".oss")
+    defer { ossStore.removePersistentDomain(forName: suite + ".oss") }
+    ossStore.set("OpenRouter", forKey: "provider")
+    ossStore.set("anthropic/claude-haiku-5.5", forKey: "model")
+    let state = AppState(store: ossStore, edition: .openSource)
     state.keyIsSaved = { _ in false }
     state.raixisStatus = .signedOut
     state.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]
-
-    // Persisted open-source provider is never forced to Raixis.
     #expect(state.provider == "OpenRouter")
-    #expect(SettingsView.Pane.models.tabTitle == tr("模型与服务", "Models"))
-    #expect(SettingsView.Pane.models.title == tr("模型与语音", "Models & Voice"))
 
-    // 1. Open-source selected: both peer connection cards are shown alongside open-source providers.
-    let openEntries = await spoken(.agent, state)
-    let openLabels = openEntries.map(\.label)
+    let openLabels = await spoken(.agent, state).map(\.label)
     #expect(openLabels.contains(tr("接入方式，锐识账号", "Connection: Raixis account")))
     #expect(openLabels.contains(tr("接入方式，自有密钥或开源方式", "Connection: Own key or open-source")))
-    #expect(openLabels.contains(tr("模型服务商，锐识 Dive", "Provider: Raixis Dive")))
     #expect(openLabels.contains(tr("其他模型", "Configure manually")))
-    #expect(!openLabels.contains(tr("登录锐识账号", "Sign in with Raixis")))
-
-    // 2. Raixis selected: both peer connection cards remain visible and Raixis sign-in card is shown.
-    state.provider = RaixisAccount.providerName
-    state.model = RaixisAccount.defaultModel
-    let raixisEntries = await spoken(.agent, state)
-    let raixisLabels = raixisEntries.map(\.label)
-    #expect(raixisLabels.contains(tr("接入方式，锐识账号", "Connection: Raixis account")))
-    #expect(raixisLabels.contains(tr("接入方式，自有密钥或开源方式", "Connection: Own key or open-source")))
-    #expect(raixisLabels.contains(tr("登录锐识账号", "Sign in with Raixis")))
-    #expect(!raixisLabels.contains(tr("其他模型", "Configure manually")))
-
-    // 3. Settings > Models renders cleanly in both peer modes with the peer switcher.
-    state.settingsPane = .models
-    OBAccessibilityLog.entries = []
-    OBAccessibilityLog.recording = true
-    let raixisSettingsImg: CGImage?
-    do {
-        defer { OBAccessibilityLog.recording = false }
-        let r = ImageRenderer(content: SettingsView(state: state).environment(\.onboardingStatic, true))
-        r.scale = 0.25
-        raixisSettingsImg = r.cgImage
-    }
-    #expect(raixisSettingsImg != nil)
-    let raixisSettingsLabels = OBAccessibilityLog.entries.map(\.label)
-    #expect(raixisSettingsLabels.contains(tr("登录锐识账号", "Sign in with Raixis")))
-    #expect(raixisSettingsLabels.contains { $0.contains(tr("锐识账号", "Raixis account")) })
-    #expect(raixisSettingsLabels.contains { $0.contains(tr("自有密钥 / 开源方式", "Own key / Open-source")) })
-
-    state.provider = Doubao.name
-    state.model = Doubao.model
-    OBAccessibilityLog.entries = []
-    OBAccessibilityLog.recording = true
-    let openSettingsImg: CGImage?
-    do {
-        defer { OBAccessibilityLog.recording = false }
-        let r = ImageRenderer(content: SettingsView(state: state).environment(\.onboardingStatic, true))
-        r.scale = 0.25
-        openSettingsImg = r.cgImage
-    }
-    #expect(openSettingsImg != nil)
-    let openSettingsLabels = OBAccessibilityLog.entries.map(\.label)
-    #expect(openSettingsLabels.contains(tr("管理方舟密钥", "Manage Ark keys")))
-    #expect(openSettingsLabels.contains { $0.contains(tr("锐识账号", "Raixis account")) })
-    #expect(openSettingsLabels.contains { $0.contains(tr("自有密钥 / 开源方式", "Own key / Open-source")) })
 }
 
 @MainActor
@@ -383,15 +367,18 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     #expect(state.usesDoubaoLive)
     #expect(state.selectedLiveProvider == "raixis:doubao-seed-2-2-turbo")
     let liveRecipients = state.recipients(includeLive: true)
-    #expect(liveRecipients == ["Raixis (Doubao Seed)"])
+    #expect(liveRecipients == ["Raixis"])
     #expect(!liveRecipients.contains("Google"))
 
-    // Privacy captureNote must also name Raixis, never Volcengine Ark.
+    // Privacy captureNote and voice speech note must name Raixis, never Volcengine Ark or Doubao Seed.
     state.captureMode = .screen
     let settings = SettingsView(state: state)
     #expect(settings.captureNote.contains(tr("星图锐识", "Raixis")))
     #expect(!settings.captureNote.contains("Volcengine Ark"))
     #expect(!settings.captureNote.contains("火山方舟"))
+    #expect(!settings.captureNote.contains("豆包"))
+    #expect(!settings.cloudSpeechNote.contains("豆包"))
+    #expect(!settings.cloudSpeechNote.contains("Doubao"))
 }
 
 @MainActor
@@ -511,4 +498,47 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     state.signOutRaixis()
     #expect(!state.usesHostedJev)
     #expect(state.usesSeedRealtime)
+}
+
+@MainActor
+@Test func raixisCloudTranscriptionNoteFollowsTheCurrentSession() {
+    let suite = "com.starixs.StarDive.raixis-speech-off"
+    let (state, store) = raixisTestState(suite: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+    state.companion.memoryEnabled = false
+    state.consent = Disclosure.Consent(accepted: ["Raixis"])
+    state.scheduleReconnect = { _, _ in }
+    let section = SpeechRecognitionSection(state: state)
+    let normal = section.note
+    let disabled = tr("“按住说话”的云端转写", "Cloud transcription for push to talk is off")
+    func replaceSession() -> ClientSession {
+        let client = ClientSession(config: SessionConfig())
+        state.wire(client)
+        state.session = client
+        return client
+    }
+
+    let pending = replaceSession()
+    let first = replaceSession()
+    first.events.connected(SessionCreated(session: "first", provider: state.providerSpec, decider: "local",
+                                          stt: "off", voice_local: false))
+    #expect(section.note.contains(disabled))
+    #expect(state.doubaoLiveRefusal == nil && state.recipients(includeLive: true) == ["Raixis"])
+
+    // The transport can change before the next status or report arrives.
+    let next = replaceSession()
+    #expect(section.note == normal)
+    state.status = .connecting
+    pending.events.connected(SessionCreated(session: "late", stt: "off", voice_local: false))
+    #expect(state.status == .connecting && section.note == normal)
+    next.events.connected(SessionCreated(session: "older-service"))
+    #expect(state.status == .connected && section.note == normal)
+
+    let last = replaceSession()
+    last.events.connected(SessionCreated(session: "last", provider: state.providerSpec, decider: "local",
+                                         stt: " OFF :fixture", voice_local: false))
+    #expect(section.note.contains(disabled))
+    state.draft = "fixture"
+    last.events.disconnected("fixture")
+    #expect(state.status == .unreachable("fixture") && section.note == normal)
 }

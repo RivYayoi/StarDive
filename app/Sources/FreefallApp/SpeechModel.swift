@@ -207,9 +207,13 @@ struct SpeechRecognitionSection: View {
 
     var note: String {
         if let refusal = state.doubaoLiveRefusal { return refusal.full }
-        if let hint = state.cloudTranscriptionHint { return hint }
         if !state.speechModel.isEmpty || state.voiceLocal || state.voiceStaysLocal {
             return tr("当前录音留在本机，连续语音已关闭。", "Recordings stay on this Mac. Live is off. ") + state.liveAudioNote
+        }
+        if state.edition == .official, state.usesRaixis, state.status == .connected,
+           state.session != nil, state.brainReportsTranscriptionOff {
+            return tr("当前连接已关闭“按住说话”的云端转写。你可以选择下方的本机模型，或直接打字。",
+                      "Cloud transcription for push to talk is off for this connection. You can choose an on-device model below or type your request.")
         }
         return tr("音频发往云端；下载下方模型可改在本机转写",
                   "Audio goes to the cloud; download a model below to transcribe locally.")
