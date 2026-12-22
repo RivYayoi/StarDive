@@ -233,10 +233,13 @@ def test_brain_exits_when_the_app_closes_its_stdin(monkeypatch):
     monkeypatch.setattr(os, "kill", lambda pid, sig: fired.set() if sig == signal.SIGTERM else None)
     monkeypatch.setattr("freefall.cli.hard_stop_after", lambda seconds: None)  # it would end pytest
     r, w = os.pipe()
-    exit_with_app(os.fdopen(r, "rb"))
-    assert not fired.wait(0.2)  # the app is still there
-    os.close(w)  # the app went away
-    assert fired.wait(2)
+    with os.fdopen(r, "rb") as reader:
+        try:
+            exit_with_app(reader)
+            assert not fired.wait(0.2)  # the app is still there
+        finally:
+            os.close(w)  # the app went away
+        assert fired.wait(2)
 
 
 def test_serve_parser_accepts_provider_flags():
