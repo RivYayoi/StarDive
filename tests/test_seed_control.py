@@ -709,6 +709,55 @@ def test_live_confirmation_outlives_the_ring_only_with_continuous_target_evidenc
     asyncio.run(run())
 
 
+def test_approved_click_keeps_the_confirmation_metadata_window(monkeypatch, request):
+    async def run():
+        async with desktop(monkeypatch, "drive", target_app="Canvas") as d:
+            s = d.s
+            request.addfinalizer(s.tasks.close)
+            s.displays = {0: {}, 1: {}}
+            s.elements.receive(
+                dict(
+                    table="t1",
+                    frame_seq=1,
+                    frame=[128, 96],
+                    elements=[dict(n=1, role="AXButton", title="发送", x=10, y=10, w=20, h=20)],
+                )
+            )
+            d.call("send", view=1, lines=["click 20 20"])
+            await until(lambda: any(k == "confirm.request" for k, _ in d.messages))
+            req = next(data for kind, data in d.messages if kind == "confirm.request")
+            label, wait = s.label, s.ring.wait_for
+            pending = None
+            remaining = 0.075  # Inside the confirmation's 100 ms budget, past a generic 50 ms wait.
+
+            async def split(value):
+                nonlocal pending
+                await label(value)
+                if value == "Working" and pending is None:
+                    s.media(frame(2, "red"))
+                    pending = s.ring.newest()
+
+            async def deliver(predicate, timeout, poll=None):
+                nonlocal remaining
+                if pending is not None and not pending.meta.get("meta_received"):
+                    remaining -= timeout
+                    if remaining > 0:
+                        return None
+                    await s.receive(control("media.frame.meta", seq=2, display=0, scale=1.0))
+                return await wait(predicate, timeout, poll)
+
+            monkeypatch.setattr(s, "label", split)
+            monkeypatch.setattr(s.ring, "wait_for", deliver)
+            await s.receive(control("confirm.reply", confirm_id=req["confirm_id"], approved=True))
+            result = await d.result("send")
+            assert pending is not None and pending.meta.get("meta_received")
+            assert result["ok"], result
+            (click,) = d.commands
+            assert click["frame_seq"] == 1 and click["target"] == {"x": 20, "y": 20, "display": 0}
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("change", ["none", "moved", "conversation"])
 def test_approved_send_click_uses_only_the_continuously_checked_surface(monkeypatch, change):
     from io import BytesIO

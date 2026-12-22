@@ -763,6 +763,11 @@ class Session:
         if isinstance(self.live, SeedRealtimeAgent):
             self.live.record_frame(pushed)
 
+    async def wait_for_frame_meta(self, frame):
+        """Native clients send the JPEG first, then its mapping in a separate message."""
+        ready = await self.ring.wait_for(lambda f: f is frame and f.meta.get("meta_received"), timeout=0.05)
+        return ready is not None
+
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
 
