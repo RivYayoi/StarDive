@@ -678,6 +678,9 @@ fn stay_connected<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         let now = elapsed();
+        if now >= budget {
+            return Ok(());
+        }
         if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
             c.capture_once().map_err(|e| format!("{e} (--stay refresh)"))?;
             last_frame = elapsed();
@@ -1226,6 +1229,42 @@ mod tests {
             1,
         );
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    #[test]
+    fn stay_checks_the_budget_again_before_refreshing_a_private_frame() {
+        use crate::transport::{Incoming, mem_pair};
+
+        // A single read advances the synthetic clock through the refresh boundary.
+        // Count both the initial capture and anything the peer actually receives.
+        for (budget_ms, before_ms, after_ms, expected) in
+            [(2000, 900, 1000, 2), (1000, 900, 1000, 1), (1000, 901, 1001, 1)]
+        {
+            let (transport, mut brain) = mem_pair();
+            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+            let mut cfg = ClientConfig::new("test");
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: FAKE_TARGET,
+                name: "Fixture".into(),
+            };
+            let mut c = Client::new(cfg, transport, backends);
+            assert!(c.capture_once().unwrap());
+            brain.send_binary(Vec::new()).unwrap();
+            let budget = Duration::from_millis(budget_ms);
+            let mut clock = [before_ms, after_ms].into_iter().map(Duration::from_millis);
+            stay_connected(&mut c, budget, || clock.next().unwrap_or(budget)).unwrap();
+
+            let mut frames = 0;
+            while let Some(event) = brain.recv(Duration::ZERO).unwrap() {
+                if matches!(event, Incoming::Binary(_)) {
+                    frames += 1;
+                }
+            }
+            assert_eq!(*h.grabs.borrow(), expected, "after {after_ms} ms of {budget_ms} ms");
+            assert_eq!(h.ax_reads.borrow().len(), expected as usize);
+            assert_eq!(frames, expected);
+        }
     }
 
     #[test]
