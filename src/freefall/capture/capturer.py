@@ -107,5 +107,7 @@ class Capturer:
     def stop(self) -> None:
         self._stop.set()
         if self._thread:
-            self._thread.join(timeout=2.0)
+            # Thread.start() may have failed before a thread was created.
+            if self._thread.ident is not None:
+                self._thread.join(timeout=2.0)
             self._thread = None

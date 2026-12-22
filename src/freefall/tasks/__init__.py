@@ -53,12 +53,17 @@ class TaskStore:
             # Private like the brain's control socket, which shares this folder.
             Path(path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path))
-        self.db.executescript(SCHEMA)
+        try:
+            self.db.executescript(SCHEMA)
+            if in_memory:
+                # The rowid already orders each task's notes by id.
+                self.db.execute("CREATE INDEX notes_by_task ON notes(task_id)")
+        except BaseException:
+            # Construction failed before the caller could register close().
+            self.db.close()
+            raise
         self.session = session
         self.next_id = next_id
-        if in_memory:
-            # Sessions publish notes for every task. The rowid already orders each task's notes by id.
-            self.db.execute("CREATE INDEX notes_by_task ON notes(task_id)")
 
     def close(self) -> None:
         self.db.close()

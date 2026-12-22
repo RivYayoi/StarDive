@@ -987,6 +987,13 @@ def watch_user_input(brain, executor, loop):
 
 
 async def _run_async(args, cfg: Config) -> int:
+    from contextlib import AsyncExitStack
+
+    async with AsyncExitStack() as cleanup:
+        return await _run_session(args, cfg, cleanup)
+
+
+async def _run_session(args, cfg: Config, cleanup) -> int:
     from .act.backend import make_input_backend
     from .act.executor import Executor
     from .brain import Brain, BrainConfig, Printer, timing_table
@@ -1007,6 +1014,8 @@ async def _run_async(args, cfg: Config) -> int:
     clock = SessionClock()
     out = Printer(clock)
     tele = Telemetry(cfg.runs_dir, clock)
+    cleanup.callback(tele.close)
+    cleanup.push_async_callback(aclose_all)
     mode = "LIVE" if live else "dry-run (nothing is injected)"
     out(f"stardive {__version__} | mode={mode} | session {tele.session_id}")
 
@@ -1036,7 +1045,6 @@ async def _run_async(args, cfg: Config) -> int:
         backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
     except Exception as exc:
         out(f"capture unavailable: {exc}")
-        tele.close()
         return 2
     killswitch = KillSwitch()
     exec_backend = make_input_backend(live)
@@ -1066,8 +1074,6 @@ async def _run_async(args, cfg: Config) -> int:
         f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
         f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated"
     )
-    capturer.start()
-
     gate = SafetyGate(
         decider,
         threshold=cfg.risk_threshold,
@@ -1079,6 +1085,7 @@ async def _run_async(args, cfg: Config) -> int:
         fast_path=cfg.risk_fast_path,
     )
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
+    cleanup.callback(tasks.close)
     from .act.ax import element_chain
     from .act.focus import make_front_app
 
@@ -1111,7 +1118,16 @@ async def _run_async(args, cfg: Config) -> int:
         ),
     )
 
-    monitor = None
+    # A cancelled transcription may release the last user of a retired pool.
+    # Drain it before closing HTTP, even if a different teardown step fails.
+    voice_task = None
+
+    async def stop_voice() -> None:
+        if voice_task is not None:
+            voice_task.cancel()
+            await asyncio.gather(voice_task, return_exceptions=True)
+
+    cleanup.push_async_callback(stop_voice)
     if not args.no_tap:
         from .act.interrupt import UserInputMonitor
 
@@ -1121,17 +1137,14 @@ async def _run_async(args, cfg: Config) -> int:
             killswitch,
             on_user_input=on_user_input if live else None,
             on_kill=lambda: loop.call_soon_threadsafe(out, "KILL SWITCH: Esc x2, stopping"),
-        ).start()
+        )
+        cleanup.callback(monitor.stop)
+        monitor.start()
         brain.user_idle = monitor.idle_for
         if monitor.error:
             out(f"warning: {monitor.error}; Esc x2 and user-input interruption are OFF")
             if live:
                 out("refusing --live without the input monitor")
-                monitor.stop()
-                tasks.close()
-                tele.close()
-                await aclose_all()
-                capturer.stop()
                 return 2
         else:
             out(
@@ -1139,8 +1152,12 @@ async def _run_async(args, cfg: Config) -> int:
                 + ("; your input pauses the agent" if live else "")
             )
 
+    # Do not start collecting frames until the store, planner and input
+    # monitor are ready. Register stop before starting the worker.
+    cleanup.callback(capturer.stop)
+    cleanup.callback(executor.release_all)
+    capturer.start()
     task_text = args.text
-    voice_task = None
     try:
         if args.voice or args.voice_file:
             from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
@@ -1181,20 +1198,9 @@ async def _run_async(args, cfg: Config) -> int:
         # The planner can activate another task or finish this one explicitly.
         if result.status == "done" and (record := tasks.get(request.id)) and record.status != "done":
             tasks.done(request.id)
-    finally:
-        executor.release_all()
-        capturer.stop()
-        if monitor:
-            monitor.stop()
-        if voice_task:
-            voice_task.cancel()
-            # A canceled transcription can release the last user of a retired pool.
-            await asyncio.gather(voice_task, return_exceptions=True)
-        try:
-            await aclose_all()
-        finally:
-            tele.close()
-            tasks.close()
+
+    # Release held input and stop capture before printing a potentially long report.
+    await cleanup.aclose()
 
     if result.status == "unverified":
         out(
