@@ -108,7 +108,12 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    launch_fixture(&[])
+}
+
+fn launch_fixture(args: &[&str]) -> Fixture {
     let mut child = Command::new(env!("CARGO_BIN_EXE_stardive-fixture"))
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -324,6 +329,106 @@ fn full_screen_capture_sends_the_primary_display() {
     assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
     assert_eq!(f.owner, None);
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);
+}
+
+/// Use the real full-screen mapping and both input paths. The frame stays in
+/// memory. Only the test fixture's Name field and button may receive input.
+#[test]
+fn whole_screen_fixture_clicks() {
+    use freefall_client_core::{lines, plan};
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetCursorPos, GetDlgCtrlID, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+        SetCursorPos, WindowFromPoint,
+    };
+    if !enabled() || std::env::var("STARDIVE_FIXTURE_SCREEN").as_deref() != Ok("1") {
+        return;
+    }
+    let _com = win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let display = b
+        .capture
+        .displays()
+        .into_iter()
+        .find(|d| d.origin == [0., 0.])
+        .unwrap()
+        .id;
+    let region = b.capture.display_bounds(display).unwrap();
+    let fx = launch_fixture(&["--fullscreen-fixture"]);
+    std::thread::sleep(Duration::from_millis(350));
+    let scope = CaptureScope::FullScreen { display };
+    let capture = privacy::plan_capture(&scope, region, &[]).unwrap();
+    let frame = b.capture.grab(display, &capture).unwrap();
+    assert!(frame.owner.is_none() && frame.jpeg.starts_with(&[0xff, 0xd8]));
+    let mapping = plan::Mapping {
+        region,
+        frame: [frame.width, frame.height],
+    };
+    eprintln!("display={display} frame={:?} region={region:?}", mapping.frame);
+    drop(frame);
+    let px = (170. * mapping.frame[0] as f64 / region[2]) as i64;
+    let py = (127. * mapping.frame[1] as f64 / region[3]) as i64;
+    let events = plan::plan(&lines::parse(&format!("click {px} {py}")).unwrap(), &mapping).unwrap();
+    let (x, y) = mapping.to_global(px, py).unwrap();
+    let at = POINT {
+        x: x.floor() as i32,
+        y: y.floor() as i32,
+    };
+    let mut original = POINT::default();
+    // SAFETY: the output pointer lives until the call returns.
+    unsafe { GetCursorPos(&mut original).unwrap() };
+    let field_y = (25. * mapping.frame[1] as f64 / region[3]) as i64;
+    let focus = plan::plan(&lines::parse(&format!("click {px} {field_y}")).unwrap(), &mapping).unwrap();
+    let field = POINT {
+        x: at.x,
+        y: mapping.to_global(px, field_y).unwrap().1.floor() as i32,
+    };
+    let checked_child = |point, expected| {
+        let mut pid = 0;
+        // SAFETY: queries on the child window under the mapped point.
+        unsafe {
+            let child = WindowFromPoint(point);
+            let thread = GetWindowThreadProcessId(child, Some(&mut pid));
+            assert_eq!((pid, GetDlgCtrlID(child)), (fx.pid, expected), "test window obscured");
+            (child, thread)
+        }
+    };
+    let mut expected = String::from("pressed name=");
+    for (mode, word) in [(Mode::Background, "甲"), (Mode::Drive, "乙")] {
+        let (edit, thread) = checked_child(field, 1);
+        b.input.post(&focus, mode, None).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut gui = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: query the test thread and verify focus before typing.
+        unsafe {
+            GetGUIThreadInfo(thread, &mut gui).unwrap();
+            assert_eq!(gui.hwndFocus, edit, "fixture edit lost focus");
+            if mode == Mode::Drive {
+                assert_eq!(GetWindowThreadProcessId(GetForegroundWindow(), None), thread);
+            }
+        }
+        let typing = plan::plan(&lines::parse(&format!("type \"{word}\"")).unwrap(), &mapping).unwrap();
+        b.input.post(&typing, mode, None).unwrap();
+        expected.push_str(word);
+        checked_child(at, 3);
+        let via = b.input.post(&events, mode, None).unwrap();
+        assert_eq!(fx.out.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
+        eprintln!("{mode:?} via {via}: fixture confirmed Unicode input and button press");
+        assert!(b.input.held().is_empty());
+        let after = b.capture.grab(display, &capture).unwrap();
+        assert_eq!([after.width, after.height], mapping.frame);
+    }
+    // SAFETY: restore only if the user has not moved away from the test button.
+    unsafe {
+        let mut now = POINT::default();
+        GetCursorPos(&mut now).unwrap();
+        if (now.x - at.x).abs() <= 1 && (now.y - at.y).abs() <= 1 {
+            SetCursorPos(original.x, original.y).unwrap();
+        }
+    }
 }
 
 /// Opening capture on a second thread must not fault: each thread has its own

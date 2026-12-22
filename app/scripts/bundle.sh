@@ -20,9 +20,8 @@
 #                                      ad-hoc signature: every rebuild drops the
 #                                      permissions. The DMG build (scripts/build_dmg.sh)
 #                                      never uses a local identity.
-# All builds are unified: every packaged StarDive.app supports both Raixis
-# account sign-in and all open-source providers (BYOK API keys, local models,
-# ChatGPT/Codex CLI, etc.) without distinguishing official vs self-built editions.
+# All packaged builds use Raixis account sign-in and Raixis credits only
+# (underlying multi-provider implementations remain in source code).
 #
 # Notarization is a separate, manual step (xcrun notarytool); this script never
 # uploads anything.
@@ -114,6 +113,9 @@ make_app() {
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
   cp "$BIN/$exe" "$app/Contents/MacOS/$name"
   cp "$plist" "$app/Contents/Info.plist"
+  if [ "$name" = StarDive ] && [ "${STARDIVE_TEST_GATEWAY:-0}" = 1 ]; then
+    plutil -insert StarDiveTestGateway -bool true "$app/Contents/Info.plist"
+  fi
   if [ -n "$icon" ]; then
     cp "$icon" "$app/Contents/Resources/$(basename "$icon")"
   fi
