@@ -350,6 +350,7 @@ struct OnboardingView: View {
 
     func permissionRow(_ i: Int, _ p: PermissionInfo, current: Bool) -> some View {
         let isMic = i == 2
+        let sawFrame = i == 1 && previewGrants == nil && InputReadiness.framesSeen(lastFrame: state.permissionFrame)
         let button = isMic && mic.status == .notDetermined ? tr("允许", "Allow") : tr("打开设置", "Open Settings")
         let canRecover = !isMic && openedPanes.contains(p.pane)
         return VStack(alignment: .leading, spacing: 6) {
@@ -359,7 +360,7 @@ struct OnboardingView: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(p.name).font(.system(size: 14, weight: .semibold)).foregroundStyle(P.ink)
-                    Text(p.why).font(.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+                    Text(sawFrame ? tr("已收到画面，但 macOS 尚未确认授权。", "A frame arrived, but macOS hasn’t confirmed access.") : p.why).font(.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
                     if isMic, let note = micNote { Text(note).font(.system(.callout, weight: .semibold)).foregroundStyle(P.ink) }
                     if i == 0, let note = ControlPermission.displayNote() {
                         Text(note).font(.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
@@ -367,21 +368,22 @@ struct OnboardingView: View {
                 }
                 .accessibilityElement(children: .combine)
                 Spacer(minLength: 8)
-                SetupStatus(on: false, onText: tr("已授权", "Allowed"), offText: current ? tr("下一项", "Next") : tr("未开启", "Not yet"))
+                SetupStatus(on: false, onText: tr("已授权", "Allowed"), offText: sawFrame ? tr("收到过画面", "Frame received") : (current ? tr("下一项", "Next") : tr("未开启", "Not yet")))
                     .accessibilityElement(children: .ignore)
-                    .obLabel(tr("\(p.name)，未授权", "\(p.name): not allowed yet"))
+                    .obLabel(sawFrame ? tr("屏幕录制，收到过画面，权限待核实。", "Screen Recording. Frame received. Access unconfirmed.") : tr("\(p.name)，未授权", "\(p.name): not allowed yet"))
+                    .accessibilityAddTraits(.isStaticText)
                 Button(button) {
                     openedPanes.insert(p.pane)
                     if isMic {
                         Task { await mic.resolve { PermissionsModel.open(p.pane) } }
                     } else {
-                        PermissionsModel.open(p.pane)
+                        PermissionsModel.open(p.pane, lastScreenFrame: state.permissionFrame)
                     }
                 }
                 .buttonStyle(SeedSecondaryButton())
                 .disabled(isMic && mic.requesting)
                 .obControl(isMic && mic.status == .notDetermined ? tr("允许\(p.name)", "Allow \(p.name)") : tr("打开\(p.name)系统设置", "Open System Settings for \(p.name)"),
-                           hint: isMic && mic.status == .notDetermined ? tr("系统将询问是否允许。", "macOS asks you once") : tr("在隐私与安全性中的\(p.name)页面允许 StarDive。", "Opens Privacy & Security > \(p.name). Turn on StarDive there."))
+                           hint: sawFrame ? tr("在系统设置中核对屏幕录制权限。", "Check Screen Recording in System Settings.") : isMic && mic.status == .notDetermined ? tr("系统将询问是否允许。", "macOS asks you once") : tr("在隐私与安全性中的\(p.name)页面允许 StarDive。", "Opens Privacy & Security > \(p.name). Turn on StarDive there."))
             }
             if canRecover, let kind = PermissionKind(settingsPane: p.pane) {
                 HStack(spacing: 12) {

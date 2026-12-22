@@ -1316,6 +1316,9 @@ final class AppState: ObservableObject {
         return inputProblem
     }
 
+    /// Presentation only. A disconnected session can remain until the next connection attempt.
+    var permissionFrame: Date? { status == .connected ? session?.screenFrameForPermissionUI : nil }
+
     /// The grants macOS reports, plus whether this session's capture just
     /// delivered a real frame: the Screen Recording preflight can say no
     /// while capture works, and a frame is the better evidence.
@@ -3284,7 +3287,12 @@ final class PermissionsModel: ObservableObject {
         AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()
             && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
-    static func open(_ pane: String, forcePrompt: Bool = false) {
-        PermissionActions.openSettings(for: pane, forcePrompt: forcePrompt)
+    /// A recent frame can spare a repeat prompt. It never changes the reported grant.
+    static func shouldRequestScreenRecording(preflight: Bool, lastFrame: Date?, now: Date = Date()) -> Bool {
+        !preflight && !InputReadiness.framesSeen(lastFrame: lastFrame, now: now)
+    }
+
+    static func open(_ pane: String, forcePrompt: Bool = false, lastScreenFrame: Date? = nil) {
+        PermissionActions.openSettings(for: pane, forcePrompt: forcePrompt, lastScreenFrame: lastScreenFrame)
     }
 }

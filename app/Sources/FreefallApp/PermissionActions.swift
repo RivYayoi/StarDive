@@ -29,7 +29,7 @@ enum PermissionActions {
     /// Opens the target Privacy & Security sub-pane and brings System Settings to the foreground.
     /// - Parameter forcePrompt: When true (e.g. right after resetting TCC), always re-triggers the system
     ///   registration prompt so macOS re-inserts the current bundle into the privacy list.
-    static func openSettings(for pane: String, forcePrompt: Bool = false) {
+    static func openSettings(for pane: String, forcePrompt: Bool = false, lastScreenFrame: Date? = nil) {
         registerCurrentBundle()
         var triggeredPrompt = false
         switch pane {
@@ -39,7 +39,8 @@ enum PermissionActions {
                 return
             }
         case "Privacy_ScreenCapture":
-            if !CGPreflightScreenCaptureAccess() {
+            if PermissionsModel.shouldRequestScreenRecording(preflight: CGPreflightScreenCaptureAccess(),
+                                                             lastFrame: forcePrompt ? nil : lastScreenFrame) {
                 _ = CGRequestScreenCaptureAccess()
             }
         case "Privacy_Accessibility":
