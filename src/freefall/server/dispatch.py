@@ -16,8 +16,8 @@ from .. import draw
 from ..windows_timing import mark as timeline_mark
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
-from ..brain.completion import FolderGoal
-from ..brain.loop import STOPPED_BEFORE_SEND, Brain, chord_keys
+from ..brain.completion import FolderGoal, result_only_navigation
+from ..brain.loop import STOPPED_BEFORE_SEND, Brain, chord_keys, opens_by_double_click
 from ..capture.ring import shows_after
 from ..clock import ActionTiming
 from ..commands import (
@@ -49,15 +49,46 @@ def input_diagnostics(observed: object) -> dict:
         raw = observed.get(key)
         if isinstance(raw, str) and 1 <= len(raw) <= 4 and raw.isascii() and raw.isdecimal() and int(raw) <= maximum:
             result[key] = int(raw)
+    action = observed.get("ax_action")
+    if action in ("AXOpenFinderItem", "AXOpen", "AXPressMenu"):
+        result["ax_action"] = action
+    code = observed.get("ax_code")
+    if isinstance(code, str) and 1 <= len(code) <= 11 and code.isascii() and code.removeprefix("-").isdecimal():
+        value = int(code)
+        if -(2**31) <= value < 2**31 and str(value) == code:
+            result["ax_code"] = value
     reason = observed.get("ax_result")
     if reason in (
         "selected",
         "selection_unverified",
+        "list_not_focused",
+        "menu_no_bar",
+        "menu_window_ambiguous",
+        "menu_modifier_held",
+        "menu_ambiguous",
+        "menu_missing",
+        "menu_command_mismatch",
+        "menu_modifiers_unknown",
+        "menu_disabled",
+        "menu_no_press",
+        "menu_changed",
+        "row_changed",
+        "selection_changed",
         "success",
         "cannot_complete",
         "unsupported",
         "invalid_element",
         "api_disabled",
+        "illegal_argument",
+        "invalid_observer",
+        "attribute_unsupported",
+        "notification_unsupported",
+        "not_implemented",
+        "notification_already_registered",
+        "notification_not_registered",
+        "no_value",
+        "parameterized_attribute_unsupported",
+        "not_enough_precision",
         "failure",
         "other",
     ):
@@ -760,6 +791,7 @@ class WireSink(Executor):
                             latest_seq=latest.frame_seq if latest else None,
                             refreshed=int(bool(latest and latest.table != source.table)),
                             selected=int(selected == (goal, frame.seq)),
+                            native_folder=int("open_folder" in item),
                         )
 
                 if source.frame_seq < frame.seq or not latest or latest.frame_seq < source.frame_seq:
@@ -784,6 +816,15 @@ class WireSink(Executor):
                 elif not goal.contains(source, cmd.args):
                     trace_guard("wrong_element" if "el" in cmd.args else "outside_row")
                     return ExecResult(cmd, error="folder_target_mismatch")
+                if (
+                    s.mode == "background"
+                    and not linked
+                    and resolve_platform(s.platform) == "macos"
+                    and s.target_app
+                    and opens_by_double_click(cmd)
+                    and result_only_navigation(task)
+                ):
+                    item["open_folder"] = dict(table=latest.table, n=current.row_id(latest))
                 trace_guard("passed")
         if approved and not action and cmd.verb in ("click", "type", "press"):
             # A click refers to the model's source image. Keys refer to the

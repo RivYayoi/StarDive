@@ -265,6 +265,20 @@ def test_native_diagnostics_only_include_allowed_fields():
     for value in ("secret", -1, "300000", True, [], None, {}):
         assert input_diagnostics({"front": value, "posted": value, "ax_result": value}) == {}
     assert input_diagnostics(None) == {}
+    assert input_diagnostics(
+        {"ax_action": "AXOpenFinderItem", "ax_code": "-25208", "ax_result": "not_implemented"}
+    ) == {
+        "ax_action": "AXOpenFinderItem",
+        "ax_code": -25208,
+        "ax_result": "not_implemented",
+    }
+    for reason in ("menu_disabled", "menu_ambiguous", "menu_missing", "menu_changed", "menu_command_mismatch"):
+        assert input_diagnostics({"ax_action": "AXPressMenu", "ax_result": reason, "title": "private"}) == {
+            "ax_action": "AXPressMenu",
+            "ax_result": reason,
+        }
+    for private in ("-25208 x", " -22", "１２", "04", "-0", "-2147483649", "1" * 200, None, [], 12):
+        assert input_diagnostics({"ax_action": private, "ax_code": private}) == {}
 
 
 @pytest.mark.parametrize("case", ["missing", "ambiguous", "no_table", "dialog", "truncated", "no_kind"])
@@ -355,6 +369,47 @@ def test_equivalent_directory_gestures_verify_once_without_replay(monkeypatch, g
             result = await brain.run("打开Archive")
             assert sent == [gesture]
             assert result.status == ("unverified" if effect == "selected" else "done")
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "task,gesture,bind",
+    [
+        ("打开Archive", "double 170 118", True),
+        ("进入Archive文件夹", "click 170 118 x2", True),
+        ("open folder Archive", "double 170 118", True),
+        ("双击Archive文件夹", "double 170 118", False),
+        ("double-click Archive", "click 170 118 x2", False),
+        ("选中Archive文件夹，然后按 Command+O", "double 170 118", False),
+        ("打开Archive", "click 170 118", False),
+    ],
+)
+def test_only_result_navigation_binds_folder_row(monkeypatch, task, gesture, bind):
+    from brain_host import as_brain_host
+    from freefall.types import Frame
+    from test_completion_feedback import listing
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await session()
+        try:
+            # The native Mac client omits platform in session.create.
+            if task != "打开Archive":
+                s.platform = "macos"
+            first = s.ring.push(Frame(b"home", 1280, 831, s.clock.now()))
+            s.elements.put(listing(first.seq, "Home", ["Archive"]))
+            brain = s.brain(model=FakeProvider(script=[gesture + "\n"]), planning=True)
+            brain.cfg.max_turns = 1
+            s.request = AsyncMock(return_value=dict(ok=False, error="mode_unavailable"))
+            await brain.run(task)
+            assert s.request.await_count == 1
+            sent = s.request.await_args.kwargs["cmds"][0]
+            assert sent["line"] == gesture
+            assert sent.get("open_folder") == (dict(table=str(first.seq), n=4) if bind else None)
         finally:
             await s.close()
 
