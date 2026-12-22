@@ -204,6 +204,45 @@ def test_next_steps_by_cause():
     assert next_step(ValueError("x")) is None
 
 
+@pytest.mark.parametrize("host", ["localhost", "localhost.", "127.0.0.1", "[::1]", "[::ffff:127.0.0.1]"])
+def test_a_refused_local_server_says_to_start_it(host):
+    # Nothing listens at the local model server's port (Ollama not running or
+    # not installed): the network is fine, so "check your connection or proxy"
+    # sends the user the wrong way.
+    local = httpx.Request("POST", f"http://{host}:11434/api/chat")
+    wrapped = ProviderError("stream failed")
+    wrapped.__cause__ = httpx.ConnectError("All connection attempts failed", request=local)
+    assert next_step(wrapped) == (
+        "Start your local model server (for Ollama: open the Ollama app or run `ollama serve`), then try again."
+    )
+    assert blip_delay(wrapped) == 1.0  # still retried once: the server may be starting
+
+
+def test_a_refused_remote_server_still_says_check_the_connection():
+    assert next_step(httpx.ConnectError("refused", request=REQ)) == "Check your connection or proxy, then try again."
+    assert next_step(httpx.ConnectError("refused")) == "Check your connection or proxy, then try again."  # no request
+
+
+@pytest.mark.parametrize(
+    "cause", [ConnectionRefusedError(), ExceptionGroup("addresses", [ConnectionRefusedError()] * 2)]
+)
+def test_local_refusal_can_be_wrapped_by_the_transport(cause):
+    request = httpx.Request("POST", "https://localhost:11434/v1")
+    error = httpx.ConnectError("All connection attempts failed", request=request)
+    error.__cause__ = cause
+    assert next_step(error).startswith("Start your local model server")
+
+
+def test_other_local_connection_errors_keep_the_network_hint():
+    request = httpx.Request("POST", "https://localhost:11434/v1")
+    denied = httpx.ConnectError("All connection attempts failed", request=request)
+    denied.__cause__ = PermissionError()
+    stale = ProviderError("invalid response", status=400)
+    stale.__context__ = httpx.ConnectError("refused", request=request)
+    for error in (httpx.ConnectError("certificate verify failed", request=request), denied, stale):
+        assert next_step(error) == "Check your connection or proxy, then try again."
+
+
 def test_http_errors_carry_the_status_and_retry_after():
     def handler(request):
         return httpx.Response(503, headers={"retry-after": "2"}, json={"error": {"message": "overloaded"}})
