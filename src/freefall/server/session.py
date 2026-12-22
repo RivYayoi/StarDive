@@ -331,6 +331,7 @@ class Session:
         self.cfg = cfg
         self.id = "s_" + uuid.uuid4().hex
         self.voice_context = VoiceContext()
+        self._conversation_tasks = {}
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
         self._validated_jpeg: tuple[bytes, int, int] | None = None
@@ -1283,6 +1284,8 @@ class Session:
     async def publish_tasks(self, completed=None, candidate=None):
         if self.ws is None:
             return
+        if completed is not None:
+            self._conversation_tasks.pop(completed, None)
         # One connection per session: send each task once, then only when its
         # state, stopped flag, origin, input need or notes change. Titles never change, and
         # a new note invalidates its task even when nothing else did.
@@ -1599,7 +1602,17 @@ class Session:
         return goal is not None or issue in {"target_ambiguous", "target_disabled", "folder_kind_missing"}
 
     async def start(
-        self, text, mode=None, provider=None, decider=None, key=None, user=False, *, selection=None, display_hint=None
+        self,
+        text,
+        mode=None,
+        provider=None,
+        decider=None,
+        key=None,
+        user=False,
+        *,
+        selection=None,
+        display_hint=None,
+        voice_turn=None,
     ):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
@@ -1611,9 +1624,25 @@ class Session:
         if not text.strip():
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
-        # Only an accepted utterance from the active Ark session qualifies.
+        hosted = self.live.hosted if isinstance(self.live, SeedRealtimeAgent) else None
+
+        def validate_voice():
+            # Only the live tool task can present this capability. Never accept
+            # a request body, a replay, or a model-authored task as speech.
+            if voice_turn is not None and (
+                not hosted
+                or not self.owner
+                or not hosted.current(voice_turn)
+                or hosted.submitting is not voice_turn
+                or text != voice_turn.text
+            ):
+                raise ValueError("voice request expired")
+
+        validate_voice()
+        # Only an accepted utterance from the current live session qualifies.
         # A control/MCP caller cannot self-declare a voice request.
         linked_voice = isinstance(self.live, ArkConversation) and self.live.turn is asyncio.current_task()
+        linked_voice = linked_voice or voice_turn is not None
         screen_request = self.display_inbox.route(text) if self.display_inbox and (user or linked_voice) else NO_REQUEST
         if user and self.display_inbox and isinstance(display_hint, DisplayRequest) and screen_request == NO_REQUEST:
             screen_request = DisplayRequest(display_hint.sources, read_only=True, unresolved=True)
@@ -1638,6 +1667,7 @@ class Session:
             if await self._needs_screen_open(text, intent):
                 intent = None
             self.idle()  # another task may have started during the table read
+            validate_voice()
             # Linux Background acts on elements only, so pointer/key instant
             # lines are always refused there. Let the planner use type #N /
             # press #N instead; `open` keeps its instant path.
@@ -1646,12 +1676,18 @@ class Session:
                 and (mode or self.mode) == "background"
                 and resolve_platform(self.platform) == "linux"
             ):
-                return self.start_instant(text, intent, mode, decider, user=user)
+                started = self.start_instant(text, intent, mode, decider, user=user or voice_turn is not None)
+                if hosted and (user or voice_turn is not None):
+                    if user:
+                        self.voice_context.remember("typed", text)
+                    self._conversation_tasks[started["task_id"]] = self.voice_context.owner
+                return started
         before = (self.job, self._fresh_cutoff, self._frame_generation, self.target_app, self.mode)
         await self._require_key_async(provider or self.cfg.provider)
         self.idle()
         if self._closed or before != (self.job, self._fresh_cutoff, self._frame_generation, self.target_app, self.mode):
             raise ValueError("session changed while checking provider")
+        validate_voice()
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
         if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
@@ -1663,10 +1699,26 @@ class Session:
         except Exception:
             self.mode = previous
             raise
-        t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
+        if voice_turn is not None and key is not None:
+            previous_task = self.tasks.get(key)
+            if previous_task is None or key != voice_turn.task_id:
+                raise ValueError("missing task to revise")
+            t = self.tasks.activate(key, revision=previous_task.title + "\n用户补充：" + text)
+            b.hints.append("这是进行中的任务。根据当前画面只做剩余步骤，禁止重放已执行的动作。")
+            self._published_tasks.pop(key, None)
+        else:
+            t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
+        if hosted and (user or voice_turn is not None):
+            context = self.voice_context.recent()
+            if context:
+                b.hints.append(context)
+                b.private_hints.append(context)
+            if user and key is None:
+                self.voice_context.remember("typed", text)
+            self._conversation_tasks[t.id] = self.voice_context.owner
         if self.telemetry:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
-        if user:
+        if user or voice_turn is not None:
             self.mark_user_task(t)
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
@@ -1694,7 +1746,7 @@ class Session:
                 b.hints.append(
                     "This request names read-only screens. To act, ask the user to switch the input display."
                 )
-        # Only a new user request or an accepted Ark utterance may authorize a
+        # Only a new user request or accepted local voice turn may authorize a
         # long strategy. Never record its state-dependent moves as a routine.
         options = {}
         if (user or linked_voice) and key is None and not (routine or selection or screen_request.read_only):
@@ -1979,6 +2031,18 @@ class Session:
                     )
                 result = replace(result, status="asked", summary=question)
                 await self.emit("say", text=question)
+            if t.id in self._conversation_tasks and self._conversation_tasks[t.id] == self.voice_context.owner:
+                summary = (result.summary or "").strip()
+                self.voice_context.remember("task", f"{t.title[:300]} — {result.status} {summary[:400]}")
+                if (
+                    result.status in ("done", "asked")
+                    and not options
+                    and not b.said
+                    and summary
+                    and summary not in ("done", "asked", "answered")
+                    and b.killswitch.reason not in ("read_only_display", "display_answer_changed")
+                ):
+                    await self.emit("say", text=summary[:400])
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
@@ -2187,6 +2251,8 @@ class Session:
             status = "error"
             await self.task_crashed(t, exc)
         finally:
+            if self._conversation_tasks.pop(t.id, None) == self.voice_context.owner and self.voice_context.owner:
+                self.voice_context.remember("task", f"{t.title[:300]} — {status}")
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
         self.tasks.done(t.id)
@@ -2568,6 +2634,7 @@ class Session:
                     waits.append(asyncio.wait(tools, timeout=LIVE_TOOL_STOP_WAIT_S))
                 await asyncio.gather(*waits)
                 if self.current:
+                    self._conversation_tasks.pop(self.current, None)
                     self.stopped.add(self.current)
                     self.tasks.done(self.current)
                     self.current = None

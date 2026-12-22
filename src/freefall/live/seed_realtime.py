@@ -373,6 +373,20 @@ class SeedRealtimeBackend:
         )
 
     @property
+    def partial_input_only(self) -> bool:
+        # The vendor may never finalize an empty or abandoned utterance.
+        # Local speech and each ASR delta independently reset the idle timer.
+        r = self._replies
+        return self.orphaned_input and r.asr_open and not r.early and not r.trigger
+
+    @property
+    def orphaned_input(self) -> bool:
+        # A reordered or lost reply can leave a speech trigger with no
+        # generation. Only recycle the transport, never replay a request.
+        r = self._replies
+        return not (r.phase is _Phase.ACTIVE or r.classifying or r.batches or r.trigger == "tool")
+
+    @property
     def waiting_for_input(self) -> bool:
         return self._replies.phase is _Phase.WAITING_FOR_INPUT
 
@@ -661,7 +675,9 @@ class SeedRealtimeBackend:
                 if self.on_delivery:
                     for cid in batch:
                         self.on_delivery(cid, state)
-            if self.response_id and not self._replies.trigger:
+            # A hosted submission is an acknowledgement, not a request for
+            # another generation. The independent planner owns all feedback.
+            if not self._hosted_session and self.response_id and not self._replies.trigger:
                 self._replies.trigger = "tool"
 
     def _events(self, event: dict) -> list[LiveEvent]:

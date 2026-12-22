@@ -1,0 +1,351 @@
+"""Real session and wire, synthetic desktop and scripted realtime service."""
+
+import asyncio
+import json
+import struct
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from freefall import raixis_auth
+from freefall.config import RAIXIS_REALTIME, RAIXIS_SEED, Config
+from freefall.live import seed_realtime as seed
+from freefall.server.session import Session
+from test_seed_realtime import Peer
+from test_seed_stream import until
+from test_server import frame
+
+ASR = "conversation.item.input_audio_transcription."
+
+
+@asynccontextmanager
+async def hosted(monkeypatch, mode="drive"):
+    peer = Peer()
+    messages = []
+    monkeypatch.setattr(raixis_auth, "get_access_token", lambda: "fixture")
+    monkeypatch.setattr(raixis_auth, "api_base", lambda: "https://gateway.example")
+    monkeypatch.setattr(seed, "_Connect", AsyncMock(return_value=peer))
+
+    async def send(raw):
+        if isinstance(raw, str):
+            event = json.loads(raw)
+            messages.append((event["type"], event["data"]))
+
+    s = Session(
+        Config(provider=RAIXIS_SEED, live_provider=RAIXIS_REALTIME, stt="off", decider="fake"),
+        ws=SimpleNamespace(send=send),
+    )
+    s.owner = True
+    s.mode = mode
+    s.modes.add(mode)
+    s.consent = mode == "drive"
+    try:
+        peer.push("session.created")
+        await s.live_start(RAIXIS_REALTIME)
+        s.live.feed_audio(struct.pack("<h", 2500) * 1920)
+        await until(lambda: len(peer.sent) >= 5)
+        s.media(frame(1))
+        yield s, peer, messages
+    finally:
+        peer.push("session.closed")
+        await s.close()
+
+
+def request(peer, utterance, n=1, op="start", name="submit_task", **args):
+    peer.push(ASR + "started", item_id=f"u{n}")
+    peer.push(ASR + "completed", item_id=f"u{n}", text=utterance)
+    peer.push("response.created", response_id=f"r{n}")
+    call(peer, n, name, op=op, **args)
+
+
+def call(peer, n, name="submit_task", cid=None, **args):
+    peer.push(
+        "response.function_call_arguments.done",
+        response_id=f"r{n}",
+        items=[dict(name=name, call_id=cid or f"c{n}", arguments=json.dumps(args))],
+    )
+
+
+async def result(peer, cid="c1"):
+    def results():
+        return {
+            i["call_id"]: json.loads(i["content"][0]["text"])
+            for e in peer.sent
+            if e["type"] == "conversation.item.create"
+            for i in e["items"]
+        }
+
+    await until(lambda: cid in results())
+    return results()[cid]
+
+
+@pytest.mark.parametrize("mode", ["drive", "background", "guide", "dry-run"])
+def test_only_final_user_request_goes_to_shared_planner(monkeypatch, mode):
+    async def run():
+        async with hosted(monkeypatch, mode) as (s, peer, messages):
+            tools = peer.sent[0]["session"]["tools"]
+            assert {t["name"] for t in tools} == {"submit_task"}
+            assert "cua_run_code" not in peer.sent[0]["session"]["instructions"]
+            start = AsyncMock(return_value={"task_id": 17})
+            monkeypatch.setattr(s, "start", start)
+            request(peer, "打开归档文件夹")
+            assert (await result(peer))["ok"]
+            assert start.await_args.args[0] == "打开归档文件夹"
+            call(peer, 1, cid="c2", op="start")
+            assert not (await result(peer, "c2"))["ok"]
+            start.assert_awaited_once()
+            assert not any(k == "computer.commands" for k, _ in messages)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("name", ["act", "cua_run_code", "task", "draw", "submit_task"])
+def test_unadvertised_action_or_model_text_is_never_executed(monkeypatch, name):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, messages):
+            monkeypatch.setattr(s, "start", AsyncMock())
+            request(peer, "你好", name=name, text="打开私人文件")
+            assert not (await result(peer))["ok"]
+            s.start.assert_not_awaited()
+            assert not any(k == "computer.commands" for k, _ in messages)
+
+    asyncio.run(run())
+
+
+def test_hosted_silence_releases_cloud_while_desktop_job_runs(monkeypatch):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, _):
+            s.job = asyncio.create_task(asyncio.Event().wait())
+            agent = s.live
+            agent._last_activity -= 10
+            assert agent._can_sleep()
+            await until(lambda: any(e["type"] == "session.close" for e in peer.sent))
+            peer.push("session.closed")
+            await until(lambda: agent.backend._ws is None)
+            assert s.live is agent and not s.job.done()
+            await s.live_stop()
+            assert not s.job.done()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["drive", "guide", "dry-run", "background"])
+def test_real_planner_keeps_the_full_folder_name(monkeypatch, mode):
+    from freefall.types import Frame
+    from test_completion_feedback import listing
+    from brain_host import as_brain_host
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        async with hosted(monkeypatch, mode) as (s, peer, _):
+            s.platform = "macos"
+            s.capture_mode = "app"
+            s.target_app = "Finder"
+            f = s.ring.push(Frame(b"synthetic", 1280, 831, s.clock.now()))
+            s.elements.put(listing(f.seq, "Home", ["蚯蚓APP", "蚯蚓APP.txt"]))
+            monkeypatch.setattr(s, "_require_key_async", AsyncMock())
+            monkeypatch.setattr(s, "plan", AsyncMock())
+            request(peer, "打开蚯蚓 APP")
+            assert (await result(peer))["ok"]
+            await s.job
+            brain, task = s.plan.await_args.args[:2]
+            assert task.title == "打开蚯蚓 APP"
+            assert not brain.gate.direct and brain.executor.live_action is None
+            assert brain.cfg.guide == (mode == "guide")
+            assert brain.cfg.dry_run == (mode == "dry-run")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("op", ["supplement", "replace", "start"])
+def test_speech_during_planning(monkeypatch, op):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, _):
+            monkeypatch.setattr(s, "_require_key_async", AsyncMock())
+            monkeypatch.setattr(s, "plan", AsyncMock())
+            initial = s.tasks.add("查看本地项目", activate=True)
+            s.current = initial.id
+            old = s.job = asyncio.create_task(asyncio.Event().wait())
+            request(peer, "只看昨天修改的文件", op=op)
+            reply = await result(peer)
+            if op == "start":
+                assert not reply["ok"] and not old.done()
+                return
+            assert reply["ok"] and old.cancelled()
+            await s.job
+            _, task = s.plan.await_args.args[:2]
+            assert ("查看本地项目" in task.title) == (op == "supplement")
+            assert task.title.endswith("只看昨天修改的文件")
+            assert (task.id == initial.id) == (op == "supplement")
+
+    asyncio.run(run())
+
+
+def test_unanswered_speech_can_sleep_without_cancelling_planner(monkeypatch):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, _):
+            s.job = asyncio.create_task(asyncio.Event().wait())
+            peer.push(ASR + "completed", text="进展如何")
+            await until(lambda: s.live.backend.reply_pending)
+            s.live._last_activity -= 6
+            assert not s.live._can_sleep()
+            s.live._last_activity -= 10
+            assert s.live._can_sleep()
+            assert not s.job.done()
+
+    asyncio.run(run())
+
+
+def test_planner_submission_is_terminal_for_the_voice_turn(monkeypatch):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, messages):
+            monkeypatch.setattr(s, "start", AsyncMock(return_value={"task_id": 42}))
+            request(peer, "打开归档文件夹")
+            assert (await result(peer))["ok"]
+            peer.push("response.output_text.done", response_id="r1", text="已经打开")
+            peer.push("response.done", response_id="r1")
+            await until(lambda: any(k == "live.activity" and not d["active"] for k, d in messages))
+            assert not s.live.backend.reply_pending
+            assert not any(d.get("text") == "已经打开" for _, d in messages)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_question_while_planning_checks_frame_before_resuming(monkeypatch, changed):
+    from freefall.commands import parse_line
+    from freefall.server.dispatch import WireSink
+
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, _):
+            s.job = asyncio.create_task(asyncio.Event().wait())
+            s.request = AsyncMock(return_value={"ok": True})
+            s.cmd_id = "check"
+            current = s.ring.newest()
+            current.meta["display"] = 1
+            peer.push(ASR + "completed", text="进展如何")
+            await until(s.live.holding_input)
+            action = asyncio.create_task(WireSink(s).execute(parse_line("click 20 14"), current))
+            await asyncio.sleep(0)
+            assert not action.done() and not s.request.called
+            if changed:
+                s.media(frame(2, "red"))
+                s.ring.newest().meta["display"] = 1
+            peer.push("response.created", response_id="q")
+            peer.push("response.done", response_id="q")
+            result = await asyncio.wait_for(action, 1)
+            assert result.error == ("stale_target" if changed else None)
+            assert s.request.await_count == int(not changed)
+            assert not s.job.done()
+
+    asyncio.run(run())
+
+
+def test_supplement_cannot_repeat_unacknowledged_input(monkeypatch):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, _):
+            initial = s.tasks.add("查看本地项目", activate=True)
+            s.current = initial.id
+            s.job = asyncio.create_task(asyncio.Event().wait())
+            s.sent_cmd_id = "unconfirmed"
+            s.pending[s.sent_cmd_id] = asyncio.get_running_loop().create_future()
+            monkeypatch.setattr(s, "start", AsyncMock(return_value={"task_id": 8}))
+            request(peer, "只看昨天修改的文件", op="supplement")
+            assert not (await result(peer))["ok"]
+            s.start.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["drive", "background"])
+def test_folder_request_runs_once_through_receipt_and_fresh_evidence(monkeypatch, mode):
+    from io import BytesIO
+    from PIL import Image
+    from brain_host import as_brain_host
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    from test_completion_feedback import listing
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        async with hosted(monkeypatch, mode) as (s, peer, events):
+            s.platform = "macos"
+            s.capture_mode = "app"
+            s.target_app = "Finder"
+            s.consent = True
+            s.voice_context.restore("test-account", False)
+            model = FakeProvider(script=["double 170 118\nclick 300 200\n", "double 170 118\n"])
+            monkeypatch.setattr("freefall.server.session.get_provider", lambda *args: model)
+            monkeypatch.setattr(s, "_require_key_async", AsyncMock())
+            actions = []
+
+            def view(title, names, at):
+                jpg = BytesIO()
+                Image.new("RGB", (1280, 831), "white" if names else "blue").save(jpg, "JPEG")
+                f = s.ring.push(
+                    Frame(
+                        jpg.getvalue(), 1280, 831, s.clock.now(), meta={"captured": at, "client_ts": at, "display": 1}
+                    )
+                )
+                s.elements.put(listing(f.seq, title, names))
+
+            view("Home", ["Archive"], 1.0)
+
+            async def desktop(*args, cmds):
+                actions.append(cmds[0]["line"])
+                view("Archive", [], 3.0)
+                return dict(ok=True, observed={"via": "pid-events"}, at=2.0)
+
+            s.request = desktop
+            request(peer, "双击Archive文件夹")
+            assert (await result(peer))["ok"]
+            await asyncio.wait_for(s.job, 4)
+            assert actions == ["double 170 118"]
+            assert len(model.calls) == 1
+            updates = [d for k, d in events if k == "task.updated"]
+            assert updates[0]["origin"] == "user"
+            assert updates[-1]["state"] == "done"
+            assert any(role == "task" for role, _ in s.voice_context.turns)
+
+    asyncio.run(run())
+
+
+def test_abandoned_partial_transcript_never_submits_or_extends_paid_silence(monkeypatch):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, events):
+            peer.push(ASR + "started", item_id="abandoned")
+            peer.push(ASR + "delta", delta="打开")
+            await until(lambda: any(k == "live.transcript" for k, _ in events))
+            assert not s.live._can_sleep()
+            s.live._last_activity -= 5.1
+            assert s.live._can_sleep()
+            assert s.live.hosted.ready is None
+            assert s.current is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("swap", ["account", "display", "mode"])
+def test_changed_scope_after_speech_refuses_submitted_task(monkeypatch, swap):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, _):
+            s.voice_context.restore("a", False)
+            monkeypatch.setattr(s, "start", AsyncMock())
+            peer.push(ASR + "completed", item_id="x", text="打开归档文件夹")
+            peer.push("response.created", response_id="r1")
+            await until(lambda: s.live.hosted.ready is not None)
+            if swap == "account":
+                s.voice_context.restore("b", False)
+            elif swap == "display":
+                s._frame_generation += 1
+            else:
+                s.mode = "guide"
+            call(peer, 1, op="start")
+            assert not (await result(peer))["ok"]
+            s.start.assert_not_awaited()
+
+    asyncio.run(run())

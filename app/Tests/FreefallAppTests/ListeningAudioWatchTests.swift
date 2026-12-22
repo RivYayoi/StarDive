@@ -1258,6 +1258,7 @@ func hostedVoiceConsentStopReconnectAndFreeze() {
     state.raixisStatus = .signedIn(profile)
     #expect(!state.consent.covers(state.recipients(includeLive: true)))
     #expect(state.hostedVoice && !state.missingSeedVoiceKey && state.keyAccountsForBrain.isEmpty)
+    #expect(!state.directRealtimeActions)
     state.consent.accept(state.recipients(includeLive: true))
     client.events.connected(SessionCreated(session: "local", provider: state.providerSpec,
                                            decider: "local", stt: "off", voice_local: false))
@@ -1276,6 +1277,19 @@ func hostedVoiceConsentStopReconnectAndFreeze() {
             "on": false, "provider": .string(provider), "error": "live session closed"]))
     }
     ready()
+    // Hosted ASR can deliver a transcript without a user activity event.
+    client.handle(Envelope(type: EventType.liveTranscript, ts: 2, data: [
+        "role": "agent", "text": "已记下暗号", "final": true]))
+    #expect(state.answer == "已记下暗号")
+    client.handle(Envelope(type: EventType.liveTranscript, ts: 3, data: [
+        "role": "user", "text": "打开归档文件夹", "final": true]))
+    #expect(state.answer == nil)
+    state.showAnswer("上一轮回复")
+    client.handle(Envelope(type: EventType.taskUpdated, ts: 4, data: [
+        "task_id": 92, "state": "active", "title": "打开归档文件夹", "origin": "user"]))
+    client.handle(Envelope(type: EventType.taskUpdated, ts: 5, data: [
+        "task_id": 92, "state": "stopped", "title": "打开归档文件夹", "origin": "user"]))
+    #expect(state.answer == nil)
     island.send(.stop)
     #expect(state.liveReady && state.live && mic.stops == 0)
     drop()

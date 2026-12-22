@@ -48,7 +48,7 @@ def test_short_capture_queue_does_not_pin_cloud_connection():
         s=SimpleNamespace(turn_busy=lambda: False, clock=SimpleNamespace(now=lambda: 100)),
         _tool_tasks={},
         playing_until=0,
-        backend=SimpleNamespace(reply_pending=False),
+        backend=SimpleNamespace(reply_pending=False, orphaned_input=False, partial_input_only=False),
         audio_q=SimpleNamespace(empty=lambda: False),
     )
     assert SeedRealtimeAgent._can_sleep(agent)
@@ -110,3 +110,17 @@ def test_empty_asr_start_cannot_pin_standby_but_partial_words_and_work_can():
     assert backend.reply_pending
     backend._events({"type": "response.done", "response_id": "test"})
     assert not backend.reply_pending
+
+
+def test_occasional_clicks_do_not_renew_billable_audio_and_soft_prefix_survives_sleep():
+    gate = WakeBuffer()
+    for n in range(600):
+        assert not gate.speech(packet(4000 if n % 90 == 0 else 15))
+    assert not gate.speech(packet(30))
+    gate.standby()
+    assert gate.feed(packet(1000)) is None
+    assert gate.feed(packet(2000)) is None
+    assert gate.feed(packet(1900)).endswith(b"".join(packet(n) for n in (30, 1000, 2000, 1900)))
+    assert not gate.speech(packet(1000))
+    assert not gate.speech(packet(1000))
+    assert gate.speech(packet(1000))

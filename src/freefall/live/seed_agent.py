@@ -31,6 +31,8 @@ from .agent import (
     act_failed,
 )
 from .base import LiveEvent
+from .hosted_prompt import INSTRUCTIONS as HOSTED_INSTRUCTIONS, SUBMIT
+from .hosted_tasks import HostedTasks
 from .local_wake import IDLE_SECONDS, PACKET, WakeBuffer
 from .cua import RUN, SPEC, compile_calls
 from .seed_context import INSPECT, inspect_view, session_context, shared_cursor
@@ -431,6 +433,7 @@ class SeedRealtimeAgent(LiveAgent):
         self._encoder = ViewEncoder()
         self._pending_bytes = 0
         self._wake = WakeBuffer() if self.backend.name == RAIXIS_REALTIME else None
+        self.hosted = HostedTasks(self) if self._wake else None
         self._last_activity = 0.0
         self._generation = 0
         self._pending_limit = MAX_PENDING_PCM
@@ -500,6 +503,9 @@ class SeedRealtimeAgent(LiveAgent):
                 "仅在切换界面、输入或提交等需要核实结果的批次填写 description 描述预期画面，简单单击可留空。"
                 "effect=unknown 时看新画面，needs_replan=true 时根据新状态重新规划。严禁自动重发。"
             )
+        if self.hosted:
+            tools = [SUBMIT]
+            instructions = HOSTED_INSTRUCTIONS + "\n" + session_context(self.s)
         live_context = getattr(self.s, "live_context", None)
         extra = live_context() if callable(live_context) else ""
         if extra:
@@ -553,6 +559,8 @@ class SeedRealtimeAgent(LiveAgent):
             self._record("speech_failed")
 
     async def close(self) -> None:
+        if self.hosted:
+            self.hosted.clear()
         try:
             await super().close()
         finally:
@@ -591,6 +599,7 @@ class SeedRealtimeAgent(LiveAgent):
     async def _open_voice(self):
         # The capture callback continues queuing live samples during authentication.
         self._pending_limit = WAKE_PENDING_PCM
+        self.hosted.clear()
         self._forget()
         self.backend.require_user_turns()
         # Hosted streams also need interruption filtering while the Mac
@@ -608,14 +617,25 @@ class SeedRealtimeAgent(LiveAgent):
     def _can_sleep(self):
         return (
             time.monotonic() - self._last_activity >= IDLE_SECONDS
-            and not self.s.turn_busy()
             and not self._tool_tasks
-            and not self.backend.reply_pending
+            and (
+                not self.backend.reply_pending
+                or self.backend.partial_input_only
+                or (time.monotonic() - self._last_activity >= 15 and self.backend.orphaned_input)
+            )
             and self.s.clock.now() >= self.playing_until
             and self._pending_bytes <= MAX_PENDING_PCM
         )
 
+    def holding_input(self):
+        return self.hosted is not None and not self.hosted.resume.is_set()
+
+    async def wait_for_speech(self):
+        if self.hosted:
+            await self.hosted.resume.wait()
+
     async def _sleep_voice(self):
+        self.hosted.clear()
         pumps = self.loops[1:]
         del self.loops[1:]
         for task in pumps:
@@ -624,7 +644,7 @@ class SeedRealtimeAgent(LiveAgent):
         self._pending_limit = WAKE_PENDING_PCM
         await self.backend.close()
         self._forget()
-        self._wake.reset()
+        self._wake.standby()
         self._record("local_standby")
 
     async def _listen_local(self):
@@ -657,7 +677,7 @@ class SeedRealtimeAgent(LiveAgent):
                     await self._open_voice()
                     active = True
                     packet = prefix
-                elif self._wake.audible(packet):
+                elif self._wake.speech(packet):
                     self._last_activity = time.monotonic()
                 if generation != self._generation:
                     partial.clear()
@@ -954,6 +974,7 @@ class SeedRealtimeAgent(LiveAgent):
         self._record("takeover", reason=cause, send_claim_hint=reply_hint(self.agent_text))
         started = time.monotonic()
         if self._wake:
+            self.hosted.clear()
             self._generation += 1
             self._wake.reset()
             while not self.audio_q.empty():
@@ -1067,6 +1088,32 @@ class SeedRealtimeAgent(LiveAgent):
         return await super().tool_say(text)
 
     async def _handle_event(self, ev: LiveEvent) -> None:
+        if self.hosted:
+            if ev.kind == "transcript_in" and ev.final and not is_stop(ev.text):
+                self.hosted.heard(ev.text)
+            elif ev.kind == "response_started":
+                self.hosted.begin(ev.args.get("from_speech"))
+                if ev.args.get("continuation"):
+                    self.hosted.responding = True
+            elif ev.kind in ("audio_out", "transcript_out") and self.hosted.responding:
+                return  # Only the planner can report the result of a submitted task.
+            elif ev.kind == "tool_call":
+                if ev.name != SUBMIT.name or self._superseded:
+                    await self._reply(ev, {"ok": False, "error": "unsupported_voice_tool"})
+                    return
+                self.hosted.responding = True
+                await super()._on_event(ev)
+                return
+            elif ev.kind == "turn_complete":
+                if not self.hosted.responding:
+                    self.hosted.ready = None
+                    self.hosted.resume.set()
+            elif ev.kind in ("interrupted", "playback_interrupted"):
+                self.hosted.clear()
+                self.playing_until = NOT_PLAYING
+                self.agent_text = ""
+                await self.s.emit("live.activity", who="agent", active=False, interrupted=True, cancel_actions=False)
+                return
         if ev.kind == "incomplete_request":
             await self.takeover("incomplete")
             return
@@ -1186,7 +1233,12 @@ class SeedRealtimeAgent(LiveAgent):
                 inbox.live_request = inbox.route(text)
             if ev.final and is_stop(text):
                 await self.takeover("spoken_stop")
-            elif not self._superseded and self.backend.reply_predates_speech() and _CORRECTION.match(text.strip()):
+            elif (
+                not self.hosted
+                and not self._superseded
+                and self.backend.reply_predates_speech()
+                and _CORRECTION.match(text.strip())
+            ):
                 # Only fence the old response's desktop actions. ASR is not
                 # a playback boundary, and response.cancel has no target ID.
                 self._superseded = True
@@ -1206,6 +1258,8 @@ class SeedRealtimeAgent(LiveAgent):
             await self.s.emit("live.activity", who="agent", active=False)
 
     def _tool_handler(self, name):
+        if self.hosted:
+            return self.hosted.submit if name == SUBMIT.name else None
         if name == RUN:
             return self.tool_run_code
         if name == "inspect":
@@ -1263,6 +1317,10 @@ class SeedRealtimeAgent(LiveAgent):
             self._feedback.pending.remove(ev.call_id)
             if result.get("ok") is not True or effect == "unknown" or result.get("needs_replan"):
                 await self._report_unconfirmed(result)
+        if self.hosted and ev.name == SUBMIT.name and not result.get("ok"):
+            self.hosted.resume.set()
+            if not self.closed and result.get("error") != "no_current_request":
+                await self.s.emit("error", code="voice_task", message="本次请求未提交，请核对当前任务。")
         await super()._reply(ev, result)
 
     async def tool_act(self, *, view=None, commands=None, line=None, lines=None):

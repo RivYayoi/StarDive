@@ -307,7 +307,7 @@ struct SettingsView: View {
 
     var safetySection: some View {
         Group {
-            if !state.usesSeedRealtime {
+            if !state.directRealtimeActions {
                 PreferenceGroup(tr("操作确认", "Action approval"), icon: "checkmark.shield") {
                     PreferenceSwitch(tr("执行敏感操作前询问", "Ask before sensitive actions"),
                                      tr("包括发送、删除、购买、付款和输入密码。关闭后仍会在退出应用、关闭窗口或标签页前询问。",
@@ -322,7 +322,7 @@ struct SettingsView: View {
                 }
             }
             PreferenceGroup(tr("接管与停止", "Take over and stop"), icon: "hand.raised") {
-                if state.usesSeedRealtime {
+                if state.directRealtimeActions {
                     PreferenceHint(tr("本机 Seed-Realtime 直接执行桌面动作，包括发送消息。连按两次 Esc 可立即停止。", "Local Seed-Realtime acts directly, including sending messages. Press Esc twice to stop."))
                 }
                 PreferenceSwitch(tr("允许前台控制", "Allow Drive mode"),

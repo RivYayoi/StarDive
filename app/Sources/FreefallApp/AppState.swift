@@ -586,6 +586,7 @@ final class AppState: ObservableObject {
         return profile.realtimeAvailable
     }
     var usesSeedRealtime: Bool { hostedVoice || (usesArk && usesDoubaoLive && seedRealtime) }
+    var directRealtimeActions: Bool { usesSeedRealtime && !hostedVoice }
     var usesDoubaoLive: Bool { (usesRaixis || doubaoLive) && LiveProviders.isDoubao(providerSpec) }
     /// A pasted Live name in the desktop field disables Ark speech. Keep
     /// custom endpoints intact and require an explicit switch to streaming.
@@ -1807,7 +1808,15 @@ final class AppState: ObservableObject {
         var partialReply: String?
         s.events.liveTranscript = { [weak self, weak s] line in
             guard let self, let s, self.session === s, self.live, self.liveReady, self.usesSeedRealtime,
-                  line.role == "agent", !self.answerIsProblem else { return }
+                  !self.answerIsProblem else { return }
+            // Hosted ASR does not guarantee a separate user activity event.
+            // Retire the visible answer without deleting conversation history.
+            if self.hostedVoice, line.role == "user", line.final == true {
+                partialReply = nil
+                self.answer = nil
+                return
+            }
+            guard line.role == "agent" else { return }
             self.showAnswer(line.text)
             partialReply = line.final == true ? nil : self.answer
         }
@@ -2283,8 +2292,8 @@ final class AppState: ObservableObject {
         let extra = usesJev ? tr("TypeSafe Jev 会按需接收插话转写、目标描述、控件或所选画面，用于判断插话、定位和核对结果。", "TypeSafe Jev may receive interruption transcripts, target descriptions, controls or the shared view to identify requests, locate targets and verify results. ") : ""
         let relay = usesHostedJev ? tr("锐识网关转发以下判断请求。", "Raixis relays Jev requests. ") : ""
         if hostedVoice {
-            return relay + extra + tr("本机检测到说话后，锐识会向豆包转发声音和所选画面，包括开口前最多半秒的声音。通话按时长计费，任务和回复结束后静默约 5 秒自动断开。点雪花键「冻结监听」或连按两次 Esc 可关麦并停止新增监听费用。停止任务仍会监听。",
-                                      "Speech detected locally starts a timed call via Raixis to Doubao with your shared view and up to half a second of preceding audio. Calls end after about 5 quiet seconds following tasks and replies. Freeze listening or press Esc twice to turn off the microphone and stop further listening charges. Stopping a task keeps listening on.")
+            return relay + extra + tr("本机检测到说话后，锐识会向豆包转发声音和所选画面，包括开口前最多半秒的声音。通话按时长计费，语音回复结束后静默约 5 秒自动断开语音连接，进行中的任务继续执行。点雪花键「冻结监听」或连按两次 Esc 可关麦并停止新增监听费用。停止任务仍会监听。",
+                                      "Speech detected locally starts a timed call via Raixis to Doubao with your shared view and up to half a second of preceding audio. Voice calls end after about 5 quiet seconds following a reply. Running tasks continue. Freeze listening or press Esc twice to turn off the microphone and stop further listening charges. Stopping a task keeps listening on.")
         }
         return relay + extra + tr("唤起小岛后，即使不说话，也会持续向豆包语音发送所选画面和麦克风声音。点「停止监听」或连按两次 Esc 结束传输。停止任务后仍会监听。",
            "Summoning the island streams your selected screen and microphone audio to Doubao Voice even while silent. Use Stop Listening or press Esc twice to end streaming. Stopping a task keeps the microphone on.")
@@ -2788,6 +2797,7 @@ final class AppState: ObservableObject {
         let key = TaskBook.run(session: brainSession, task: t.task_id)
         let wasCurrent = current?.run == key
         if t.state == "active" && !wasCurrent {
+            if hostedVoice && t.startedByUser && !answerIsProblem { answer = nil }
             userInitiatedStop = false
             if turnProgress != .working { progress(.thinking) }
         } else if t.state == "done" && wasCurrent {

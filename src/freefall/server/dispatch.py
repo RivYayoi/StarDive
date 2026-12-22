@@ -707,8 +707,16 @@ class WireSink(Executor):
             and not self.releasing()
             and getattr(live, "holding_input", lambda: False)()
         ):
+            held_job = s.job
             await live.wait_for_speech()
-            if self.stopping() or s.live is not live or s.job is not live.job or live.job.cancelling():
+            if (
+                self.stopping()
+                or held_job is None
+                or s.job is not held_job
+                or held_job.cancelling()
+                or (s.live is not live and not (getattr(live, "hosted", None) and s.live is None))
+                or getattr(live, "job", held_job) is not held_job
+            ):
                 return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
             if _approved_frame(frame, s.ring.newest(), s.clock.now()) is None:
                 return ExecResult(cmd, error="stale_target")

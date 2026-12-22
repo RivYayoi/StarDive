@@ -16,9 +16,16 @@ class WakeBuffer:
         self.vad = EnergyVAD(rate=24000, start_ms=60, min_db=-48, margin_db=9)
         self.recent: deque[bytes] = deque(maxlen=25)
         self.levels: deque[float] = deque(maxlen=50)
+        self.consecutive = 0
 
     def reset(self):
         self.recent.clear()
+        self.standby()
+
+    def standby(self):
+        # Only a stop or takeover discards the tail. A soft initial can
+        # straddle the transition to local listening.
+        self.consecutive = 0
         self.levels.clear()
         self.vad.clear_utterance()
 
@@ -31,6 +38,13 @@ class WakeBuffer:
             self.reset()
             return prefix
         return None
+
+    def speech(self, packet: bytes) -> bool:
+        # Send every packet while connected, but a single click does not
+        # buy another five seconds of cloud listening.
+        self.recent.append(packet)
+        self.consecutive = self.consecutive + 1 if self.audible(packet) else 0
+        return self.consecutive >= 3
 
     def audible(self, packet: bytes) -> bool:
         level = rms_dbfs(packet)
@@ -61,12 +75,16 @@ class VoiceContext:
         if owner != self.owner:
             self.turns.clear()
             self.owner = owner
-        if resuming or not self.turns:
+        return self.recent(desktop_only=resuming)
+
+    def recent(self, *, desktop_only=False) -> str:
+        turns = [t for t in self.turns if t[0] in ("typed", "task")] if desktop_only else self.turns
+        if not turns:
             return ""
         # Preserve the conversation locally while limiting the model input.
         recent = []
         budget = 16000
-        for role, text in reversed(self.turns):
+        for role, text in reversed(turns):
             if budget <= 0:
                 break
             recent.append((role, text[-budget:]))

@@ -158,8 +158,12 @@ public final class ClientSession {
     private var playbackEcho = PlaybackEcho()
     private var seedAudioUntil = 0.0
     private var seedLive: Bool { LiveProviders.isSeedStream(live?.provider) }
+    // Hosted voice submits planner tasks. The presence of an open mic cannot
+    // turn a planned folder gesture into an unchecked coordinate command.
+    private var hostedVoice: Bool { live?.provider == LiveProviders.raixisRealtime }
+    private var seedActions: Bool { seedLive && !(hostedVoice && activeTaskID != nil) }
     private var seedBlocked: Bool {
-        seedReply == .takingOver || seedReply == .interrupted || pendingDoubaoStops.contains(where: { LiveProviders.isSeedStream($0) })
+        seedReply == .takingOver || seedReply == .interrupted || pendingDoubaoStops.contains(where: { $0 == LiveProviders.seedRealtime })
     }
     private var seedResponding: Bool {
         seedLive && overlay?.model.confirm == nil && (seedReply == .active || clock.now() < seedAudioUntil)
@@ -998,7 +1002,7 @@ public final class ClientSession {
 
     private func endSeedReply() {
         guard seedLive else { return }
-        halt(nack: nil)
+        if !hostedVoice { halt(nack: nil) }
         awaitingManualInput = false
         seedReply = .idle
     }
@@ -1108,7 +1112,7 @@ public final class ClientSession {
     // controls, and the safety gate can check pixel hits in both acting modes.
     private var activeTaskID: String?
     private var skipsElementTables: Bool {
-        seedLive && activeTaskID == nil && (config.mode == .dryRun || config.mode == .guide)
+        seedLive && !hostedVoice && activeTaskID == nil && (config.mode == .dryRun || config.mode == .guide)
     }
 
     var tables = ElementTableStore<AXNode>()
@@ -1457,7 +1461,7 @@ public final class ClientSession {
                     return
                 }
                 if seedLive, a.who == "agent" {
-                    if a.interrupted == true && a.cancel_actions == false && config.seedDirect {
+                    if a.interrupted == true && a.cancel_actions == false && (config.seedDirect || hostedVoice) {
                         // The provider ended playback. Keep takeover and pending command state intact.
                         if seedReply == .active || seedReply == .idle { seedReply = .playbackCanceled }
                     } else if a.interrupted == true {
@@ -1579,7 +1583,7 @@ public final class ClientSession {
         // Doubao Live returns text. Use only the opted-in local voice here.
         // Keep a late line out of the new voice until the old run acknowledges Stop.
         let ordinary = live == nil && requestedDoubaoProvider == nil && pendingDoubaoStops.isEmpty
-        let localReply = LiveProviders.isDoubao(live?.provider) && speaksDoubaoReplies
+        let localReply = (LiveProviders.isDoubao(live?.provider) || hostedVoice) && speaksDoubaoReplies
         if !stopped && overlay?.model.confirm?.voice != true && (ordinary || localReply) { speaker?.speak(text) }
         events.say(text)
     }
@@ -1775,7 +1779,7 @@ public final class ClientSession {
         guard let index = entries.firstIndex(where: { $0.seq == seq }) else { return nil }
         // A native live action retains the original VIEW deadline. Only
         // ordinary planning can use an uninterrupted identical heartbeat.
-        if !seedLive && linkedSelection != nil && entries.dropFirst(index + 1).allSatisfy({ $0.changedRect == [] }) {
+        if !seedActions && linkedSelection != nil && entries.dropFirst(index + 1).allSatisfy({ $0.changedRect == [] }) {
             return entries.last?.ts
         }
         return entries[index].ts
@@ -1852,7 +1856,7 @@ public final class ClientSession {
         }
         let ticket = generation
         let original = cmd.frame_seq.flatMap { frames[$0] }
-        let mapping = seedLive ? original : original ?? latest
+        let mapping = seedActions ? original : original ?? latest
         let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
         guard let p = parsed, let command = p.command else {
             var reason = "unparsed"
@@ -1899,14 +1903,14 @@ public final class ClientSession {
                 return
             }
         }
-        let liveID = seedLive ? cmd.cmd_id : nil
-        let directPixels = (seedLive || linkedSelection != nil) && command.point != nil && !command.isGuideSafe
+        let liveID = seedActions ? cmd.cmd_id : nil
+        let directPixels = (seedActions || linkedSelection != nil) && command.point != nil && !command.isGuideSafe
         // A bound directory gesture requires both a table entry and a
         // point. Never degrade a missing reference to a pixel double-click.
         let folder: ElementEntry<AXNode>?
         if let ref = cmd.open_folder {
             guard backend.mode == .background || (backend.mode == .drive && config.isPrivate),
-                  !seedLive, !directPixels, linkedSelection == nil,
+                  !seedActions, !directPixels, linkedSelection == nil,
                   cmd.mode == backend.mode.rawValue, cmd.element == nil, cmd.after_click == nil,
                   cmd.ax_only != true, framesHeld == nil, let original, original == latest,
                   Executor.isFolderGesture(command), ref.n > 0,
@@ -1917,7 +1921,7 @@ public final class ClientSession {
             folder = entry
         } else { folder = nil }
         if let prior = cmd.after_click {
-            guard case .type = command, seedLive, backend.mode == .background,
+            guard case .type = command, seedActions, backend.mode == .background,
                   prior == reports.command, framesHeld == nil, let original, original == latest,
                   let seq = cmd.frame_seq, invalidThrough.map({ seq > $0 }) ?? true,
                   let base = history.entries.first(where: { $0.seq == seq }),

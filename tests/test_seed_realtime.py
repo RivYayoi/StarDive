@@ -702,7 +702,7 @@ def test_raixis_live_session_stays_on_hosted_transport(peer, monkeypatch, mode):
                 while not peer.sent:
                     await asyncio.sleep(0)
             tools = {tool["name"] for tool in peer.sent[0]["session"]["tools"]}
-            assert ("cua_run_code" in tools) == (mode != "guide")
+            assert tools == {"submit_task"}
             assert s.live.backend.playing is not None
             assert seed._Connect.await_args.kwargs["additional_headers"]["X-SeedDive-Session-Id"] == s.id
             assert any(e["type"] == "live.state" and e["data"]["on"] for e in emitted)
