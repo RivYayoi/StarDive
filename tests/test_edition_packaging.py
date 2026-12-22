@@ -94,10 +94,32 @@ def test_staged_edition_survives_environment_and_hotfix(tmp_path, official):
         "official" if official else "opensource"
     )
     env["STARDIVE_EDITION"] = "opensource"
+    # Verify the service's actual launch policy as well as its version label.
+    # No credentials, sockets or model calls are needed for config resolution.
+    env = {k: v for k, v in env.items() if not k.startswith("FREEFALL_") and not k.endswith("_API_KEY")}
+    env["FREEFALL_EXIT_WITH_APP"] = "1"
+    config = tmp_path / "empty.toml"
+    config.write_text("", encoding="utf-8")
     probe = tmp_path / "probe.py"
     probe.write_text(
-        "import os\nfrom freefall.raixis_auth import is_official_build\n"
-        "print(is_official_build(), os.getenv('STARDIVE_PATCH_VERSION', 'bundled'))\n",
+        """import os
+from pathlib import Path
+from freefall import cli
+from freefall.config import ConfigError
+from freefall.raixis_auth import is_official_build
+
+for spec in ("ollama:vision", "openai:fixture"):
+    args = cli.build_parser().parse_args([
+        "serve", "--config", str(Path(__file__).with_name("empty.toml")), "--app-provider", spec
+    ])
+    try:
+        cfg = cli._command_config(args)
+    except ConfigError as exc:
+        assert is_official_build() and cli.raixis_auth.RAIXIS_ONLY_ERROR in str(exc), exc
+    else:
+        assert not is_official_build() and cfg.provider == spec
+print(is_official_build(), os.getenv("STARDIVE_PATCH_VERSION", "bundled"))
+""",
         encoding="utf-8",
     )
     patches = tmp_path / "patches"

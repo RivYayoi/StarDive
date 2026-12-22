@@ -217,7 +217,7 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
         cfg.risk_timeout_s = 8.0
 
 
-_RAIXIS_LOGIN_VENDORS = ("raixis", "raixis-realtime")
+_RAIXIS_LOGIN_VENDORS = ("raixis", "raixis-realtime", "raixis-jev")
 
 
 def _is_raixis_spec(spec: str) -> bool:
