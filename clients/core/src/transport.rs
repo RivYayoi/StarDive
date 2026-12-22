@@ -32,7 +32,7 @@ pub trait Transport {
 }
 
 /// Validate the full result before dialing, preferring the default IPv4 listener.
-fn loopback_addrs(url: &str) -> Result<Vec<SocketAddr>, String> {
+pub fn loopback_addrs(url: &str) -> Result<Vec<SocketAddr>, String> {
     let rest = url
         .strip_prefix("ws://")
         .ok_or("only ws:// to a local brain is supported")?;
