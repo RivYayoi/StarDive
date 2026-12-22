@@ -33,7 +33,7 @@ BUTTON = (620, 450, 720, 500)  # the click lands at 670 475
 WARNING = "exactly the same actions as last turn"
 
 
-def screen(tick=0, corner=False, page=False, button=False, counter=None):
+def screen(tick=0, corner=False, page=False, button=False, counter=None, second_corner=False):
     """A page with a button. `corner`: a small decoration that changes with
     `tick`. `page`: the page body changes with `tick` (or with the step it
     names, when a number). `button`: the button's
@@ -44,6 +44,8 @@ def screen(tick=0, corner=False, page=False, button=False, counter=None):
     draw.rectangle(BUTTON, fill="navy")
     if corner:
         draw.rectangle((1230, 8, 1267, 45), fill=(30 + tick * 23 % 200, 90, 40))
+    if second_corner:
+        draw.rectangle((1030, 8, 1067, 45), fill=(30 + tick * 23 % 200, 90, 40))
     if page is not False:
         step = tick if page is True else page
         draw.rectangle((100, 100, 1180, 400), fill=(40, 40 + (30 + step * 37) % 200, 200))
@@ -304,3 +306,20 @@ def test_control_a_page_that_loads_late_while_the_planner_thinks_is_progress():
         "click 670 475\n", "go to the last step of the setup wizard", changes, planning=planning
     )
     assert (status, turns, clicks, warned) == ("max_turns", 6, 6, False)
+
+
+@pytest.mark.parametrize("moves_after", [False, True])
+@pytest.mark.parametrize("progress", [False, True])
+def test_step_counter_between_two_animated_badges(moves_after, progress):
+    def picture(tick, step):
+        return screen(tick, corner=True, second_corner=True, counter=step if progress else 0)
+
+    def planning(brain, n):
+        # Both badges change by themselves. Only a click changes the step.
+        frame_at(brain, picture(2 * n - 1 if moves_after else n, n - 1))
+
+    def push(brain, n):
+        frame_at(brain, picture(2 * n if moves_after else n, n))
+
+    outcome, _ = run_pushing(push, "finish the setup wizard", planning=planning)
+    assert outcome == (("max_turns", 6, 6, False) if progress else ("stuck", 3, 2, True))

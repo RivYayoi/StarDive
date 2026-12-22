@@ -2247,7 +2247,7 @@ class Brain:
             return False
         from io import BytesIO
 
-        from PIL import Image, ImageChops
+        from PIL import Image, ImageChops, ImageFilter, ImageOps
 
         def decode(f: Frame):
             with Image.open(BytesIO(f.jpeg)) as img:
@@ -2258,22 +2258,47 @@ class Brain:
                 raise ValueError("frame size")
             r, g, blue = ImageChops.difference(a, b).split()
             level = ImageChops.lighter(ImageChops.lighter(r, g), blue)
-            return level.point(lambda v: 255 if v > REPEAT_CHANGE_LEVEL else 0).getbbox()
+            pixels = level.point(lambda v: 255 if v > REPEAT_CHANGE_LEVEL else 0)
+            box = pixels.getbbox()
+            return (box, pixels.crop(box)) if box else (None, None)
+
+        def covered(pixels, x, y, allowed):
+            if x < 0 or y < 0 or x + pixels.width > allowed.width or y + pixels.height > allowed.height:
+                return False
+            patch = allowed.crop((x, y, x + pixels.width, y + pixels.height))
+            return not ImageChops.subtract(pixels, patch).getbbox()
 
         try:
             base = decode(before)
-            # What the click acted on: the newest frame before the turn's first action.
-            pending = decode(frames[self._turn_acted - 1]) if self._turn_acted > 1 else base
-            own = [box for a, b in looks if (box := changed(decode(a), decode(b))) is not None]
             limit = self.cfg.replan_min_area * base.width * base.height
-            own = [box for box in own if (box[2] - box[0]) * (box[3] - box[1]) < limit]  # small areas only
-            first = changed(base, pending) if pending is not base else None
-            after = [box for f in frames[self._turn_acted :] if (box := changed(pending, decode(f))) is not None]
+            sx, sy = base.width / before.width, base.height / before.height
+            slack = int(REPEAT_AREA_SLACK_PX * sx)
+            anchor = frames[self._turn_acted - 1]
+            pending = decode(anchor) if anchor is not before else base
+            initial = changed(base, pending) if pending is not base else (None, None)
+            first = initial[0]
+            own = []
+            for a, b in looks:
+                box, mask = initial if a is before and b is anchor else changed(decode(a), decode(b))
+                if not box or mask.width * mask.height >= limit:
+                    continue
+                # Two animated badges can enclose a step number. Apply the same
+                # slack to changed pixels, leaving the gap between them alone.
+                allowed = ImageOps.expand(mask, border=slack)
+                for radius in ((slack, 0), (0, slack)):
+                    allowed = allowed.filter(ImageFilter.BoxBlur(radius)).point(lambda v: 255 if v else 0)
+                own.append((box[0] - slack, box[1] - slack, allowed))
+            if not own:
+                return False
+            after = []
+            for frame in frames[self._turn_acted :]:
+                box, mask = changed(pending, decode(frame))
+                if box:
+                    if not any(covered(mask, box[0] - x, box[1] - y, allowed) for x, y, allowed in own):
+                        return False
+                    after.append(box)
         except Exception:
             return False
-        if not own:
-            return False  # nothing small was seen changing on its own
-        sx, sy = base.width / before.width, base.height / before.height
         near = REPEAT_NEAR_PX * sx
 
         def at_a_click(box) -> bool:
@@ -2289,16 +2314,8 @@ class Brain:
         boxes = after + ([first] if first is not None else [])
         if not boxes:
             return True  # nothing visible changed
-        slack = REPEAT_AREA_SLACK_PX * sx
-        for box in after:
-            if at_a_click(box):
-                return False  # the change touched where the click landed
-            left, top, right, bottom = box
-            if not any(
-                left >= ol - slack and top >= ot - slack and right <= orr + slack and bottom <= ob + slack
-                for ol, ot, orr, ob in own
-            ):
-                return False  # something changed that was not seen changing on its own
+        if any(at_a_click(box) for box in after):
+            return False  # the change touched where the click landed
         left, top = min(b[0] for b in boxes), min(b[1] for b in boxes)
         right, bottom = max(b[2] for b in boxes), max(b[3] for b in boxes)
         return (right - left) * (bottom - top) < limit
