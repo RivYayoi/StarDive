@@ -169,7 +169,7 @@ def test_speech_during_planning(monkeypatch, op):
             initial = s.tasks.add("查看本地项目", activate=True)
             s.current = initial.id
             old = s.job = asyncio.create_task(asyncio.Event().wait())
-            request(peer, "只看昨天修改的文件", op=op)
+            request(peer, ("停止当前任务，改为" if op == "replace" else "") + "只看昨天修改的文件", op=op)
             reply = await result(peer)
             if op == "start":
                 assert not reply["ok"] and not old.done()
