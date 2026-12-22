@@ -238,13 +238,60 @@ def test_nack_stops_pending_and_requires_fresh_frame(monkeypatch):
             tick = s.ring.newest().t
             monkeypatch.setattr(s.clock, "now", lambda: tick)
             await send(ws, "computer.input.nack", scope="user-input", cmd_ids=[])
-            await until(ws, "computer.label.updated", label="Paused")
             await until(ws, "task.updated", state="stopped")
+            await until(ws, "computer.label.updated", label="Paused")
             assert not s.pending and s.job.done()
             await send(ws, "input.text.append", text="retry")
             await until(ws, "computer.label.updated", label="Thinking")
             await ws.send(frame(18))
             assert (await until(ws, "computer.commands"))["cmds"][0]["seq"] == 18
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("fail_publish", [False, True])
+def test_stop_requeues_the_other_task_and_always_sends_idle(monkeypatch, cancel, fail_publish):
+    from test_protocol_spec import FakeWS
+
+    async def run():
+        ws = FakeWS()
+        s = Session(Config(provider="fake:demo", decider="local"), ws=ws)
+        try:
+            first = s.tasks.add("same title")
+            s.current = first.id
+            s.user_tasks.add(first.id)
+            s.tasks.done(first.id)  # The planner can mark its own task done before the run finishes.
+            other = s.tasks.add(first.title)
+            await s.publish_tasks()
+            s.held.add("shift")
+            if fail_publish:
+
+                async def failed():
+                    raise OSError("fixture failure")
+
+                monkeypatch.setattr(s, "publish_tasks", failed)
+            await s.label("Working")
+            ws.text.clear()
+            if cancel:
+                s.job = asyncio.current_task()
+                try:
+                    await s._cancelled_job(first)
+                finally:
+                    s.job = None
+            elif fail_publish:
+                with pytest.raises(OSError, match="fixture failure"):
+                    await s.stop()
+            else:
+                await s.stop()
+            assert not s.held and s.current is None and s.tasks.active() is None
+            assert s.tasks.get(other.id).status == "queued"
+            assert ws.text[-1]["data"].get("label") == ("Listening" if cancel else "Paused")
+            if not fail_publish:
+                updates = [(e["data"]["task_id"], e["data"]["state"]) for e in ws.text[:-1]]
+                assert updates == [(first.id, "stopped"), (other.id, "queued")]
+        finally:
+            await s.close()
 
     asyncio.run(run())
 

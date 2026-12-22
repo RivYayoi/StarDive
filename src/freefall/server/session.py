@@ -378,6 +378,7 @@ class Session:
         # Unlike held, Paused and Listening keep it: the terminal keeps the line.
         self.typed_line = TypedLine()
         self.status = "Listening"
+        self.thinking_questions = set()  # MCP questions sharing the Thinking label
         self._fresh_cutoff: tuple[float, int] | None = None
         self.capture = None
         self._local_retry: asyncio.TimerHandle | None = None  # the next try after a lost local grab
@@ -1985,9 +1986,11 @@ class Session:
         self.tasks.done(t.id)
         self.current = None
         self.tasks.requeue_active()
+        # Publish the stopped task before idle, even if the planner marked it done earlier.
         with suppress(Exception):  # a disconnected client must not mask cancellation
-            await self.label("Listening")
             await self.publish_tasks()
+        with suppress(Exception):
+            await self.label("Listening")
 
     async def plan(self, b, t, routine=None, *, options=None):
         candidate = None
@@ -2685,8 +2688,11 @@ class Session:
                 # cancelled while waiting.
                 self.stopping = False
             if notify:
-                await self.label("Paused")
-                await self.publish_tasks()
+                # A failed task update must not prevent clients from releasing held input.
+                try:
+                    await self.publish_tasks()
+                finally:
+                    await self.label("Paused")
 
     def _capture_active(self) -> bool:
         return (
@@ -2872,19 +2878,31 @@ class Session:
             case "decide":
                 # The newest frames go to the decider's model: the menu bar
                 # shows Thinking meanwhile, not idle (#108). A running task
-                # keeps its own label.
+                # keeps its own label. Overlapping questions share one
+                # Thinking: the last of them to end takes it down.
+                question = object()
                 before = self.status
+                if before == "Thinking" and self.thinking_questions:
+                    before = "Listening"
                 thinking = before == "Listening"
                 if thinking:
-                    await self.label("Thinking")
+                    # Registered before the label is sent, so a question that
+                    # starts during that send joins this Thinking.
+                    self.thinking_questions.add(question)
                 try:
+                    if thinking:
+                        await self.label("Thinking")
                     await self.fresh()
                     answers = await get_decider(self.cfg.decider, self.cfg).decide(
                         [Question(**q) for q in args["questions"]],
                         images=self.ring.latest(),
                     )
                 finally:
-                    if thinking and self.status == "Thinking":
+                    self.thinking_questions.discard(question)
+                    # A running task may show its own Thinking, and every job
+                    # sets its own label when it ends. A Live turn shows none.
+                    job_running = self.job is not None and not self.job.done()
+                    if thinking and self.status == "Thinking" and not self.thinking_questions and not job_running:
                         await self.label(before)
                 return [asdict(a) for a in answers]
             case _:
