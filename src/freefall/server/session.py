@@ -1330,13 +1330,8 @@ class Session:
         each observation grow with every finished task. `tasks_omitted`
         counts the finished ones left out; freefall_tasks and task_status
         still read them."""
-        listed = self.tasks.list()
-        finished = [t.id for t in listed if t.status == "done"]
-        dropped = set(finished[: max(0, len(finished) - finished_kept)])
-        return dict(
-            tasks=[self.describe_mcp(t) for t in listed if t.id not in dropped],
-            tasks_omitted=len(dropped),
-        )
+        visible, omitted = self.tasks.for_observe(finished_kept)
+        return dict(tasks=[self.describe_mcp(t) for t in visible], tasks_omitted=omitted)
 
     async def publish_tasks(self, completed=None, candidate=None):
         if self.ws is None:
