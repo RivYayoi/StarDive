@@ -121,6 +121,7 @@ class GeminiProvider:
         self.timing = StreamTiming()
         payload = build_payload(messages, images, max_tokens, self.thinking)
         retried = False
+        received = False
         while True:
             yielded = False
             try:
@@ -132,11 +133,16 @@ class GeminiProvider:
                     base_url=self.base_url,
                     model_spec=self.name,
                 ):
+                    received = received or bool(ev.get("candidates") or ev.get("usageMetadata"))
                     if "error" in ev:
                         err = ev["error"] if isinstance(ev["error"], dict) else {}
                         status = err.get("status", "unknown")
                         detail = redact_provider_text(str(err.get("message") or ""))[:200]
-                        raise ProviderError(f"Gemini error: {status}" + (f": {detail}" if detail else ""))
+                        raise ProviderError.from_stream(
+                            f"Gemini error: {status}" + (f": {detail}" if detail else ""),
+                            err.get("code"),
+                            received=received,
+                        )
                     for cand in ev.get("candidates", []):
                         for part in cand.get("content", {}).get("parts", []):
                             text = part.get("text")

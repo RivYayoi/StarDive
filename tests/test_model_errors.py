@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from freefall.brain import RunResult
-from freefall.config import Config
+from freefall.config import RAIXIS_SEED, Config
 from freefall.providers import _http, get_provider
 from freefall.providers.base import Message, ProviderError
 from freefall.redact import error_text
@@ -73,6 +73,42 @@ def test_responses_http_error_keeps_the_reason(key, responses, status, body, sho
     body = json.loads(json.dumps(body).replace("KEY", FAKE_KEY))
     msg = fail_with(responses(lambda r: httpx.Response(status, json=body)))
     assert msg == shown and FAKE_KEY not in msg
+
+
+@pytest.mark.parametrize("adapter, status", [("responses", 401), ("chat", 403), ("raixis", 402)])
+def test_a_refused_request_is_not_retried_if_the_error_body_is_cut_short(monkeypatch, key, responses, adapter, status):
+    requests = []
+
+    async def broken_body():
+        yield b'{"error": "unfinished'
+        raise httpx.ReadError("connection lost")
+
+    def reply(request):
+        requests.append(request)
+        return httpx.Response(status, content=broken_body())
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reply), trust_env=False) as client:
+            monkeypatch.setattr(_http, "client", lambda base_url: client)
+            brain, *_ = test_brain.make("", max_turns=1)
+            try:
+                if adapter == "raixis":
+                    monkeypatch.setenv("RAIXIS_ACCESS_TOKEN", FAKE_KEY)
+                    brain.provider = get_provider(RAIXIS_SEED)
+                else:
+                    brain.provider = responses(reply) if adapter == "responses" else get_provider("lmstudio:test")
+                return await brain.run("Read the report title")
+            finally:
+                brain.tasks.close()
+
+    result = asyncio.run(run())
+    assert len(requests) == 1 and b"data:image/" in requests[0].content
+    assert result.status == "error" and result.commands == 0
+    if status == 402:
+        assert "积分余额不足" in result.error and "充值" in result.error
+    else:
+        assert result.error.startswith("Re-enter the key") and f"HTTP {status}" in result.error
+    assert "unfinished" not in result.error
 
 
 def test_responses_reply_that_is_not_a_stream_says_so(key, responses):

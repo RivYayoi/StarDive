@@ -147,6 +147,24 @@ async def aclose_all() -> None:
         await asyncio.gather(*(asyncio.shield(task) for task in closing))
 
 
+async def _http_error_text(
+    resp: httpx.Response,
+    limit: int = 400,
+    *,
+    map_http_error: Callable[[httpx.Response], ProviderError | None] | None = None,
+) -> str:
+    """Keep a refusal even if the server disconnects while sending the explanation."""
+    try:
+        body = await resp.aread()
+    except httpx.RequestError:
+        if resp.status_code not in (401, 402, 403):
+            raise
+        return "error details unavailable"
+    if map_http_error and (mapped := map_http_error(resp)) is not None:
+        raise mapped
+    return _safe_error_text(body, limit)
+
+
 def _safe_error_text(body: bytes, limit: int = 400) -> str:
     """Error message only, with credentials scrubbed. Drops account ids and
     other echoed fields; keeps the error code when the body has one."""
@@ -284,10 +302,8 @@ async def sse_json(
         if timing:
             timing.mark_headers()
         if resp.status_code >= 400:
-            body = await resp.aread()
-            if map_http_error and (mapped := map_http_error(resp)) is not None:
-                raise mapped
-            text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}"
+            reason = await _http_error_text(resp, map_http_error=map_http_error)
+            text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {reason}"
             if resp.status_code == 404 and model_spec:
                 text += model_not_found_hint(model_spec)
             raise ProviderError(

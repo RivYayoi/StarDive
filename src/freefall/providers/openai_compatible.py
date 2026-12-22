@@ -113,6 +113,7 @@ class OpenAICompatibleProvider:
             raise ProviderError(f"no base URL for {self.vendor}")
         desktop_deepseek = self.vendor == "deepseek" and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
         self.timing = StreamTiming()
+        received = False
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
@@ -122,12 +123,20 @@ class OpenAICompatibleProvider:
             model_spec=self.name,
             map_http_error=_deepseek_error if desktop_deepseek else None,
         ):
+            # Even a tool fragment or an unfinished line is already output.
+            received = received or bool(ev.get("choices") or ev.get("usage"))
             if "error" in ev:
-                if desktop_deepseek:
-                    raise ProviderError("DeepSeek stream failed")
                 err = ev["error"]
-                msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
+                if desktop_deepseek:
+                    message = "DeepSeek stream failed"
+                else:
+                    msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                    message = f"{self.vendor} error: {redact_provider_text(msg)[:200]}"
+                raise ProviderError.from_stream(
+                    message,
+                    err.get("code") if isinstance(err, dict) else None,
+                    received=received,
+                )
             for choice in ev.get("choices") or []:
                 text = delta_text(choice.get("delta") or {})
                 if text:

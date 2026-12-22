@@ -98,6 +98,7 @@ class VercelProvider(OpenAICompatibleProvider):
             raise ProviderError("no base URL for vercel")
         self.timing = StreamTiming()
         calls: dict[int, dict[str, str]] = {}  # index -> {"name", "arguments"}
+        received = False
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
@@ -106,10 +107,13 @@ class VercelProvider(OpenAICompatibleProvider):
             base_url=self.base_url,
             model_spec=self.name,
         ):
+            received = received or bool(ev.get("choices") or ev.get("usage"))
             if "error" in ev:
                 err = ev["error"]
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"vercel error: {redact_provider_text(msg)[:200]}")
+                raise ProviderError.from_stream(
+                    f"vercel error: {redact_provider_text(msg)[:200]}", None, received=received
+                )
             for choice in ev.get("choices") or []:
                 delta = choice.get("delta") or {}
                 text = delta.get("content")
