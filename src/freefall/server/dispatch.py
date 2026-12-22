@@ -16,7 +16,8 @@ from .. import draw
 from ..windows_timing import mark as timeline_mark
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
-from ..brain.loop import STOPPED_BEFORE_SEND, Brain
+from ..brain.completion import FolderGoal, result_only_navigation
+from ..brain.loop import STOPPED_BEFORE_SEND, Brain, chord_keys, opens_by_double_click
 from ..capture.ring import shows_after
 from ..clock import ActionTiming
 from ..commands import (
@@ -31,11 +32,68 @@ from ..commands import (
     quote,
 )
 from ..elements import MAX_TEXT, ElementTable, _clean_text
+from ..live.seed_trace import CHANNELS, error_code
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import AX_FOCUS_FAILED, MODIFIER_KEYS, SafetyGate, _unside, plain_line
 from ..tasks.routines import Recording
 from .display_stream import AnswerView
+
+
+def input_diagnostics(observed: object) -> dict:
+    """Closed vocabulary only. Never log AX labels, coordinates or PIDs."""
+    if not isinstance(observed, dict):
+        return {}
+    result = {}
+    for key, maximum in (("front", 1), ("posted", 4096)):
+        raw = observed.get(key)
+        if isinstance(raw, str) and 1 <= len(raw) <= 4 and raw.isascii() and raw.isdecimal() and int(raw) <= maximum:
+            result[key] = int(raw)
+    action = observed.get("ax_action")
+    if action in ("AXOpenFinderItem", "AXOpen", "AXPressMenu"):
+        result["ax_action"] = action
+    code = observed.get("ax_code")
+    if isinstance(code, str) and 1 <= len(code) <= 11 and code.isascii() and code.removeprefix("-").isdecimal():
+        value = int(code)
+        if -(2**31) <= value < 2**31 and str(value) == code:
+            result["ax_code"] = value
+    reason = observed.get("ax_result")
+    if reason in (
+        "selected",
+        "selection_unverified",
+        "list_not_focused",
+        "menu_no_bar",
+        "menu_window_ambiguous",
+        "menu_modifier_held",
+        "menu_ambiguous",
+        "menu_missing",
+        "menu_command_mismatch",
+        "menu_modifiers_unknown",
+        "menu_disabled",
+        "menu_no_press",
+        "menu_changed",
+        "row_changed",
+        "selection_changed",
+        "success",
+        "cannot_complete",
+        "unsupported",
+        "invalid_element",
+        "api_disabled",
+        "illegal_argument",
+        "invalid_observer",
+        "attribute_unsupported",
+        "notification_unsupported",
+        "not_implemented",
+        "notification_already_registered",
+        "notification_not_registered",
+        "no_value",
+        "parameterized_attribute_unsupported",
+        "not_enough_precision",
+        "failure",
+        "other",
+    ):
+        result["ax_result"] = reason
+    return result
 
 
 def requires_display_target(cmd: Command) -> bool:
@@ -530,6 +588,9 @@ class WireSink(Executor):
         self.s = session
         # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
+        self.trace_receipt = None
+        self.folder_context = lambda: (None, None)
+        self._selected_folder = None
         self.clipboard_said = False
         self._type_retry: tuple[str, int, ElementTable] | None = None
         # The brain's stop check (SessionBrain sets it): asked again after the
@@ -705,6 +766,84 @@ class WireSink(Executor):
             and (not s.display_inbox or not s.display_inbox.still_current(self.display_versions, s.clock.now()))
         ):
             return ExecResult(cmd, error="stale_target: reread the changed or missing reference screen")
+        # Approval can take longer than a Finder refresh. Check both the
+        # planner's row and the latest list before sending anything. A key
+        # depends on the preceding client-verified selection in this turn.
+        selected, self._selected_folder = self._selected_folder, None
+        task, source = self.folder_context()
+        selecting = cmd.verb == "el_press" or (
+            cmd.verb == "click" and cmd.args.get("button") == "left" and cmd.args.get("count") == 1
+        )
+        opening = cmd.verb == "press" and chord_keys(cmd.args["keys"]) == {"cmd", "o"}
+        goal = None
+        if not action and task and (cmd.verb in ("click", "el_press", "double") or opening):
+            goal, issue = FolderGoal.resolve(task, source)
+            # A missing or ambiguous source cannot authorize opening whatever
+            # the shared window happens to have selected. Plain shortcuts
+            # outside a named navigation request do not use this guard.
+            if opening and goal is None:
+                if self.trace_receipt is not None:
+                    self.trace_receipt(
+                        check="folder_selection",
+                        stage="preflight",
+                        reason=issue,
+                        verb=cmd.verb,
+                        serial=s.serial,
+                        frame=frame.seq,
+                        selected=0,
+                    )
+                return ExecResult(cmd, error="selection_unverified")
+            if goal and source:
+                latest = s.elements.for_frame(frame.width, frame.height)
+
+                def trace_guard(reason: str) -> None:
+                    if self.trace_receipt is not None:
+                        self.trace_receipt(
+                            check="folder_selection" if opening else "folder_row",
+                            stage="preflight",
+                            reason=reason,
+                            verb=cmd.verb,
+                            serial=s.serial,
+                            frame=frame.seq,
+                            source_seq=source.frame_seq,
+                            latest_seq=latest.frame_seq if latest else None,
+                            refreshed=int(bool(latest and latest.table != source.table)),
+                            selected=int(selected == (goal, frame.seq)),
+                            native_folder=int("open_folder" in item),
+                        )
+
+                if source.frame_seq < frame.seq or not latest or latest.frame_seq < source.frame_seq:
+                    trace_guard("table_missing" if not latest else "table_stale")
+                    return ExecResult(cmd, error="folder_target_changed")
+                current, issue = FolderGoal.resolve(task, latest)
+                if goal != current:
+                    trace_guard(
+                        issue
+                        or (
+                            "parent_changed" if current and current.parent != goal.parent else "folder_evidence_changed"
+                        )
+                    )
+                    return ExecResult(cmd, error="folder_target_changed")
+                if not goal.same_row(source, latest):
+                    trace_guard("row_changed")
+                    return ExecResult(cmd, error="folder_target_mismatch")
+                if opening:
+                    if selected != (goal, frame.seq):
+                        trace_guard("no_selection_proof" if selected is None else "selection_expired")
+                        return ExecResult(cmd, error="selection_unverified")
+                elif not goal.contains(source, cmd.args):
+                    trace_guard("wrong_element" if "el" in cmd.args else "outside_row")
+                    return ExecResult(cmd, error="folder_target_mismatch")
+                if (
+                    s.mode == "background"
+                    and not linked
+                    and resolve_platform(s.platform) == "macos"
+                    and s.target_app
+                    and opens_by_double_click(cmd)
+                    and result_only_navigation(task)
+                ):
+                    item["open_folder"] = dict(table=latest.table, n=current.row_id(latest))
+                trace_guard("passed")
         mapping_available = True
         if check_approval:
             # A click refers to the model's source image. Keys refer to the
@@ -752,11 +891,26 @@ class WireSink(Executor):
             cmd_id=item["cmd_id"],
             verb=cmd.verb,
         )
+        if self.trace_receipt is not None:
+            observed = (reply or {}).get("observed")
+            via = observed.get("via") if isinstance(observed, dict) else None
+            receipt = "no_ack" if not reply else "ack" if reply.get("ok") is True else error_code(reply.get("error"))
+            self.trace_receipt(
+                receipt=receipt,
+                via=via if isinstance(via, str) and via in CHANNELS else "unknown",
+                verb=cmd.verb,
+                serial=s.serial,
+                **input_diagnostics(observed),
+            )
         if action:
             if reply:
                 action.agent.timing.sample("action_ack", s.clock.now() - sent_at)
             phase = "no_ack" if not reply else "ack" if reply.get("ok") is True else "failed"
             action.trace_command(phase, cmd, serial, reply=reply)
+        at = (reply or {}).get("at")
+        client_t = (
+            float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
+        )
         if not reply or reply.get("ok") is not True:
             error = (reply or {}).get("error") or "no acknowledgement"
             if _windows_desktop(s):
@@ -806,7 +960,7 @@ class WireSink(Executor):
                 return _expired_approval(s, cmd, "client")
             if typed_table and item.get("ax_only") and isinstance(error, str) and error.startswith(AX_FOCUS_FAILED):
                 self._type_retry = (s.target_app, frame.seq, typed_table)
-            return ExecResult(cmd, error=error)
+            return ExecResult(cmd, error=error, posted_client_t=client_t)
         if linked and cmd.verb == "say":
             # Do not expose even the first line before the desktop receipt.
             if self.stopping() or s.stopping or s._closed:
@@ -815,6 +969,14 @@ class WireSink(Executor):
                 return ExecResult(cmd, error="display_answer_changed")
             await s.emit("say", text=cmd.args["text"])
         observed = reply.get("observed")
+        if (
+            goal
+            and selecting
+            and isinstance(observed, dict)
+            and observed.get("via") == "ax-value"
+            and observed.get("ax_result") == "selected"
+        ):
+            self._selected_folder = (goal, frame.seq)
         if _windows_desktop(s):
             via = observed.get("via") if isinstance(observed, dict) else None
             channel = (
@@ -874,10 +1036,6 @@ class WireSink(Executor):
             await s.emit("say", text=CLIPBOARD_NOTICE)
         if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
             s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
-        at = reply.get("at")
-        client_t = (
-            float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
-        )
         if cmd.verb in MUTATING and _windows_desktop(s):
             self.last_input_clock = (acked, client_t)
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
@@ -1048,6 +1206,8 @@ class SessionBrain(Brain):
         super().__init__(*args, **kwargs)
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
+            self.executor.trace_receipt = self._progress
+            self.executor.folder_context = lambda: (self.task, self.table) if self._navigation else (None, None)
             self.executor.releasing = lambda: self._releasing
 
     @contextmanager
@@ -1229,6 +1389,23 @@ class SessionBrain(Brain):
             # decides what happens next.
             return
         error = timing.extra.get("error")
+        if self._navigation and (error or timing.extra.get("verdict") == "deny"):
+            reason = (
+                error if error in ("folder_target_changed", "folder_target_mismatch", "selection_unverified") else None
+            )
+            sent = s.sent_cmd_id == cmd_id
+            self._progress(
+                check="navigation_guard",
+                stage="client" if sent else "safety" if timing.extra.get("verdict") == "deny" else "dispatch",
+                reason=reason or ("denied" if not error else error_code(error)),
+                verb=cmd.verb,
+                serial=s.serial,
+                sent=int(sent),
+                frame=frame.seq,
+                risk=timing.extra.get("risk"),
+                risk_ms=timing.extra.get("risk_ms"),
+                verify_only=int(bool(timing.extra.get("verify_only"))),
+            )
         if error == "display_answer_changed" and getattr(s, "display_inbox", None):
             # Brain records say/answer before asking its executor. A rejected
             # reply must not become a spoken result or a remembered answer.
@@ -1252,6 +1429,10 @@ class SessionBrain(Brain):
             # many on screen, drawing paused), or an inspect the client failed:
             # the model gets the feedback line, nothing was acted on, the run
             # goes on. Interrupting here dropped the turn's `done` (public #938).
+            return
+        if timing.extra.get("verify_only"):
+            # The queue is closed. A negative receipt is retained for diagnostics,
+            # but this request may still have opened the intended directory.
             return
         if error or timing.extra.get("verdict") == "deny":
             self._done_summary = None
@@ -1282,6 +1463,13 @@ class SessionBrain(Brain):
                     return
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
+            elif error == "mode_unavailable":
+                # A remote request must never lift a local stop.
+                self.killswitch.trigger(
+                    "客户端已暂停或操作模式不匹配。请检查模式，再从小岛输入新指令。"
+                    if self.cfg.language.startswith("zh")
+                    else "The client is paused or in a different mode. Check the mode and enter a new request in the island."
+                )
             elif error == "type_target_mismatch":
                 self.killswitch.trigger("the client reported typing into another field")
             elif (

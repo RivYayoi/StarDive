@@ -16,6 +16,14 @@ const assets=path.resolve(__dirname,"../ui");
   });
   await page.addInitScript(()=>{
     window.calls=[];
+    window.samples=[];
+    window.SpeechSynthesisUtterance=class{constructor(text){this.text=text;}};
+    Object.defineProperty(window,"speechSynthesis",{value:Object.assign(new EventTarget(),{
+      getVoices:()=>[{voiceURI:"remote",name:"在线",localService:false,default:true},
+        {voiceURI:"one",name:"本机声音 A",lang:"zh-CN",localService:true},
+        {voiceURI:"two",name:"本机声音 B",lang:"zh-CN",localService:true}],
+      speak:line=>samples.push([line.voice.voiceURI,line.rate]),cancel:()=>samples.push("cancel")
+    })});
     window.__TAURI__={event:{listen(){}},core:{invoke:async(name,{req}={})=>{
       if(name==="confirmation_default")return true;
       if(!req)return;
@@ -63,13 +71,13 @@ const assets=path.resolve(__dirname,"../ui");
   await page.waitForSelector("#modes button");
   assert.deepEqual(await page.evaluate(()=>calls.filter(x=>x==="whoami")),["whoami"]);
   assert.equal(await page.textContent("#profile"),"示例账号 · 123 积分");
-  assert.match(await page.innerText("#modelSummary"),/锐识网关/);
+  assert.match(await page.innerText("#modelSummary"),/星图锐识/);
   await snap("general");
   await page.click('[data-jump="2"]');
   assert.equal(await page.locator("[data-provider]").count(),0);
   assert.equal(await page.locator("#arkKey").count(),0);
   assert.equal(await page.locator("#seedKey").count(),0);
-  assert.doesNotMatch(await page.innerText("body"),/DeepSeek|火山方舟|API Key/i);
+  assert.doesNotMatch(await page.innerText("body"),/DeepSeek|火山方舟|API Key|豆包|Doubao/i);
   await snap("gateway");
   assert.equal(await page.isVisible("#login"),false);
   assert.equal(await page.isVisible("#logout"),true);
@@ -114,6 +122,21 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.locator("#realtime").count(),0);
   assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.provider,p.speech]}),["raixis","raixis-live"]);
   await snap("gateway-voice");
+  assert.equal(await page.isChecked("#read"),false);
+  assert.equal(await page.isDisabled("#previewVoice"),true);
+  assert.deepEqual(await page.locator("#voiceName option").allTextContents(),["系统默认","本机声音 A","本机声音 B"]);
+  await page.check("#read");
+  await page.selectOption("#voiceName","two");
+  await page.locator("#voiceRate").press("ArrowRight");
+  assert.equal(await page.innerText("#rateValue"),"1.1×");
+  await page.click("#previewVoice");
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await page.evaluate(()=>samples),[["two",1.1],"cancel"]);
+  assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.read,p.voiceName,p.voiceRate]}),[true,"two",1.1]);
+  await page.locator("#replyHint").scrollIntoViewIfNeeded();
+  await snap("spoken-replies");
+  await page.uncheck("#read");
+  assert.equal(await page.isDisabled("#voiceRate"),true);
   await page.evaluate(()=>{
     window.opened=window.closedCount=0;
     Object.defineProperty(navigator,"mediaDevices",{value:{getUserMedia:async()=>{
