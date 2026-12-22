@@ -114,6 +114,7 @@ extension SettingsView {
                                              state.brainSettingsChanged()
                                          } else {
                                              state.realtimeOnWake = $0 ? stream : nil
+                                             if state.provider == "Local" { state.brainSettingsChanged() }
                                          }
                                      }))
                     .disabled(state.live || state.wantsLive || state.listening || state.current != nil

@@ -1,8 +1,8 @@
-# StarDive 0.0.16 · 锐识账号与桌面操作
+# StarDive 0.0.16 · 模型选择与桌面操作
 
 本页介绍 [Starixs/StarDive 主分支](https://github.com/starixs/StarDive)的 macOS 客户端与命令行。[base 分支](https://github.com/starixs/StarDive/tree/base)保留更换界面前的代码与安装名。项目网站的 0.5.x 录像只说明当时的实验。
 
-使用 Windows 时，在[主分支桌面版](clients/windows-app/README.md)的「模型与语音 → 模型与服务」中登录锐识账号。[旧版 0.0.6](windows-ui/README.md) 不支持锐识账号登录。[命令行版（MSI）](clients/windows/README.md)有独立的登录步骤。
+使用 Windows 时，在[主分支桌面版](clients/windows-app/README.md)的「模型与语音 → 模型与服务」中选择模型。[旧版 0.0.6](windows-ui/README.md) 不支持锐识账号登录。[命令行版（MSI）](clients/windows/README.md)有独立的登录步骤。
 
 ## 在 macOS 安装
 
@@ -18,18 +18,29 @@ open -g app/build/FixtureApp.app
 make open
 ```
 
-首次设置时登录锐识账号，再确认权限和共享范围。FixtureApp 是独立测试窗口，搜索、归档和发送只改变演示数据。
+首次设置时选择模型，再确认权限和共享范围。FixtureApp 是独立测试窗口，搜索、归档和发送只改变演示数据。
 
 在「设置 → 通用 → 界面语言」选择跟随系统、简体中文或 English，再次打开应用后生效。此项不改变口语语言或模型。
 
+## 自编译版的模型选择
+
+`make app`、`make app-adhoc` 和 `make dmg` 默认构建自编译版。首次设置时选择「自有密钥 / 本地模型」，或在设置里切换。以下两种方式均无需锐识账号。
+
+- **自有 API Key**　选火山方舟，填写北京地域的密钥和可用的模型 ID，例如 `coze-2-2-turbo-261215`。使用 OpenAI 等服务时，在「其他模型」里选择对应服务商。应用把密钥保存在 macOS 钥匙串里，由所选服务商计费。
+- **本地模型**　先启动 Ollama 并下载支持图像的模型，例如运行 `ollama pull qwen3-vl:4b-instruct`。在「其他模型」里选「本地模型 (Ollama)」，填入已下载的模型名。语音识别单独配置，需要音频留在本机时选本机转写或只用文字。
+
+安装官方发行版后会改用锐识账号。要继续使用自己的模型，请从新版源码重新构建。发布工作流和 Starixs 的 `make app-signed`、`make dmg-signed` 均构建官方版。开发时可用 `STARDIVE_EDITION=official make app-adhoc` 验证官方流程。
+
 ## 登录锐识账号
+
+官方下载包需要登录。自编译版选择「锐识账号」后也可使用以下流程。
 
 1. 在首次设置中点「登录 / 注册锐识账号」，按浏览器提示完成登录。看屏、语音和桌面操作使用锐识积分，无需配置第三方 API 密钥。
 2. 共享范围选择「仅一个应用」，指定 FixtureApp。核对接收方后继续。同一应用的多个窗口都可能包含在内。
 3. 按需为 **StarDive** 开启屏幕录制、辅助功能和麦克风。系统要求重启时，退出再打开这份应用。授权给终端无法代替应用自己的权限。
 4. 在「设置 → 语音」查看当前账号可用的语音方式。启用前请核对接收方、共享范围和费用。也可以直接打字。
 
-下文保留了旧版豆包和 Jev 配置，便于核对已有环境。可用的语音方式以账号页面为准。正式版不接受自备的第三方密钥。
+官方版可用的语音方式以账号页面为准。下文涉及自备密钥的设置适用于自编译版。
 
 ## 在模拟窗口里验证
 
@@ -41,7 +52,7 @@ make open
 | 验证确认 | 在 FixtureApp 中要求发送模拟内容 | 查看确认条并选择拒绝，或等倒计时结束。仅在启用操作确认时适用。 |
 | 前台接管 | 确认没有敏感窗口，单独允许前台控制，切到「前台」并把测试窗口置前 | 模型会使用实际键鼠。可移动鼠标接管，也能连按两次 Esc 停止。 |
 
-表中列的是试用目标。不同模型、控件支持和系统权限会影响结果。指导和预演仍可能把真实画面发给锐识，试用前请检查共享范围。
+表中列的是试用目标。不同模型、控件支持和系统权限会影响结果。指导和预演仍可能把真实画面发给所选模型服务商，试用前请检查共享范围。
 
 ## 说话、打断和停止
 
@@ -99,7 +110,14 @@ make test-seed-trace
 
 ## 常见问题
 
-**手动启动服务时遇到模型配置错误。** 在仓库根目录执行 `make venv` 后，运行 `.venv/bin/stardive login` 登录锐识账号。`.venv/bin/stardive serve` 默认使用 `raixis:doubao-seed-2-2-turbo`，通常无需设置 `live_provider`。旧版方舟模型 `coze-2-2-turbo-261215` 的 `ark:` 配置和其他第三方服务配置会被拒绝，填写密钥无法解决。
+**手动启动服务时如何选择模型？** 在源码目录执行 `make venv`。没有其他配置时，源码版命令行默认使用本机 Ollama。以下命令任选一条，使用方舟前通过环境变量 `ARK_API_KEY` 提供密钥。命令行不会自动读取应用保存在钥匙串里的第三方密钥。
+
+```sh
+.venv/bin/stardive serve --provider ollama:qwen3-vl:4b-instruct
+.venv/bin/stardive serve --provider ark:coze-2-2-turbo-261215
+```
+
+选择锐识时，先运行 `.venv/bin/stardive login`，再运行 `.venv/bin/stardive serve --provider raixis:doubao-seed-2-2-turbo`。官方发行版只接受锐识规划模型。
 
 检查 `~/.config/stardive/config.toml` 顶层的 `live_provider`。自动读取当前目录的 `stardive.toml` 时会忽略这一项。只有在确认整个文件可信后，才用 `.venv/bin/stardive serve --config stardive.toml` 显式读取它。`FREEFALL_LIVE_PROVIDER` 优先于文件设置，旧值也会导致启动失败。桌面应用启动的服务按应用选择的模型配置。
 

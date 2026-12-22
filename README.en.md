@@ -7,11 +7,13 @@
 
 [Starixs](https://github.com/starixs/StarDive) built **StarDive** on [Freefall](https://github.com/walidboulanouar/freefall) and optimized it for Mandarin voice control on macOS and Windows. Speak or type a request to find a button, preview the steps or authorize a click or keystroke.
 
-StarDive uses ByteDance’s Doubao Seed 2.2 Turbo to interpret the screen you share and plan actions. To keep recordings on your device, you can choose Alibaba’s Qwen3-ASR for local transcription.
+In the official release, Raixis routes screen interpretation and planning to ByteDance’s Doubao Seed 2.2 Turbo. To keep recordings on your device, you can choose Alibaba’s Qwen3-ASR for local transcription.
 
 <a id="install"></a>
 
 ## Download and get started
+
+**Official releases** require a Raixis account and use credits. **Source builds** can use your own API key or a local Ollama model without signing in to Raixis. You can still choose Raixis and sign in.
 
 | Platform | Download | Raixis sign-in |
 |---|---|---|
@@ -35,11 +37,11 @@ Share one app without sensitive content. In Guide, ask **“搜索框在哪儿�
 
 ## Get started on Windows
 
-1. **Sign in with Raixis.** [Build StarDive from main](clients/windows-app/README.md) and make sure WebView2 is installed. Open 模型与语音 → 模型与服务, click 登录 / 注册锐识账号 and finish signing in through your browser. The app uses Raixis credits with no third-party API key required.
+1. **Choose a model.** Make sure WebView2 is installed. Open 模型与语音 and sign in to Raixis for an official release. [Build from source](clients/windows-app/README.md) to use a provider key or Ollama.
 2. **Choose what to share.** Select one visible app under 隐私与安全. Check the recipient and sharing scope, then try Guide or Dry run.
-3. **Speak a command.** Click the microphone to record, click again to finish, then review the transcript and press Enter. Continuous speech works in Guide, Dry run and Drive. Use a single recording or text for Background.
+3. **Speak a command.** Click the microphone to record, click again to finish, then review the transcript and press Enter. With Ollama or your own key, use local transcription for single recordings or type your request. Continuous speech requires Raixis and works in Guide, Dry run and Drive.
 
-If you see 模型与密钥, check whether you installed the [older 0.0.6 release](windows-ui/README.md). The [command-line installer (MSI)](clients/windows/README.md) has no voice panel.
+The [older 0.0.6 release](windows-ui/README.md) has different settings. The [command-line installer (MSI)](clients/windows/README.md) has no voice panel.
 
 ## Build and try the Mac app
 
@@ -55,7 +57,7 @@ make open
 
 The build creates `app/build/StarDive.app`. The ad hoc signature can require new permissions on each rebuild. For recurring local builds, `make app` uses the stable-signing flow and can create a dedicated local signing keychain.
 
-1. **Sign up or sign in with Raixis.** Click “Sign in / Sign up with Raixis” during setup to authenticate in your browser. Screen understanding, voice, and desktop actions run on Raixis credits with no API keys to configure.
+1. **Choose a model.** Select “API key / Local model” during setup. Enter an Ark key or expand “Configure manually” to choose another provider or Local (Ollama). For local inference, start Ollama and load a vision model first. To use Raixis credits, choose “Raixis account” and sign in.
 2. **Share one app.** Choose FixtureApp, read the recipient list, then confirm. With full-screen sharing, the model may receive any visible window. Guide and Dry run can also use real screen data.
 3. **Check permissions.** Grant screen recording, Accessibility and microphone access to StarDive as needed. Follow the macOS relaunch request if one appears.
 4. **Find the search field.** In Guide, ask “Where is Search? Point to it.” Then try “Type apple and search” in Background. The test window should show `Results for apple`. Verify the result before retrying a task.
@@ -70,17 +72,19 @@ Voice recognition does not identify the speaker. On macOS, Stop cancels the curr
 
 **Raixis real-time voice and video on macOS.** For eligible accounts, after you confirm sharing, local speech detection connects to Raixis. Raixis forwards the selected view and audio to Doubao, including up to half a second of preceding audio. Calls are billed by duration. After work and replies finish, StarDive tries to disconnect after about five quiet seconds while keeping the desktop session open. Click the snowflake to freeze listening and stop streaming immediately.
 
-## Playing 2048 on a Mac
+## Playing 2048 on a Mac with Raixis
 
 Open [2048 Classic](https://classic.play2048.co/) in a single browser window. Dismiss dialogs and keep the address, scores and full board visible. Choose private app sharing and Background mode, select the browser, focus the board and say or type **“Win 2048”**. Raixis classifies the request once. StarDive chooses moves locally and verifies the result of each arrow key. The default limit is 20 minutes and 1,300 moves. You can stop at any time by pressing Esc twice. A win is not guaranteed.
 
 ## Other platforms and integrations
 
 - The [Linux x86_64 CLI](clients/README.md) ships as an AppImage with X11, Wayland and AT-SPI support. Both the Linux and Windows CLIs accept `--fake` to use synthetic backends.
-- To run the local MCP server from source, use `make venv`, sign in once with `.venv/bin/stardive login`, and run `.venv/bin/stardive mcp`. There are 11 tools. Existing `freefall_*` identifiers are retained. While signed out only `freefall_status` can be called; all operational tools require a signed-in Raixis account and consume Raixis credits. Check the session with `freefall_status` before requesting a frame, then pair `freefall_run_task` with `freefall_wait_task`. See [client setups](MCP-CLIENTS.md).
+- To run the local MCP server from source, use `make venv` and run `.venv/bin/stardive mcp`. For standalone use, set `FREEFALL_PROVIDER` to your local model or a service with your own API key. Run `.venv/bin/stardive login` if you choose Raixis. There are 11 tools. Existing `freefall_*` identifiers are retained. Official builds expose only `freefall_status` while signed out. Check the session with `freefall_status` before requesting a frame, then pair `freefall_run_task` with `freefall_wait_task`. See [client setups](MCP-CLIENTS.md).
 - To build and verify a self-contained macOS image on Apple silicon, use `make dmg` then `make dmg-check`. Without a developer certificate and notarization, macOS may prevent launch. Check the origin and checksum before installing.
 
 ## Upgrading and attribution
+
+The main branch contains StarDive 0.0.16. To keep using your own keys or local models, rebuild from source when updating.
 
 StarDive was formerly named SeedDive. On macOS, the app identifier and Keychain service are `com.starixs.StarDive`. Configure permissions and credentials for this app. Prior SeedDive or Freefall keys, history and approvals are left in their original locations. Close any service using the same port. The shared input lock prevents two versions from controlling the desktop concurrently.
 

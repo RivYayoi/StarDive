@@ -2,7 +2,7 @@
 const {chromium}=require("playwright");
 const path=require("node:path"),assert=require("node:assert/strict");
 (async()=>{
- const browser=await chromium.launch({channel:"msedge",headless:true});
+ const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
  try{
   for(const [provider,speech] of [["raixis","seed"],["ark","raixis-live"],
       ["raixis","raixis-live"],["ark","seed"],["raixis","local-live"]]){
@@ -33,7 +33,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
      return stream;
     };
     window.__TAURI__={event:{listen(name,fn){handlers[name]=fn;return ()=>{};}},core:{invoke:async(name,args)=>{
-     if(name==="confirmation_default")return true;
+     if(name==="official_build"||name==="confirmation_default")return true;
      if(name==="island_shape"){window.bounds=args.bounds;window.radius=args.radius;}
      if(name==="panel")panels.push(args.action);
      if(name==="request"&&args.req.op==="live"){window.req=args.req;return new Promise(()=>{});}
@@ -72,6 +72,11 @@ const path=require("node:path"),assert=require("node:assert/strict");
     assert.equal(await page.evaluate(()=>window.req),null);
     assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).micDevice),"mock-mic");
     await page.evaluate(()=>window.missingMic=false);
+    // Let the failed attempt release the button and finish its hover transition before the next click.
+    await page.waitForFunction(()=>{
+      const mic=document.querySelector("#mic");
+      return !mic.disabled&&!mic.getAnimations().some(animation=>animation.playState==="running");
+    });
    }
    await page.click("#mic",{timeout:4000});
     await page.waitForFunction(()=>window.req,null,{timeout:4000});

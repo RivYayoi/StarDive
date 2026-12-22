@@ -67,7 +67,7 @@ def test_app_runs_openai_responses_when_openai_key_is_set(monkeypatch):
     asyncio.run(run())
 
 
-def test_doctor_compares_the_key_vendor_with_the_app_provider(monkeypatch):
+def test_doctor_compares_the_key_vendor_with_the_app_provider(official_build, monkeypatch):
     """Non-Raixis overrides are flagged as unsupported on the Raixis-only CLI."""
     _clear_keys(monkeypatch)
     cfg = Config(provider="claude:claude-haiku-5-5", decider="local")

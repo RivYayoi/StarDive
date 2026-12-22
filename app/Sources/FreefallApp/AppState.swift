@@ -216,7 +216,13 @@ final class AppState: ObservableObject {
     }
     @Published var brainURL: String { didSet { if brainURL != oldValue { endDoubaoLive() }; defaults.set(brainURL, forKey: "brainURL") } }
     @Published var provider: String {
-        willSet { if provider != newValue { endDoubaoLive(next: BrainLaunch.spec(provider: newValue, model: model, edition: edition)) } }
+        willSet {
+            guard provider != newValue else { return }
+            // A pending browser sign-in may finish after the user has picked
+            // their own model. Its callback must not change that choice.
+            if usesRaixis { cancelRaixisSignIn() }
+            endDoubaoLive(next: BrainLaunch.spec(provider: newValue, model: model, edition: edition))
+        }
         didSet {
             defaults.set(provider, forKey: "provider")
             if !pickingFirstModel { providerPickedForMe = false }  // the user chose: never picked again
@@ -441,6 +447,14 @@ final class AppState: ObservableObject {
     /// The running session keeps its engine; swap it for the new settings.
     private func applySpeechSettings() {
         session?.speakLive = liveVoice
+        // A local session may have been accepted without any cloud recipients.
+        if session != nil, provider == "Local", voiceOn, speechSettings.engine == .openai,
+           keyIsSaved("OPENAI_API_KEY"), !consent.covers(["OpenAI"]) {
+            session?.setSpeech(nil, key: { nil })
+            needsDisclosure = true
+            showDisclosure()
+            return
+        }
         let allowOpenAI = edition.supportsOpenAI
         session?.setSpeech(speechSettings, key: { allowOpenAI ? KeychainStore.read(account: "OPENAI_API_KEY") : nil })
     }
@@ -861,7 +875,7 @@ final class AppState: ObservableObject {
     let defaults: UserDefaults
     let edition: AppEdition
     let overlay = OverlayController()
-    let brain = BrainProcess()
+    let brain: BrainProcess
     /// Keychain read for the brain we start; `--self-test` reads nothing.
     var brainKeys: ([String]) -> [String: String] = { KeychainStore.keys(for: $0) }
     /// The account names saved in the Keychain (no values); `--self-test` lists none.
@@ -955,6 +969,7 @@ final class AppState: ObservableObject {
          mic: any MicrophoneStreaming = MicStreamer(), edition: AppEdition = .current) {
         self.defaults = store
         self.edition = edition
+        self.brain = BrainProcess(edition: edition)
         self.memory = memory
         self.loginItem = loginItem
         self.microphones = microphones
@@ -979,8 +994,9 @@ final class AppState: ObservableObject {
         if let saved = d.string(forKey: "provider") {
             let normalized = saved == "Doubao (Ark)" ? Doubao.name : saved
             if edition.allows(providerName: normalized) {
-                initialProvider = normalized
-                model = d.string(forKey: "model") ?? BrainLaunch.provider(named: normalized, edition: edition).defaultModel
+                let selected = BrainLaunch.provider(named: normalized, edition: edition)
+                initialProvider = selected.name
+                model = d.string(forKey: "model") ?? selected.defaultModel
             } else {
                 let fallback = edition.fallbackProvider
                 let fallbackModel = ModelChoice.preselectedModel(provider: fallback, edition: edition)
@@ -1084,8 +1100,7 @@ final class AppState: ObservableObject {
             UserDefaults(suiteName: "com.apple.HIToolbox")?.array(forKey: "AppleEnabledInputSources") as? [[String: Any]])
     }
 
-    /// Internal `--self-test` offline smoke check uses the scripted Demo model
-    /// while normal user launches stay strictly on Raixis.
+    /// Internal `--self-test` uses the scripted model even in official builds.
     private var selfTestDemo: Bool { quietSessions && provider == "Demo" }
 
     var providerSpec: String {
@@ -1128,12 +1143,18 @@ final class AppState: ObservableObject {
 
     // MARK: - What leaves the Mac
 
-    /// Who receives data: the model's company, the Live model's (only while
-    /// Live is on), OpenAI when its key is saved (speech-to-text and the
-    /// safety check), and whoever the connected brain reported it uses.
+    /// Local inference does not use a saved OpenAI key. Cloud voice replies
+    /// are an independent opt-in and run in the app, outside the service.
+    func includesOpenAIKey(for name: String) -> Bool {
+        guard edition.supportsOpenAI, ![Doubao.name, Bailian.name, RaixisAccount.providerName].contains(name) else { return false }
+        if name == "Local" && !(voiceOn && voiceEngine == .openai) { return false }
+        return keyIsSaved("OPENAI_API_KEY")
+    }
+
+    /// The selected providers and any additional services reported by the brain.
     func recipients(includeLive: Bool) -> [String] {
         Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? selectedLiveProvider : nil,
-                              openAIKey: edition.supportsOpenAI && !singlePlatform && KeychainStore.has(account: "OPENAI_API_KEY"),
+                              openAIKey: includesOpenAIKey(for: provider),
                               localBaseURL: singlePlatform ? nil : localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: singlePlatform ? nil : deciderSpec,
                               brainSpecs: brainReportsSpecs + (includeLive && usesJev ? jevRecipients : []),
@@ -1168,9 +1189,21 @@ final class AppState: ObservableObject {
 
     /// The safety checker: what the connected brain reported, else what the
     /// brain the app starts will read (environment, then its config file).
-    var deciderSpec: String? {
+    func resolvedDecider(_ configured: @autoclosure () -> String?) -> String? {
         if let reported = brainReportsDecider { return reported }
-        return Disclosure.deciderSpec(env: ProcessInfo.processInfo.environment, configText: brainConfigText)
+        guard let spec = configured() else { return nil }
+        // Match cli._desktop_profile for the service we launch. An old
+        // structured:raixis:* setting does not add a cloud recipient to Local.
+        guard edition == .openSource, !singlePlatform, autoStartBrain,
+              BrainLaunch.localEndpoint(brainURL) != nil else { return spec }
+        let vendor = spec.lowercased().split(separator: ":", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { $0 != "structured" }
+        return vendor == "raixis" || vendor == "raixis-realtime" ? "local" : spec
+    }
+
+    var deciderSpec: String? {
+        resolvedDecider(Disclosure.deciderSpec(env: ProcessInfo.processInfo.environment, configText: brainConfigText))
     }
 
     var brainConfigText: String? {
@@ -1352,6 +1385,9 @@ final class AppState: ObservableObject {
 
     var keyAccountsForBrain: [String] {
         if usesArk && !usesDoubaoLive && seedRealtime { return [Doubao.key] }
+        // The fallback Live vendor is not an opt-in to read cloud credentials
+        // while using a local planner.
+        if provider == "Local" && !automaticIslandVoice && !live && !wantsLive { return [] }
         return BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: selectedLiveProvider, edition: edition)
             + (usesJev && !usesHostedJev ? [BrainLaunch.jevKey] : [])
     }
@@ -1821,7 +1857,7 @@ final class AppState: ObservableObject {
             } else if l.on && LiveProviders.isDoubao(l.provider) {
                 self.liveDetail = self.usesRaixis
                     ? tr("星图锐识正在按句听写", "Raixis: speak, then pause")
-                    : tr("锐识 Dive 正在按句听写", "Raixis Dive: speak, then pause")
+                    : tr("火山方舟正在按句听写", "Volcengine Ark: speak, then pause")
             } else {
                 self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "")，\(Int((l.fps ?? 1).rounded())) fps" }
             }
@@ -2086,8 +2122,7 @@ final class AppState: ObservableObject {
     var demoSaid = ""
     var demoTaskID: String?
 
-    /// Onboarding's "Use the Demo model": retained for internal `--self-test`
-    /// and open-source library callers; user-facing official builds stay on Raixis.
+    /// The scripted model is available in source builds and internal self-tests.
     func useDemoModel() {
         guard quietSessions || edition.allows(providerName: "Demo") else { return }
         provider = "Demo"
@@ -2416,8 +2451,8 @@ final class AppState: ObservableObject {
                                                 "The local service is using a different model. Restart the service or sign in to Raixis again to use hands-free voice."))
             }
             return CompanionNotice(short: tr("豆包连续语音已关闭", "Doubao Live is off"),
-                                   full: tr("服务当前使用了其他模型。豆包连续语音要求规划和语音使用同一锐识 Dive 模型或方舟接入点。请检查 config.toml 或 FREEFALL_PROVIDER。",
-                                            "The connected service uses another model. Doubao Live needs the same Raixis Dive model or Ark endpoint for both planning and voice. Check config.toml or FREEFALL_PROVIDER."))
+                                   full: tr("服务当前使用了其他模型。豆包连续语音要求规划和语音使用同一方舟模型或推理接入点。请检查 config.toml 或 FREEFALL_PROVIDER。",
+                                            "The connected service uses another model. Doubao Live needs the same Ark model or endpoint for both planning and voice. Check config.toml or FREEFALL_PROVIDER."))
         }
         if status == .connected, usesSeedRealtime, brainIsRunning(), missingSeedVoiceKey {
             return CompanionNotice(short: tr("缺少 Seed-Realtime 密钥", "Missing Seed-Realtime key"),

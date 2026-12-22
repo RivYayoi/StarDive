@@ -8,23 +8,32 @@ const onDevice=p=>p.speech==="local"||p.speech==="local-live";
 // Playback is local to the WebView. Never pass installed voice identifiers to the service.
 function sessionOptions({voiceName,voiceRate,read,micDevice,...options},op) {return {...options,op};}
 const names = {"dry-run":"预演",background:"后台",drive:"前台",guide:"指导"};
+const providers = {ollama:"本机 Ollama",ark:"火山方舟北京区",deepseek:"DeepSeek",raixis:"星图锐识"};
+const directModels = {ark:"coze-2-2-turbo-261215",deepseek:"deepseek-flash"};
+let official=true;
+// Keep a locally chosen destination and sharing scope separate from the official app.
+const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"dry-run",scope:"screen",target:"pointer",label:"鼠标所在屏幕",
   drive:false,confirmRisky:true,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"session",speech:"local",provider:"raixis"};
-function prefs(raw=localStorage.getItem("prefs")) {
+function prefs(raw=localStorage.getItem(prefKey())) {
   const p={...defaults,...JSON.parse(raw || "{}")};
   p.read=p.read===true;
   p.voiceName=typeof p.voiceName==="string"?p.voiceName:"";
   p.voiceRate=Number.isFinite(p.voiceRate)?Math.max(.5,Math.min(1.5,p.voiceRate)):1;
-  // User-facing Windows builds route exclusively through the Raixis account gateway.
-  p.provider="raixis";
-  if(!["local","local-live","whisper-local","raixis","raixis-live"].includes(p.speech))p.speech="raixis-live";
+  if(official)p.provider="raixis";
+  else if(typeof p.provider!=="string"||!Object.hasOwn(providers,p.provider))p.provider="";
+  if(p.provider!=="raixis"){
+    if(p.speech!=="whisper-local")p.speech="local";
+  }else if(!["local","local-live","whisper-local","raixis","raixis-live"].includes(p.speech)){
+    p.speech=official?"raixis-live":"local";
+  }
   if(!["qwen3-asr:0.6b","qwen3-asr:1.7b"].includes(p.asrModel))p.asrModel="sensevoice:small";
   p.micDevice=typeof p.micDevice==="string"?p.micDevice:"";
   if(!["zh","yue","en","ja","ko"].includes(p.speechLanguage))p.speechLanguage="";
   delete p.gatewaySpeak;
   return p;
 }
-function save(p) { localStorage.setItem("prefs",JSON.stringify(p)); }
+function save(p) { localStorage.setItem(prefKey(),JSON.stringify(p)); }
 const localVoices=()=>window.speechSynthesis?.getVoices().filter(v=>v.localService)??[];
 let spoken=null;
 function stopSpeech(){
@@ -205,7 +214,7 @@ function settings(){
   addEventListener("storage",e=>{if(e.key==="state"&&e.newValue==="处理中")stopPreview();});
   listen("cancel-recording",stopPreview);
   listen("cancel",stopPreview);
-  const legacyPrefs=JSON.parse(localStorage.getItem("prefs")||"{}");
+  const legacyPrefs=JSON.parse(localStorage.getItem(prefKey())||"{}");
   if((legacyPrefs.provider && legacyPrefs.provider!==p.provider) || (legacyPrefs.speech && legacyPrefs.speech!==p.speech) || "gatewaySpeak" in legacyPrefs){
     delete legacyPrefs.gatewaySpeak;
     save({...legacyPrefs,provider:p.provider,speech:p.speech});
@@ -219,6 +228,7 @@ function settings(){
   function page(i){
     stopPreview();
     stopEnrollment();
+    if(!official)clearKey();
     showVoice(i===3&&!continuous(p));
     if(i===3)updateModel();
     const group=Math.floor(i/2);
@@ -234,6 +244,7 @@ function settings(){
     document.querySelector("article").scrollTop=0;
     resetMemory();
     resetNotes();
+    if(i===2&&!official&&directModels[p.provider])keyAction("status");
     if(i===4){refresh();memoryAction("read");notesAction("read");}
     if(i===6){loadVersion();}
   }
@@ -275,12 +286,31 @@ function settings(){
   };
   let hostedVoice=false;
   function render(){
-    $("modelSummary").textContent="星图锐识　〉";
+    $("modelSummary").textContent=(providers[p.provider]||"请选择模型服务")+"　〉";
+    $("memoryPanel").hidden=$("memorySummary").hidden=!["raixis","ark"].includes(p.provider);
+    if(!official){
+      for(const button of $("providers").children){
+        const active=button.dataset.provider===p.provider;
+        button.classList.toggle("active",active);
+        button.setAttribute("aria-pressed",String(active));
+      }
+      $("chooseProvider").hidden=!!p.provider;
+      $("raixisPanel").hidden=p.provider!=="raixis";
+      $("ollamaPanel").hidden=p.provider!=="ollama";
+      $("directPanel").hidden=!directModels[p.provider];
+      $("directSpeech").hidden=p.provider==="raixis"||!p.provider;
+      $("speech").querySelector('[value="raixis"]').disabled=p.provider!=="raixis";
+      if(directModels[p.provider]){
+        const name=providers[p.provider];
+        $("keyTitle").textContent=name+" API Key";
+        $("directInfo").textContent="任务、画面和控件信息直接发给 "+name+" 的 "+directModels[p.provider]+" 模型，由该服务计费。";
+      }
+    }
     voice.disabled=rate.disabled=preview.disabled=!p.read;
     const live=continuous(p), local=onDevice(p);
     $("speech").value=p.speech.replace(/-live$/,"");
     $("speechMode").value=live?"live":"single";
-    $("speechMode").disabled=p.speech==="whisper-local";
+    $("speechMode").disabled=p.provider!=="raixis"||p.speech==="whisper-local";
     $("asrModel").value=p.asrModel;
     $("localAsr").hidden=!local;
     $("speechSummary").textContent=(live?"连续语音 · ":"")+
@@ -536,9 +566,10 @@ function settings(){
     $("memoryClear").disabled=!list.children.length&&!value.enabled;
   }
   async function memoryAction(action,fields={}){
-    const n=++memoryVersion, provider="raixis";
+    const n=++memoryVersion, provider=p.provider;
+    if(provider!=="raixis"&&provider!=="ark")return;
     cancelClear();
-    $("memoryRoute").textContent="当前服务 · 锐识网关";
+    $("memoryRoute").textContent="当前服务 · "+providers[provider];
     $("memoryNote").textContent="正在读取…";
     for(const id of ["memoryOn","memoryAdd","memoryText","memoryClear"])$(id).disabled=true;
     for(const b of $("memoryList").querySelectorAll("button"))b.disabled=true;
@@ -611,7 +642,63 @@ function settings(){
     try{await request("recharge");}catch(e){$("accountNote").textContent=String(e);}
   };
   $("cancelLogin").onclick=()=>panel("cancel-login");
-  addEventListener("storage",e=>{if(e.key==="raixisBalanceRefresh")accountAction("whoami");});
+  addEventListener("storage",e=>{if(e.key==="raixisBalanceRefresh"&&p.provider==="raixis")accountAction("whoami");});
+  // Keys are submitted only to the native settings channel. Never store them in preferences or task requests.
+  let keyBusy=false, keySaved=false;
+  function clearKey(){
+    $("providerKey").value="";
+    $("providerKey").oninput();
+  }
+  async function keyAction(op){
+    const provider=p.provider, field=$("providerKey");
+    if(keyBusy||!directModels[provider])return;
+    keyBusy=true;
+    const data=op==="save"?{key:field.value.trim()}:{};
+    clearKey();
+    field.disabled=true;
+    for(const b of $("providers").children)b.disabled=true;
+    $("keyNote").textContent=op==="verify"?"等待确认并查询模型列表…":"正在读取本机设置…";
+    try{
+      const result=await request(provider+"_"+op,data);
+      keySaved=result.saved;
+      $("keyNote").textContent=result.status===200
+        ?(result.visible?"密钥有效，模型列表中可见当前模型。尚未验证推理权限。":"密钥有效，列表中未找到当前模型。请核对模型权限。")
+        :result.status?"模型列表查询失败（HTTP "+result.status+"），请检查密钥和账号权限。"
+        :keySaved?"已在本机加密保存。":"尚未保存密钥。";
+    }catch(e){$("keyNote").textContent=String(e);}
+    finally{
+      keyBusy=false;field.disabled=false;field.oninput();
+      field.placeholder=keySaved?"输入新密钥可替换原密钥":"粘贴你的 "+providers[provider]+" API Key";
+      for(const b of $("providers").children)b.disabled=false;
+    }
+  }
+  if(!official){
+    const template=$("sourceModels");
+    template.replaceWith(template.content.cloneNode(true));
+    const box=$("providerKey");
+    box.oninput=()=>{
+      const draft=!!box.value.trim();
+      $("keySave").disabled=keyBusy||!draft;
+      $("keyVerify").disabled=$("keyRemove").disabled=keyBusy||!keySaved||draft;
+    };
+    listen("cancel-recording",clearKey);
+    addEventListener("pagehide",clearKey);
+    document.addEventListener("visibilitychange",()=>{if(document.hidden)clearKey();});
+    $("keySave").onclick=()=>keyAction("save");
+    $("keyVerify").onclick=()=>keyAction("verify");
+    $("keyRemove").onclick=()=>keyAction("remove");
+    $("ollamaModel").value=p.ollamaModel;
+    $("ollamaModel").onchange=()=>{p.ollamaModel=$("ollamaModel").value.trim();save(p);};
+    for(const b of $("providers").children)b.onclick=()=>{
+      if(keyBusy||p.provider===b.dataset.provider)return;
+      keySaved=false;box.placeholder="";clearKey();
+      p.provider=b.dataset.provider;
+      if(p.provider!=="raixis"&&p.speech!=="whisper-local")p.speech="local";
+      save(p);render();
+      if(p.provider==="raixis")accountAction("whoami");
+      else if(directModels[p.provider])keyAction("status");
+    };
+  }
   let updateBusy=false;
   async function loadVersion(){
     try{
@@ -635,7 +722,8 @@ function settings(){
         $("applyUpdate").hidden=false;
         $("updateNote").textContent="发现小版本更新 "+r.version+"（约 "+mb+" MB），无需重装，下次任务立即生效。";
       }else if(r.status==="available"){
-        $("updateNote").textContent="发现新版本 "+r.version+"（包含底层组件升级），请前往官方发布页下载新版安装包。";
+        $("updateNote").textContent="发现新版本 "+r.version+"（包含底层组件升级）。"+
+          (official?"请前往官方发布页下载新版安装包。":"如需继续使用自备密钥或本机模型，请更新源码后重新构建。官网安装包需要登录锐识账号。");
       }else if(r.status==="up_to_date"){
         $("updateNote").textContent="已是最新版本（"+(r.current||$("appVersion").textContent)+"）。";
       }else{
@@ -677,7 +765,7 @@ function settings(){
   addEventListener("storage",e=>{if(e.key==="state")$("service").textContent=e.newValue;});
   render();page(0);
   if(p.speaker==="saved")speakerAction("read");
-  accountAction("whoami");
+  if(p.provider==="raixis")accountAction("whoami");
 }
 
 // Paint only the surface at monitor resolution. Text, icons and input stay
@@ -790,7 +878,8 @@ function island(){
   const destination=p=>{
     const scope=p.scope==="screen"?"整屏 "+(p.target==="pointer"?"鼠标所在屏":p.label):p.label;
     const mode=names[p.mode]+(!p.confirmRisky&&["drive","background"].includes(p.mode)?"直接执行":"");
-    return [mode,"锐识网关",p.target?scope:"请选择共享范围"].join(" · ");
+    const provider=p.provider==="raixis"?"锐识网关":providers[p.provider]||"请选择模型服务";
+    return [mode,provider,p.target?scope:"请选择共享范围"].join(" · ");
   };
   function ready(){
     const p=prefs(), gateway=continuous(p);
@@ -802,7 +891,7 @@ function island(){
   async function liveCall(p){
     edit(false);
     let gateway=true;
-    if(!continuous(p)){
+    if(!continuous(p)||p.provider!=="raixis"){
       say("请匹配语音服务","请选择「连续语音 · 锐识网关」");
       panel("voice-settings");return;
     }
@@ -944,7 +1033,7 @@ function island(){
     if(open){
       const info=$("destination");
       info.textContent=destination(editing);
-      info.title=info.textContent+"。提交后共享指令、画面和控件信息，可能计费。";
+      info.title=info.textContent+(editing.provider==="ollama"?"。指令、画面和控件信息交给本机 Ollama 服务处理。":"。提交后共享指令、画面和控件信息，可能计费。");
     }
     $("keyboard").innerHTML=svg(open?"M3 3l18 9-18 9 4-9zM7 12h14":"M2 5h20v14H2zM6 9h1m3 0h1m3 0h1m3 0h.1M6 12h1m3 0h1m3 0h1m3 0h.1M8 15h8");
     $("keyboard").title=open?"发送":"打开指令框";
@@ -958,7 +1047,7 @@ function island(){
   async function send(event){
     const text=input.value.trim(), p=prefs();
     if(!event?.isTrusted||event.repeat||event.isComposing||event.keyCode===229||!editing||!text||busy||recording)return;
-    if(["scope","target","provider","mode","drive","confirmRisky"].some(k=>editing[k]!==p[k])){
+    if(["scope","target","provider","ollamaModel","mode","drive","confirmRisky"].some(k=>editing[k]!==p[k])){
       edit(false);say("设置已变化","请重新打开指令框，指令已保留");return;
     }
     if(!p.provider||!p.target){edit(false);say(p.provider?"请选择共享范围":"请选择模型服务","指令已保留");panel("settings");return;}
@@ -1003,7 +1092,7 @@ function island(){
     say("已停止","已执行的操作不会自动撤销");
   });
   addEventListener("storage",e=>{
-    if(e.key!=="prefs")return;
+    if(e.key!==prefKey())return;
     const before=prefs(e.oldValue),after=prefs(e.newValue);
     if(!after.read)stopSpeech();
     if(e.newValue&&JSON.stringify(sessionOptions(before))===JSON.stringify(sessionOptions(after)))return;
@@ -1058,7 +1147,11 @@ function island(){
   };
   ready();edit(false);
 }
-invoke("confirmation_default").catch(()=>true).then(enabled=>{
-  defaults.confirmRisky=enabled!==false;
-  if($("settings"))settings();else island();
+invoke("official_build").then(value=>{
+  official=value!==false;
+  if(!official)Object.assign(defaults,{provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct"});
+  invoke("confirmation_default").catch(()=>true).then(enabled=>{
+    defaults.confirmRisky=enabled!==false;
+    if($("settings"))settings();else island();
+  });
 });
