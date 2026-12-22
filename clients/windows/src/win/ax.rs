@@ -118,7 +118,14 @@ impl WinAx {
     }
 
     /// One cached element to the pure struct; its value read only when allowed.
-    fn read(&mut self, e: &IUIAutomationElement, under_password: bool, depth: usize) -> Result<UiaElement, String> {
+    /// `top_window`: the window whose tree this is.
+    fn read(
+        &mut self,
+        e: &IUIAutomationElement,
+        top_window: isize,
+        under_password: bool,
+        depth: usize,
+    ) -> Result<UiaElement, String> {
         // SAFETY: cached reads on an element from this thread's UIA client.
         unsafe {
             let control_type = e.CachedControlType().map(|c| c.0).unwrap_or(0); // unknown: "group", never listed as a control
@@ -133,6 +140,7 @@ impl WinAx {
                 is_enabled: e.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
                 is_password,
                 process_id: e.CachedProcessId().unwrap_or(0) as u32,
+                top_window,
                 class_name: e.CachedClassName().map(|s| s.to_string()).unwrap_or_default(),
                 is_dialog: cached_bool(e, property::IS_DIALOG),
                 is_modal: cached_bool(e, property::WINDOW_IS_MODAL),
@@ -162,7 +170,7 @@ impl WinAx {
                         break;
                     }
                     if let Ok(c) = children.GetElement(i) {
-                        let child = self.read(&c, under_password || is_password, depth + 1)?;
+                        let child = self.read(&c, top_window, under_password || is_password, depth + 1)?;
                         out.children.push(child);
                     }
                 }
@@ -235,7 +243,7 @@ impl Accessibility for WinAx {
                 Ok(r) => r,
                 Err(_) => continue, // closed between the list and the read
             };
-            let mut e = self.read(&root, false, 0)?;
+            let mut e = self.read(&root, hwnd, false, 0)?;
             map_rects(&mut e, region, frame);
             self.last.push(e);
         }
@@ -245,7 +253,7 @@ impl Accessibility for WinAx {
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
         let start = probe::memo_start_time();
-        let found = uia::locate(&self.last, element, &start, target)
+        let found = uia::locate_in_window(&self.last, element, &start, target)
             .ok_or("stale_target")?
             .clone();
         let live = self.store.get(found.handle).ok_or("stale_target")?.clone();

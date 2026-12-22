@@ -141,6 +141,8 @@ pub struct UiaElement {
     /// UIA_IsPasswordPropertyId.
     pub is_password: bool,
     pub process_id: u32,
+    /// The top-level window it was read from (HWND), 0 when unknown.
+    pub top_window: isize,
     /// BoundingRectangle mapped to frame pixels by the backend.
     pub rect: [i64; 4],
     /// UIA_ClassNamePropertyId.
@@ -180,6 +182,7 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         }),
         rect: e.rect,
         dialog: !e.is_password && is_dialog(e),
+        window: (e.top_window != 0).then_some(e.top_window as i64),
         children: if e.is_password {
             Vec::new()
         } else {
@@ -243,6 +246,25 @@ pub fn locate<'a>(
         return None;
     }
     first
+}
+
+/// Keep the lookup in the original window. A fresh read can contain several
+/// identical controls in separate windows, in a different order.
+pub fn locate_in_window<'a>(
+    roots: &'a [UiaElement],
+    el: &AxElement,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+    target: TargetBinding,
+) -> Option<&'a UiaElement> {
+    let Some(window) = el.window else {
+        return locate(roots, el, start_time, target).filter(|e| e.top_window == 0);
+    };
+    let mut matching = roots.iter().filter(|root| root.top_window as i64 == window);
+    let root = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    locate(std::slice::from_ref(root), el, start_time, target).filter(|e| e.top_window as i64 == window)
 }
 
 /// What the backend does through UI Automation for one action.
@@ -691,5 +713,31 @@ mod tests {
         ));
         // Drive mode (background=false) keeps Focus.
         assert_eq!(plan_act(&button, &AxAction::Focus, None, false).unwrap(), UiaAct::Focus);
+    }
+
+    #[test]
+    fn locate_stays_in_the_window_the_element_was_read_from() {
+        let (window, me) = fixture();
+        let start = |_: u32| Some(me.start_time);
+        // The same window layout twice, under two window handles.
+        fn read_from(e: &UiaElement, top_window: isize, handles: usize) -> UiaElement {
+            UiaElement {
+                handle: e.handle + handles,
+                top_window,
+                children: e.children.iter().map(|c| read_from(c, top_window, handles)).collect(),
+                ..e.clone()
+            }
+        }
+        let (a, b) = (read_from(&window, 0xA0, 0), read_from(&window, 0xB0, 100));
+        let (table, _) = element_table(&[to_ax(&a, &start)], me, [400, 300]);
+        let button = table.iter().find(|e| e.role == "button").unwrap();
+        assert_eq!(button.window, Some(0xA0));
+        let found = |roots: &[UiaElement]| locate_in_window(roots, button, &start, me).map(|e| e.handle);
+        let own = found(std::slice::from_ref(&a));
+        assert!(own.is_some());
+        assert_eq!(found(&[a.clone(), b.clone()]), own);
+        assert_eq!(found(&[b.clone(), a]), own, "the other window came in front");
+        assert_eq!(found(&[b]), None, "only the other window is left");
+        assert_eq!(found(&[window]), None, "a read without a window handle");
     }
 }
