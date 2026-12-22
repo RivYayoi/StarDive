@@ -321,7 +321,8 @@ def test_bench_runs_each_client_and_writes_the_summary(monkeypatch, tmp_path):
     (tmp_path / "app/build/FixtureApp.app").mkdir(parents=True)
     (tmp_path / "app/build/stardive-client").touch()
     monkeypatch.setattr(bench_live, "read_wav", lambda _path: (b"\x00\x00" * 480, 24000))
-    monkeypatch.setattr(bench_live.subprocess, "run", lambda *a, **k: None)
+    monkeypatch.setattr(bench_live.subprocess, "run", lambda *a, **kw: pytest.fail("blocking FixtureApp command"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=StubProcess()))
     seen = []
 
     class FakeBench(bench_live.Bench):
@@ -396,3 +397,175 @@ def test_bench_refuses_an_unknown_client_before_any_run(monkeypatch, tmp_path):
         ]
     )
     assert asyncio.run(bench_live.bench_live(args, Config())) == 2
+
+
+@pytest.mark.parametrize("command", ["pkill", "open"])
+@pytest.mark.parametrize("repeat", [False, True])
+def test_cancelled_fixture_command_is_reaped(monkeypatch, tmp_path, command, repeat):
+    calls = []
+    waiting, reaping, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    killed, reaped = [], []
+
+    class Child:
+        def kill(self):
+            killed.append(command)
+
+        async def wait(self):
+            if not killed:
+                waiting.set()
+                await asyncio.Event().wait()
+            reaping.set()
+            await finish.wait()
+            reaped.append(command)
+            return -9
+
+    async def launch(*argv):
+        calls.append(argv)
+        return Child() if argv[0] == command else StubProcess(returncode=1)
+
+    tick = asyncio.sleep
+    monkeypatch.setattr(bench_live.subprocess, "run", lambda *a, **kw: pytest.fail("blocking FixtureApp command"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    async def run():
+        task = asyncio.create_task(make_bench(tmp_path).fixture_up())
+        ready = asyncio.create_task(waiting.wait())
+        try:
+            async with asyncio.timeout(3):
+                await asyncio.wait([task, ready], return_when=asyncio.FIRST_COMPLETED)
+                if task.done():
+                    await task
+                task.cancel()
+                if repeat:
+                    await reaping.wait()
+                    task.cancel()
+                    await tick(0)
+                    assert not task.done()
+                finish.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        finally:
+            finish.set()
+            task.cancel()
+            ready.cancel()
+            await asyncio.gather(task, ready, return_exceptions=True)
+
+    asyncio.run(run())
+    assert killed == reaped == [command]
+    expected = [("pkill", "-x", "FixtureApp")]
+    if command == "open":
+        expected.append(("open", "-g", "-n", str(tmp_path / "fixture")))
+    assert calls == expected
+
+
+def test_fixture_open_failure_is_still_reported(monkeypatch, tmp_path):
+    launch = AsyncMock(side_effect=[StubProcess(returncode=1), StubProcess(returncode=2)])
+    monkeypatch.setattr(bench_live.subprocess, "run", lambda *a, **kw: pytest.fail("blocking FixtureApp command"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    with pytest.raises(bench_live.subprocess.CalledProcessError) as error:
+        asyncio.run(make_bench(tmp_path).fixture_up())
+    assert error.value.returncode == 2
+    assert list(error.value.cmd) == ["open", "-g", "-n", str(tmp_path / "fixture")]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_failed_fixture_cleanup_closes_the_listener_and_preserves_cancellation(monkeypatch, tmp_path, cancel):
+    from unittest.mock import Mock
+
+    from freefall.cli import build_parser
+
+    fixture = tmp_path / "fixture"
+    fixture.mkdir()
+    client = tmp_path / "client"
+    client.touch()
+    args = build_parser().parse_args(
+        [
+            "bench",
+            "live",
+            "--fixture",
+            str(fixture),
+            "--freefall",
+            str(client),
+            "--out-dir",
+            str(tmp_path),
+            "--wav",
+            "fake.wav",
+            "--planner",
+            "fake:other",
+            "--runs",
+            "1",
+            "--modes",
+            "planner",
+            "--pause",
+            "0",
+        ]
+    )
+    listener = Mock()
+
+    async def start(self):
+        self.server = listener
+
+    async def trial(*args, **kwargs):
+        if cancel:
+            raise asyncio.CancelledError("interrupted")
+        return run()
+
+    monkeypatch.setattr(bench_live.Bench, "start_brain", start)
+    monkeypatch.setattr(bench_live.Bench, "run_one", trial)
+    monkeypatch.setattr(bench_live, "read_wav", lambda p: (bytes(960), 24000))
+    monkeypatch.setattr(bench_live.subprocess, "run", Mock(side_effect=OSError("fixture cleanup")))
+    launch = AsyncMock(side_effect=OSError("fixture cleanup"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    with pytest.raises(asyncio.CancelledError if cancel else OSError):
+        asyncio.run(bench_live.bench_live(args, Config()))
+    listener.close.assert_called_once_with()
+    launch.assert_awaited_once_with("pkill", "-x", "FixtureApp")
+
+
+@pytest.mark.parametrize("failure", [asyncio.CancelledError("second"), OSError("late cleanup")])
+def test_the_first_cancellation_survives_final_cleanup(monkeypatch, tmp_path, failure):
+    from unittest.mock import Mock
+
+    from freefall.cli import build_parser
+
+    client = tmp_path / "client"
+    client.touch()
+    args = build_parser().parse_args(
+        [
+            "bench",
+            "live",
+            "--fixture",
+            str(tmp_path),
+            "--freefall",
+            str(client),
+            "--out-dir",
+            str(tmp_path),
+            "--wav",
+            "synthetic.wav",
+            "--planner",
+            "fake:other",
+            "--runs",
+            "1",
+            "--modes",
+            "planner",
+            "--pause",
+            "0",
+        ]
+    )
+    first = asyncio.CancelledError("first")
+    listener = Mock()
+
+    async def start(self):
+        self.server = listener
+
+    monkeypatch.setattr(bench_live.Bench, "start_brain", start)
+    monkeypatch.setattr(bench_live.Bench, "run_one", AsyncMock(side_effect=first))
+    monkeypatch.setattr(bench_live, "read_wav", lambda p: (bytes(960), 24000))
+    monkeypatch.setattr(bench_live.subprocess, "run", Mock(side_effect=failure))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(side_effect=failure))
+    with pytest.raises(asyncio.CancelledError) as error:
+        asyncio.run(bench_live.bench_live(args, Config()))
+    assert error.value is first
+    listener.close.assert_called_once_with()
