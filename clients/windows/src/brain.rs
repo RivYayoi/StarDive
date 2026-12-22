@@ -73,9 +73,13 @@ pub struct StartedBrain {
 impl StartedBrain {
     /// Start `cmd` and wait up to `wait` for it to listen at `addr`. The
     /// error says why it did not, with what the brain printed.
-    pub fn start(mut cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+    pub fn start(cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+        Self::start_with_stdin(cmd, addr, wait, Stdio::piped())
+    }
+
+    fn start_with_stdin(mut cmd: Command, addr: SocketAddr, wait: Duration, stdin: Stdio) -> Result<Self, String> {
         let mut child = cmd
-            .stdin(Stdio::piped())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -393,17 +397,34 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn listening_brain(after_probe: &str, wait: Duration) -> (StartedBrain, SocketAddr) {
+        use std::os::fd::OwnedFd;
+
+        // Pass the bound listener as fd 0. Releasing the port and binding it
+        // again in Python lets another test take it in between.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let script =
+            format!("import socket, sys, time; s = socket.socket(fileno=0); s.accept()[0].close(); {after_probe}");
+        let mut cmd = Command::new("python3");
+        cmd.args(["-I", "-B", "-c", &script]);
+        let brain = StartedBrain::start_with_stdin(cmd, addr, wait, OwnedFd::from(listener).into()).unwrap();
+        (brain, addr)
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_listening_brain_is_used_and_stopped_on_drop() {
-        // A stand-in brain that prints a note and then listens until killed.
-        let addr = free_addr();
-        let script = format!(
-            "echo 'note: model x needs KEY, which is not set'; \
-             exec python3 -c 'import socket, time; s = socket.socket(); \
-             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", {})); s.listen(); time.sleep(60)'",
-            addr.port()
+        let wait = Duration::from_secs(20);
+        let deadline = Instant::now() + wait;
+        let (mut brain, addr) = listening_brain(
+            r#"print("note: model x needs KEY, which is not set", flush=True); time.sleep(60)"#,
+            wait,
         );
-        let mut brain = StartedBrain::start(sh(&script), addr, Duration::from_secs(20)).unwrap();
+        // A successful connect does not mean the pipe reader has run yet.
+        while brain.notes().is_empty() && brain.exited().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(brain.notes(), ["note: model x needs KEY, which is not set"]);
         assert!(brain.exited().is_none(), "still running");
         drop(brain);
@@ -413,15 +434,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_brain_that_dies_during_the_run_says_why() {
-        let addr = free_addr();
-        let script = format!(
-            "exec python3 -c 'import socket, sys, time; s = socket.socket(); \
-             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", {})); s.listen(); \
-             time.sleep(1); print(\"error: boom\", file=sys.stderr); sys.exit(4)'",
-            addr.port()
-        );
-        let mut brain = StartedBrain::start(sh(&script), addr, Duration::from_secs(20)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let wait = Duration::from_secs(20);
+        let deadline = Instant::now() + wait;
+        let (mut brain, _) = listening_brain(r#"print("error: boom", file=sys.stderr); sys.exit(4)"#, wait);
         let why = loop {
             if let Some(why) = brain.exited() {
                 break why;

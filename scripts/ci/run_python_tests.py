@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
+NO_TESTS_COLLECTED = 5  # pytest.ExitCode.NO_TESTS_COLLECTED
 
 
 def discover_test_files(tests_dir: Path) -> list[Path]:
@@ -67,7 +69,7 @@ def _run_shard(
     python: str,
     basetemp_root: Path,
     coverage_dir: Path | None,
-) -> tuple[int, int, float, str]:
+) -> tuple[int, float, subprocess.CompletedProcess[str]]:
     basetemp = basetemp_root / f"shard-{idx}"
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -101,10 +103,16 @@ def _run_shard(
     t0 = time.monotonic()
     proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
     elapsed = time.monotonic() - t0
-    output = proc.stdout
-    if proc.stderr:
-        output = f"{output}\n{proc.stderr}" if output else proc.stderr
-    return idx, proc.returncode, elapsed, output
+    return idx, elapsed, proc
+
+
+def _summary(stdout: str) -> str:
+    # Pytest writes counts to stdout. Ignore blank lines and trailing color resets.
+    for line in reversed(stdout.splitlines()):
+        text = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+        if text:
+            return f" — {text}"
+    return ""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -112,15 +120,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=default_workers())
     ap.add_argument("--coverage", action="store_true")
     ap.add_argument("--fail-under", type=float, default=0.0)
-    ap.add_argument("--tests-dir", type=Path, default=ROOT / "tests")
+    ap.add_argument(
+        "--tests-dir", type=Path, default=ROOT / "tests", help="Test directory within the checkout (default: tests)"
+    )
     ap.add_argument("--basetemp", type=Path, default=ROOT / ".scratch" / "pytest-tmp")
     ap.add_argument("--coverage-dir", type=Path, default=ROOT / ".scratch" / "coverage")
     args = ap.parse_args(argv)
 
-    files = discover_test_files(args.tests_dir)
+    tests_dir = args.tests_dir.resolve()
+    if not tests_dir.is_relative_to(ROOT):
+        ap.error("--tests-dir must be inside the checkout")
+    files = discover_test_files(tests_dir)
     if not files:
         print(f"error: no test files found under {args.tests_dir}", file=sys.stderr)
-        return 1
+        return NO_TESTS_COLLECTED
 
     shards = partition_files(files, args.workers)
     args.basetemp.mkdir(parents=True, exist_ok=True)
@@ -139,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     t0 = time.monotonic()
     failed: list[tuple[int, int, str]] = []
+    empty = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(shards)) as pool:
         futures = [
             pool.submit(
@@ -152,12 +166,26 @@ def main(argv: list[str] | None = None) -> int:
             for idx, shard in enumerate(shards, start=1)
         ]
         for fut in concurrent.futures.as_completed(futures):
-            idx, code, elapsed, out = fut.result()
-            summary = next((line.strip() for line in reversed(out.splitlines()) if line.strip()), "")
-            status = "PASS" if code == 0 else f"FAIL (exit {code})"
-            print(f"  [shard {idx}/{len(shards)}] {status} in {elapsed:.1f}s — {summary}", flush=True)
-            if code != 0:
+            idx, elapsed, proc = fut.result()
+            code = proc.returncode
+            # A selector such as -k can match just one shard. Judge an empty selection across the suite.
+            if code == NO_TESTS_COLLECTED:
+                empty += 1
+                status = "EMPTY"
+            elif code:
+                out = proc.stdout
+                if proc.stderr:
+                    out = f"{out}\n{proc.stderr}" if out else proc.stderr
                 failed.append((idx, code, out))
+                status = f"FAIL (exit {code})"
+            else:
+                status = "PASS"
+            print(f"  [shard {idx}/{len(shards)}] {status} in {elapsed:.1f}s{_summary(proc.stdout)}", flush=True)
+            if code in (0, NO_TESTS_COLLECTED) and proc.stderr.strip():
+                # Keep the same last stderr line visible without exposing earlier diagnostics.
+                lines = proc.stderr.rstrip().splitlines()
+                label = f"  [shard {idx}/{len(shards)}] stderr ({len(lines)} line(s))"
+                print(f"{label} — {lines[-1].strip()}", file=sys.stderr, flush=True)
 
     wall = time.monotonic() - t0
     if failed:
@@ -167,7 +195,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"run_python_tests: {len(failed)}/{len(shards)} shard(s) failed in {wall:.1f}s", file=sys.stderr)
         return 1
 
-    print(f"run_python_tests: all {len(shards)} shard(s) passed in {wall:.1f}s", flush=True)
+    if empty == len(shards):
+        print("error: pytest collected no tests across all shards", file=sys.stderr)
+        return NO_TESTS_COLLECTED
+    passed = f"{len(shards) - empty}/{len(shards)}" if empty else f"all {len(shards)}"
+    print(f"run_python_tests: {passed} shard(s) passed in {wall:.1f}s", flush=True)
 
     if cov_dir is not None:
         shard_files = sorted(str(p) for p in cov_dir.glob(".coverage.shard*"))
