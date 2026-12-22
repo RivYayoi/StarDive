@@ -369,20 +369,21 @@ pub fn run_with_output(
     if desktop {
         println!("SD verified");
     }
-    if !ready {
+    let sent = ready
+        && c.capture_once().map_err(|e| {
+            if a.text.is_some() {
+                format!("{e} (initial capture, task text not sent)")
+            } else {
+                format!("{e} (initial --stay capture)")
+            }
+        })?;
+    if !ready || c.sharing_stopped()? {
         if desktop {
             println!("SD terminal escape");
         }
         output("stopped: Esc pressed twice".into());
         return Ok(());
     }
-    let sent = c.capture_once().map_err(|e| {
-        if a.text.is_some() {
-            format!("{e} (initial capture, task text not sent)")
-        } else {
-            format!("{e} (initial --stay capture)")
-        }
-    })?;
     for line in log_lines("capture", c.log.drain(..)) {
         output(line);
     }
@@ -422,7 +423,11 @@ pub fn run_with_output(
                     break;
                 }
                 if count != c.results.len() || last.elapsed() >= Duration::from_millis(300) {
-                    if !c.capture_once()? {
+                    let sent = c.capture_once()?;
+                    if c.stopped() {
+                        break;
+                    }
+                    if !sent {
                         return Err("desktop capture refused".into());
                     }
                     last = Instant::now();
@@ -684,6 +689,9 @@ fn wait_for_task<T: Transport>(
         if paint.due(now) || now.saturating_sub(last_frame) >= Duration::from_secs(1) {
             c.capture_once()
                 .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
+            if c.stopped() {
+                return Ok(());
+            }
             if c.capture_blocked() {
                 return Err("desktop capture refused".into());
             }
@@ -727,6 +735,9 @@ fn stay_connected<T: Transport>(
         }
         if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
             c.capture_once().map_err(|e| format!("{e} (--stay refresh)"))?;
+            if c.stopped() {
+                return Ok(());
+            }
             last_frame = elapsed();
         }
     }

@@ -603,6 +603,77 @@ fn private_capture_stops_for_good_when_the_pid_is_reused() {
 }
 
 #[test]
+fn stop_during_a_refresh_discards_only_what_has_not_been_sent() {
+    for stage in ["before", "grab", "tree"] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements");
+
+        let grabs = h.grabs.clone();
+        let reads = h.ax_reads.clone();
+        let mut stop = vec![esc(1.0), esc(1.1)];
+        c.set_user_monitor(Box::new(move || {
+            if stage == "before"
+                || (stage == "grab" && *grabs.borrow() == 2)
+                || (stage == "tree" && reads.borrow().len() == 2)
+            {
+                std::mem::take(&mut stop)
+            } else {
+                vec![]
+            }
+        }));
+        let sent = c.capture_once().unwrap();
+        assert!(c.stopped(), "{stage}");
+        assert_eq!(sent, stage == "tree");
+        assert_eq!(*h.grabs.borrow(), if stage == "before" { 1 } else { 2 });
+        assert_eq!(h.ax_reads.borrow().len(), if sent { 2 } else { 1 });
+        if sent {
+            assert_eq!(brain.expect("media")["seq"], 2);
+            assert_eq!(brain.expect("media.frame.meta")["seq"], 2);
+        }
+        assert_eq!(brain.expect("computer.input.nack")["scope"], "escape");
+        assert!(!c.capture_once().unwrap());
+        assert!(brain.0.recv(Duration::ZERO).unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_stop_while_reading_a_query_keeps_the_result_local() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    let mut stop = vec![esc(1.0), esc(1.1)];
+    c.set_user_monitor(Box::new(move || {
+        if h.ax_reads.borrow().len() == 2 {
+            std::mem::take(&mut stop)
+        } else {
+            vec![]
+        }
+    }));
+    brain.say("ax.query", json!({"query_id":"q1"}));
+    c.pump(T).unwrap();
+    assert!(c.stopped());
+    assert_eq!(brain.expect("computer.input.nack")["scope"], "escape");
+    assert!(brain.0.recv(Duration::ZERO).unwrap().is_none());
+}
+
+#[test]
+fn a_single_escape_between_frames_keeps_sharing() {
+    let (mut c, mut brain, _) = session(Mode::Background, true);
+    c.set_user_monitor(monitor(vec![vec![esc(1.0)]]));
+    assert!(c.capture_once().unwrap());
+    assert!(!c.stopped());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    assert!(brain.0.recv(Duration::ZERO).unwrap().is_none());
+}
+
+#[test]
 fn escape_twice_nacks_and_stops_every_later_command() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     c.capture_once().unwrap();
