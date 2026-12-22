@@ -220,6 +220,13 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     notice = START.index("No clicks or keystrokes during a preview.")
     assert notice < START.index('"%CLIENT%"') and "Review each planned step before acting." in START
     assert 'start "StarDive brain" /min "%HERE%stardive-brain.cmd" --only-named-hosted' in body
+    # The MSI adds only bin to PATH. Display a command without running it.
+    timeout = START.split("echo The brain did not answer within a minute.", 1)[1].split("pause", 1)[0]
+    hint = r'echo   "%HERE%brain\python\python.exe" -I -B -m freefall.cli login'
+    assert hint in timeout and START.count("freefall.cli login") == 1 and "freefall.cli login" not in body
+    before_hint = timeout.split(hint, 1)[0]
+    assert 'if exist "%HERE%StarDiveDesktop.exe" goto stop' in before_hint
+    assert "if defined STARDIVE_DESKTOP_UI goto stop" in before_hint
     # A typed task stays text: delayed expansion, quotes dropped, one argument.
     assert "setlocal EnableDelayedExpansion" in body and 'set "TASK=!TASK:"=!"' in body
     assert '"!CLIENT!" --text "!TASK!"' in body
@@ -313,10 +320,12 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
     # starts is waited for, through a crash on a retry; 61 probes then stop.
     code, out, probes, started = run([0], brain=False, python=False)
     assert code == 0 and "StarDive is ready" in out and "TASK-PROMPT" in out and probes == 1 and not started
+    assert "freefall.cli login" not in out
     code, out, probes, started = run([1, -1073741819])
     assert code == 0 and "StarDive is ready" in out and probes == 3 and started
     code, out, probes, started = run([], default=1)
     assert code == 1 and "within a minute" in out and "StarDive is ready" not in out and probes == 61 and started
+    assert r'Free fall (x86) & co\brain\python\python.exe" -I -B -m freefall.cli login' in out
 
 
 def test_ci_and_release_install_check_and_remove_the_msi():

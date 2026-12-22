@@ -61,6 +61,11 @@ for /l %%i in (1,1,60) do (
 )
 echo The brain did not answer within a minute. Open the "StarDive brain"
 echo window on the taskbar to see why.
+rem The separate desktop app uses its own sign-in.
+if exist "%HERE%StarDiveDesktop.exe" goto stop
+if defined STARDIVE_DESKTOP_UI goto stop
+echo If you need to sign in to Raixis, run this in Command Prompt and try again.
+echo   "%HERE%brain\python\python.exe" -I -B -m freefall.cli login
 pause
 exit /b 1
 
