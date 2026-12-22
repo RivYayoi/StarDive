@@ -13,7 +13,7 @@ pub const TOKEN_ENV: &str = "FREEFALL_OWNER_TOKEN";
 /// a brain at this address.
 pub const BRAIN_ENV: &str = "FREEFALL_OWNER_BRAIN";
 
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use tungstenite::Message;
@@ -72,13 +72,31 @@ pub enum Listener {
     StarDive,
     /// Any other program (another app holding the port).
     Other,
+    /// Nobody answers, and nobody may listen there either. Windows keeps
+    /// blocks of ports like this for Hyper-V, WSL and Docker.
+    Kept,
 }
 
-/// Probe `addr`: the connect within `timeout`, then the handshake and the
-/// close within `timeout` more, however much the program there sends.
+// Bound only TCP establishment. The WebSocket handshake still gets its own timeout.
+const CONNECT_WAIT: Duration = Duration::from_millis(300);
+
 pub fn listener(addr: SocketAddr, timeout: Duration) -> Listener {
-    let Ok(stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return Listener::Nothing;
+    probe(addr, timeout, |wait| TcpStream::connect_timeout(&addr, wait))
+}
+
+fn probe(
+    addr: SocketAddr,
+    timeout: Duration,
+    connect: impl FnOnce(Duration) -> std::io::Result<TcpStream>,
+) -> Listener {
+    let Ok(stream) = connect(timeout.min(CONNECT_WAIT)) else {
+        // A reserved Windows port can refuse both connect and bind. Only test
+        // loopback addresses, and release the socket before starting the brain.
+        return if addr.ip().is_loopback() && TcpListener::bind(addr).is_err() {
+            Listener::Kept
+        } else {
+            Listener::Nothing
+        };
     };
     let deadline = Instant::now() + timeout;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -104,7 +122,7 @@ pub fn listener(addr: SocketAddr, timeout: Duration) -> Listener {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Place {
     /// Start our brain here. `moved`: the asked port was held by another
-    /// program, and this note says so.
+    /// program or reserved by the system, and this note says so.
     Start { addr: SocketAddr, moved: Option<String> },
     /// A StarDive brain someone else runs answers at the asked address: use
     /// it, unverified.
@@ -116,7 +134,8 @@ pub const MORE_PORTS: u16 = 10;
 
 /// Pick the place for `asked` with `probe` (`listener` outside tests).
 pub fn place(asked: SocketAddr, probe: &dyn Fn(SocketAddr) -> Listener) -> Result<Place, String> {
-    match probe(asked) {
+    let state = probe(asked);
+    let reason = match state {
         Listener::Nothing => {
             return Ok(Place::Start {
                 addr: asked,
@@ -124,33 +143,40 @@ pub fn place(asked: SocketAddr, probe: &dyn Fn(SocketAddr) -> Listener) -> Resul
             });
         }
         Listener::StarDive => return Ok(Place::Use(asked)),
-        Listener::Other => {}
-    }
-    let last = asked.port().saturating_add(MORE_PORTS);
-    for port in asked.port().saturating_add(1)..=last {
-        let addr = SocketAddr::new(asked.ip(), port);
-        if probe(addr) == Listener::Nothing {
-            let moved = format!(
-                "Port {} is used by another program (not a StarDive brain), so StarDive's brain listens on {port} this time.",
-                asked.port()
-            );
-            return Ok(Place::Start {
-                addr,
-                moved: Some(moved),
-            });
+        Listener::Other => "is used by another program (not a StarDive brain)",
+        Listener::Kept => "cannot be used on this computer right now",
+    };
+    let moved = |addr: SocketAddr| Place::Start {
+        addr,
+        moved: Some(format!(
+            "Port {} {reason}, so StarDive's brain listens on {} this time.",
+            asked.port(),
+            addr.port()
+        )),
+    };
+    // Adjacent ports are usually in the same reserved block. Only walk the
+    // usual alternatives when another program actually answered the probe.
+    if state == Listener::Other {
+        for offset in 1..=MORE_PORTS {
+            let Some(port) = asked.port().checked_add(offset) else {
+                break;
+            };
+            let mut addr = asked;
+            addr.set_port(port);
+            if probe(addr) == Listener::Nothing {
+                return Ok(moved(addr));
+            }
         }
     }
-    let p = asked.port();
-    let which = if cfg!(windows) {
-        format!("netstat -ano | findstr :{p}")
-    } else {
-        format!("ss -ltnp | grep :{p}")
-    };
-    Err(format!(
-        "Port {p} is used by another program (not a StarDive brain), and so are ports {} to {last}. \
-         Close the program using port {p} (see which one with: {which}), then start StarDive again.",
-        p.saturating_add(1)
-    ))
+    if !asked.ip().is_loopback() {
+        return Err("A local brain needs a loopback address.".into());
+    }
+    let mut address = asked;
+    address.set_port(0);
+    let socket = TcpListener::bind(address).and_then(|s| s.local_addr());
+    socket
+        .map(moved)
+        .map_err(|e| format!("No port for StarDive's brain: {e}"))
 }
 
 /// The brain URL for `addr`.
@@ -333,20 +359,62 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        let full = |_: SocketAddr| Listener::Other;
-        let err = place(addr(8765), &full).unwrap_err();
-        assert!(err.contains("8766 to 8775"), "{err}");
         assert_eq!(url(addr(8767)), "ws://127.0.0.1:8767/v1/session");
     }
 
     #[test]
-    fn the_probe_tells_a_freefall_brain_from_another_program_and_an_empty_port() {
+    fn a_reserved_port_skips_the_block_and_any_fallback_stays_local() {
+        for (port, state, tries) in [
+            (8765, Listener::Kept, 1),
+            (8765, Listener::Other, 11),
+            (65535, Listener::Other, 1),
+        ] {
+            let probes = std::cell::Cell::new(0);
+            let result = place(addr(port), &|_| {
+                probes.set(probes.get() + 1);
+                state
+            })
+            .unwrap();
+            let Place::Start {
+                addr: new,
+                moved: Some(note),
+            } = result
+            else {
+                panic!("expected a fresh local port")
+            };
+            assert_eq!(probes.get(), tries);
+            assert_eq!(new.ip(), addr(port).ip());
+            assert_ne!(new.port(), 0);
+            assert!(note.contains(&port.to_string()) && note.contains(&new.port().to_string()));
+        }
+    }
+
+    #[test]
+    fn an_unbindable_port_is_not_free_and_only_connect_has_a_short_budget() {
+        // Use our own listener to simulate a failed bind without changing
+        // any OS port reservations. Do not connect to a third party.
+        let held = TcpListener::bind(addr(0)).unwrap();
+        let target = held.local_addr().unwrap();
+        for (limit, expected) in [(75, 75), (300, 300), (1000, 300)] {
+            let result = probe(target, Duration::from_millis(limit), |seen| {
+                assert_eq!(seen, Duration::from_millis(expected));
+                Err(std::io::ErrorKind::ConnectionRefused.into())
+            });
+            assert_eq!(result, Listener::Kept);
+        }
+    }
+
+    #[test]
+    fn the_probe_tells_a_freefall_brain_from_another_program() {
         use std::io::{Read, Write};
-        use std::net::TcpListener;
 
         let wait = Duration::from_secs(2);
-        let empty = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        assert_eq!(listener(empty, wait), Listener::Nothing);
+        // Port zero asks the kernel for a free local port. The injected
+        // refusal does not race another test binding a just-released port.
+        assert_eq!(
+            probe(addr(0), wait, |_| Err(std::io::ErrorKind::ConnectionRefused.into())),
+            Listener::Nothing
+        );
 
         // A program that answers HTTP but is no WebSocket brain.
         let other = TcpListener::bind("127.0.0.1:0").unwrap();
