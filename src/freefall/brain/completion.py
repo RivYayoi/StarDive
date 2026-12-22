@@ -33,6 +33,13 @@ def navigation_target(task: str) -> str | None:
     return name or None
 
 
+def result_only_navigation(task: str) -> bool:
+    """Only plain open/enter requests allow a native equivalent gesture."""
+    return navigation_target(task) is not None and bool(
+        re.match(r"(?:请|帮我)?(?:打开|进入|open\s+)", task.strip(), re.I)
+    )
+
+
 def _listing(table: ElementTable) -> tuple[list[dict], str]:
     elements = list(table.elements.values())
     # macOS reports the permanent window-sharing titlebar control in

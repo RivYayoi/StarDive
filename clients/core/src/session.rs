@@ -572,6 +572,10 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
+        if c.open_folder.is_some() {
+            // This platform cannot revalidate a macOS directory row.
+            return Err("stale_target".into());
+        }
         if c.after_click.is_some() {
             // This backend cannot prove which AX field received the click.
             return Err("focus_unverified".into());

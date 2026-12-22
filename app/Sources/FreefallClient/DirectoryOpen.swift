@@ -10,6 +10,20 @@ extension Executor {
         let stillMatches: () -> Bool
         let select: () -> Bool
         let readyForKeys: () -> Bool
+        var listFocused: () -> Bool = { false }
+        var isDirectoryTarget = false
+    }
+
+    static func isFolderGesture(_ command: Command) -> Bool {
+        switch command {
+        case .double, .click(_, _, .left, 2): return true
+        default: return false
+        }
+    }
+
+    static func openAction(_ url: URL, name: String, actions: [String]) -> String? {
+        guard url.isFileURL, url.hasDirectoryPath, url.lastPathComponent == name else { return nil }
+        return actions.first { $0 == "AXOpenFinderItem" || $0 == "AXOpen" }
     }
 
     static func isFileRow(_ url: URL, actions: [String]) -> Bool {
@@ -18,7 +32,8 @@ extension Executor {
 
     // Only the exact list item can supply the action. Never open its URL
     // ourselves or search a different window by filename.
-    static func fileRowHit(pid: pid_t, point: CGPoint, expected: AXNode? = nil) -> FileRowHit? {
+    static func fileRowHit(pid: pid_t, point: CGPoint, expected: AXNode? = nil,
+                           folderName: String? = nil) -> FileRowHit? {
         let app = AXNode.application(pid: pid)
         AXUIElementSetMessagingTimeout(app.element, 0.15)
         guard let hit = app.element(at: point), hit.pid == pid, hit.role == kAXTextFieldRole,
@@ -34,11 +49,21 @@ extension Executor {
             guard let rows = list.attr(kAXSelectedRowsAttribute) as? [AXUIElement], rows.count == 1 else { return false }
             return CFEqual(rows[0], row.element)
         }
+        func listFocused() -> Bool {
+            guard let front = app.node(kAXFocusedWindowAttribute), CFEqual(front.element, window.element),
+                  let focus = app.focused, focus.pid == pid else { return false }
+            return CFEqual(focus.element, list.element) || CFEqual(focus.element, row.element)
+        }
+        let action = folderName.flatMap { openAction(url, name: $0, actions: hit.actions) }
+        if folderName != nil && action == nil { return nil }
         return FileRowHit(pid: pid, frame: frame, enabled: hit.enabled, stillMatches: {
             guard let current = app.element(at: point), CFEqual(current.element, hit.element),
                   current.pid == pid, current.enabled, current.frame?.contains(point) == true,
                   let currentWindow = current.node(kAXWindowAttribute), CFEqual(currentWindow.element, window.element),
                   current.attr(kAXURLAttribute) as? URL == url else { return false }
+            if let folderName, let action {
+                return current.value == folderName && current.actions.contains(action)
+            }
             return true
         }, select: {
             if selectedAlone() { return true }
@@ -46,13 +71,70 @@ extension Executor {
             list.set(kAXSelectedRowsAttribute, [row.element] as CFArray)
             return selectedAlone()
         }, readyForKeys: {
-            // Read the shared application's own focus, never the system-wide
-            // foreground app. An inline filename editor must not receive keys.
-            guard let front = app.node(kAXFocusedWindowAttribute), CFEqual(front.element, window.element),
-                  let focus = app.focused, focus.pid == pid,
-                  CFEqual(focus.element, list.element) || CFEqual(focus.element, row.element) else { return false }
-            return selectedAlone()
-        })
+            listFocused() && selectedAlone()
+        }, listFocused: listFocused, isDirectoryTarget: action != nil)
+    }
+
+    // The caller has explicitly requested a result, not a physical gesture.
+    // Once selected, never switch channels or leave a shortcut proof behind.
+    func openFolder(_ hit: FileRowHit, at point: CGPoint, target: ProcessIdentity,
+                    menu: () -> FolderMenu) -> ExecOutcome {
+        func matches() -> Bool {
+            !cancelled && hit.pid == target.pid && hit.enabled && hit.frame.contains(point)
+                && boundTarget() == target && targetAlive(target) && hit.stillMatches() && !cancelled
+        }
+        func refuse(_ error: String, _ reason: String, via: String = "none") -> ExecOutcome {
+            ExecOutcome(ok: false, error: error, via: via, observed: ["ax_result": reason], cursor: point)
+        }
+        guard hit.isDirectoryTarget, matches() else { return refuse("stale_target", "invalid_element") }
+        guard hit.listFocused(), !cancelled else { return refuse("selection_unverified", "list_not_focused") }
+        guard hit.select() else { return refuse("selection_unverified", "selection_unverified", via: "ax-value") }
+        guard matches() else { return refuse("stale_target", "row_changed", via: "ax-value") }
+        guard hit.readyForKeys(), boundTarget() == target, targetAlive(target), !cancelled else {
+            return refuse("selection_unverified", "selection_changed", via: "ax-value")
+        }
+        let perform: () -> AXError
+        switch menu() {
+        case .unavailable(let reason):
+            return refuse("selection_unverified", reason, via: "ax-value")
+        case .available(let recheck, let press):
+            guard recheck() else { return refuse("selection_unverified", "menu_changed", via: "ax-value") }
+            perform = press
+        }
+        // Never press a menu item for a selection that changed during discovery.
+        guard matches(), hit.readyForKeys(), held.isEmpty, !cancelled else {
+            return refuse("selection_unverified", "selection_changed", via: "ax-value")
+        }
+        let front = frontmostPID() == target.pid
+        let time = clock.now()
+        guard !cancelled else { return refuse("stale_target", "row_changed", via: "ax-value") }
+        let result = perform()
+        let label: String
+        switch result {
+        case .success: label = "success"
+        case .cannotComplete: label = "cannot_complete"
+        case .actionUnsupported: label = "unsupported"
+        case .invalidUIElement: label = "invalid_element"
+        case .apiDisabled: label = "api_disabled"
+        case .failure: label = "failure"
+        case .illegalArgument: label = "illegal_argument"
+        case .invalidUIElementObserver: label = "invalid_observer"
+        case .attributeUnsupported: label = "attribute_unsupported"
+        case .notificationUnsupported: label = "notification_unsupported"
+        case .notImplemented: label = "not_implemented"
+        case .notificationAlreadyRegistered: label = "notification_already_registered"
+        case .notificationNotRegistered: label = "notification_not_registered"
+        case .noValue: label = "no_value"
+        case .parameterizedAttributeUnsupported: label = "parameterized_attribute_unsupported"
+        case .notEnoughPrecision: label = "not_enough_precision"
+        @unknown default: label = "other"
+        }
+        let observation = ["front": front ? "1" : "0", "ax_result": label,
+                           "ax_code": String(result.rawValue), "ax_action": "AXPressMenu"]
+        // Even an AX success needs fresh evidence in the original window.
+        return ExecOutcome(ok: result == .success, error: result == .success ? nil : "press_unverified",
+                           via: "ax-press", postedAt: time, observed: observation,
+                           cursor: point)
     }
 
     struct FileRowSelection {

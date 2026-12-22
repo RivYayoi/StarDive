@@ -290,7 +290,8 @@ public final class Executor {
     var injected = InjectedInput.shared
 
     public func execute(_ cmd: Command, mapping: Mapping?, directPixels: Bool = false,
-                        commandID: String? = nil, afterClick: String? = nil) -> ExecOutcome {
+                        commandID: String? = nil, afterClick: String? = nil,
+                        folder: ElementEntry<AXNode>? = nil) -> ExecOutcome {
         cancelled = false
         let directory = takeFileRowSelection()
         let binding = stateLock.withLock {
@@ -323,6 +324,10 @@ public final class Executor {
             if case .type = cmd, shortcutModifierHeld {
                 return ExecOutcome(ok: false, error: Self.modifiedTypeRefused, via: "none")
             }
+        }
+        if folder != nil && !(mode == .background && preferAX && held.isEmpty && !directPixels &&
+            commandID == nil && afterClick == nil && targetApp != nil && linkedDisplay == nil && Self.isFolderGesture(cmd)) {
+            return ExecOutcome(ok: false, error: "stale_target", via: "none")
         }
         if let afterClick {
             guard case .type(let text) = cmd, mode == .background, preferAX, held.isEmpty,
@@ -431,7 +436,8 @@ public final class Executor {
             return ExecOutcome(ok: true, via: via, postedAt: t, observed: observed, planned: planned, cursor: cursor)
         case .background:
             return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection,
-                              directPixels: directPixels && cursor != nil, commandID: commandID, directory: directory)
+                              directPixels: directPixels && cursor != nil, commandID: commandID, directory: directory,
+                              folder: folder)
         }
     }
 
@@ -504,7 +510,8 @@ public final class Executor {
     }
 
     func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
-                    directPixels: Bool, commandID: String? = nil, directory: FileRowSelection? = nil) -> ExecOutcome {
+                    directPixels: Bool, commandID: String? = nil, directory: FileRowSelection? = nil,
+                    folder: ElementEntry<AXNode>? = nil) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
         switch cmd {
@@ -562,6 +569,14 @@ public final class Executor {
         }
         if let selection, case .type(let text) = cmd {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
+        }
+        if let folder {
+            guard let capture, let cursor, folder.snapshot.pid == pid,
+                  let name = folder.info.value, !name.isEmpty, folder.ref.value == name,
+                  ElementCheck.changed(folder.snapshot, ElementReader.snapshot(folder.ref)) == nil,
+                  let hit = Self.fileRowHit(pid: pid, point: cursor, expected: folder.ref, folderName: name)
+            else { return fail("stale_target") }
+            return openFolder(hit, at: cursor, target: capture) { FolderMenu.lookup(pid) }
         }
         lazy var app = AXNode.application(pid: pid)
         var textTarget: ClickedField?
