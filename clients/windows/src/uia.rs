@@ -152,8 +152,12 @@ pub struct UiaElement {
     pub children: Vec<UiaElement>,
 }
 
+fn non_blank(s: &str) -> Option<&str> {
+    (!s.trim().is_empty()).then_some(s)
+}
+
 fn non_empty(s: &str) -> Option<String> {
-    (!s.trim().is_empty()).then(|| s.to_string())
+    non_blank(s).map(str::to_owned)
 }
 
 /// `start_time` answers the start time of a pid (GetProcessTimes), so each
@@ -200,43 +204,45 @@ pub fn frame_rect(screen: [f64; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 
 
 /// The live element the session picked from the table: walked with the same
 /// rules as the table (other processes and password subtrees skipped), same
-/// role and names, rect within a pixel. None when it is gone.
+/// role and names, rect within a pixel. None if gone or matched by different handles.
 pub fn locate<'a>(
     roots: &'a [UiaElement],
     el: &AxElement,
     start_time: &dyn Fn(u32) -> Option<u64>,
     target: TargetBinding,
 ) -> Option<&'a UiaElement> {
+    // The cache is in tree order, not the numbered table's reading order.
+    // Look past the table cap. Row IDs may be missing or reused, but each
+    // handle identifies one element within this read of the UIA tree.
     fn walk<'a>(
         e: &'a UiaElement,
         el: &AxElement,
         start_time: &dyn Fn(u32) -> Option<u64>,
         target: TargetBinding,
-    ) -> Option<&'a UiaElement> {
-        if e.is_password || start_time(e.process_id) != Some(target.start_time) || e.process_id != target.pid {
-            return None;
+        first: &mut Option<&'a UiaElement>,
+    ) -> bool {
+        if e.is_password || e.process_id != target.pid || start_time(e.process_id) != Some(target.start_time) {
+            return false;
         }
-        let n = to_ax(
-            &UiaElement {
-                children: Vec::new(),
-                ..e.clone()
-            },
-            start_time,
-        );
-        let close = |a: i64, b: i64| (a - b).abs() <= 1;
-        if n.role == el.role
-            && (n.title.as_ref(), n.label.as_ref(), n.id.as_ref())
-                == (el.title.as_ref(), el.label.as_ref(), el.id.as_ref())
-            && close(n.rect[0], el.x)
-            && close(n.rect[1], el.y)
-            && close(n.rect[2], el.w)
-            && close(n.rect[3], el.h)
+        let kind = role(e.control_type);
+        if kind == el.role
+            && e.rect
+                .iter()
+                .zip([el.x, el.y, el.w, el.h])
+                .all(|(a, b)| a.abs_diff(b) <= 1)
+            && (non_blank(&e.name), non_blank(&e.help_text), non_blank(&e.automation_id))
+                == (el.title.as_deref(), el.label.as_deref(), el.id.as_deref())
+            && first.get_or_insert(e).handle != e.handle
         {
-            return Some(e);
+            return true;
         }
-        e.children.iter().find_map(|c| walk(c, el, start_time, target))
+        e.children.iter().any(|c| walk(c, el, start_time, target, first))
     }
-    roots.iter().find_map(|r| walk(r, el, start_time, target))
+    let mut first = None;
+    if roots.iter().any(|r| walk(r, el, start_time, target, &mut first)) {
+        return None;
+    }
+    first
 }
 
 /// What the backend does through UI Automation for one action.
@@ -317,6 +323,47 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
 mod tests {
     use super::*;
     use freefall_client_core::privacy::element_table;
+
+    #[test]
+    fn locate_requires_a_unique_cached_handle_at_the_one_pixel_boundary() {
+        let (window, me) = fixture();
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let row = |id: &str, handle, x| {
+            let mut button = window.children[2].clone();
+            button.handle = handle;
+            button.rect[0] = x;
+            UiaElement {
+                control_type: control::LIST_ITEM,
+                process_id: me.pid,
+                automation_id: id.into(),
+                rect: [0, 100, 2000, 50],
+                children: vec![button],
+                ..Default::default()
+            }
+        };
+        let original = row("A", 2, 10);
+        let (table, _) = element_table(&[to_ax(&original, &start)], me, [400, 300]);
+        assert_eq!(table.len(), 1);
+        let pick = |roots: &[UiaElement]| locate(roots, &table[0], &start, me).map(|e| e.handle);
+        for (first_id, other_id) in [("A", "B"), ("A", ""), ("A", "A"), ("", "")] {
+            let first = row(first_id, 2, 10);
+            let other = row(other_id, 9, 11);
+            assert_eq!(pick(&[other.clone(), first.clone()]), None);
+            assert_eq!(pick(&[first, other]), None);
+        }
+        let mut other = row("A", 9, 11);
+        other.children[0].is_enabled = false;
+        assert_eq!(pick(&[other, original.clone()]), None);
+        let mut foreign = row("B", 9, 10);
+        foreign.process_id = 11;
+        assert_eq!(pick(&[foreign, original.clone()]), Some(2));
+        assert_eq!(pick(&[row("B", 9, 12), original.clone()]), Some(2));
+        assert_eq!(pick(&[row("A", 2, 11)]), Some(2));
+        let mut hidden = row("B", 9, 10);
+        hidden.is_password = true;
+        assert_eq!(pick(&[hidden, original.clone()]), Some(2));
+        assert_eq!(pick(&[original.clone(), original]), Some(2));
+    }
 
     #[test]
     fn a_document_is_not_a_text_field() {

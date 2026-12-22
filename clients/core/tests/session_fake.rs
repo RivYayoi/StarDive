@@ -401,6 +401,130 @@ fn background_refuses_focus_stealing_element_lines_and_says_why() {
     assert!(acted.iter().all(|(_, a)| *a != AxAction::Focus));
 }
 
+fn item_row(id: Option<&str>) -> AxNode {
+    let mut remove = button("Remove", [450, 120, 100, 26], true);
+    remove.id = Some("remove".into());
+    AxNode {
+        role: "row".into(),
+        owner: Some(APP),
+        enabled: true,
+        title: Some("Item".into()),
+        id: id.map(str::to_owned),
+        rect: [20, 100, 550, 60],
+        children: vec![remove],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn numbered_button_rechecks_its_enclosing_row() {
+    for (before, after, child_id, stale) in [
+        (Some("A"), Some("B"), "remove", true),
+        (Some("A"), None, "remove", true),
+        (Some("A"), Some("A"), "remove", false),
+        (Some("A"), Some("A"), "other", true),
+        (None, Some("B"), "remove", false),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        h.tree.borrow_mut().push(item_row(before));
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(table["elements"][0]["id"], json!(before));
+        assert_eq!(table["elements"][1]["title"], "Remove");
+
+        let mut row = item_row(after);
+        row.children[0].id = Some(child_id.into());
+        h.tree.borrow_mut()[0] = row;
+        let result = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id":"c1", "line":"press #2", "frame_seq":1, "mode":"background", "element":{"table":"t1","n":2}}]),
+        );
+        assert_eq!(h.ax_reads.borrow().len(), 2);
+        if stale {
+            assert_eq!(result[0]["error"], "stale_target", "{before:?} -> {after:?}");
+            assert!(h.acted.borrow().is_empty());
+        } else {
+            assert_eq!(result[0]["observed"]["via"], "ax-press");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn nested_button_uses_the_nearest_row_with_an_id() {
+    for (inner_id, stale) in [(Some("child"), false), (None, true), (Some(""), true)] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        let mut outer = item_row(Some("A"));
+        outer.rect = [10, 80, 580, 100];
+        outer.children = vec![item_row(inner_id)];
+        h.tree.borrow_mut().push(outer);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(table["elements"][2]["title"], "Remove");
+
+        h.tree.borrow_mut()[0].id = Some("B".into());
+        let result = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id":"c1", "line":"press #3", "frame_seq":1, "mode":"background", "element":{"table":"t1","n":3}}]),
+        );
+        assert_eq!(h.ax_reads.borrow().len(), 2);
+        if stale {
+            assert_eq!(result[0]["error"], "stale_target", "inner ID {inner_id:?}");
+            assert!(h.acted.borrow().is_empty());
+        } else {
+            assert_eq!(result[0]["observed"]["via"], "ax-press");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_private_row_id_never_crosses_the_wire() {
+    let mut row = item_row(Some("offscreen-row"));
+    row.rect[2] = 4000;
+    let (elements, _) = freefall_client_core::privacy::element_table(&[row], APP, [640, 400]);
+    assert_eq!(elements.len(), 1);
+    let button = &elements[0];
+    assert!(button.local_row.is_some());
+    assert!(!format!("{button:?}").contains("offscreen-row"));
+    let mut wire = json!(button);
+    assert!(wire.get("local_row").is_none());
+    wire["local_row"] = json!("foreign-row");
+    let decoded: AxElement = serde_json::from_value(wire).unwrap();
+    assert!(decoded.local_row.is_none());
+}
+
+#[test]
+fn changing_only_a_local_row_id_issues_a_fresh_table() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let mut row = item_row(Some("local-row-A"));
+    // Only the button is in frame. Its row's centre is outside the capture.
+    row.rect = [20, 100, 4000, 60];
+    h.tree.borrow_mut().push(row);
+    let mut capture = || {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements")
+    };
+    let first = capture();
+    assert_eq!(first["elements"].as_array().unwrap().len(), 1);
+    assert_eq!(first["elements"][0]["title"], "Remove");
+    assert!(!first.to_string().contains("local-row-A"));
+    assert_eq!(capture()["unchanged"], true);
+    h.tree.borrow_mut()[0].id = Some("B".into());
+    let next = capture();
+    assert_ne!(first["table"], next["table"]);
+    assert_eq!(first["elements"], next["elements"]);
+    assert_eq!(capture()["unchanged"], true);
+}
+
 #[test]
 fn typing_requires_a_fresh_table_after_a_field_value_changes() {
     let (mut c, mut brain, h) = session(Mode::Background, true);

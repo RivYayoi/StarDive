@@ -796,6 +796,8 @@ impl<T: Transport> Client<T> {
             return Err("stale_target".into());
         }
         let action = match line {
+            // A recycled control can have the same name and bounds in a different row.
+            _ if el.local_row.is_some() && el.local_row != current.local_row => return Err("stale_target".into()),
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
             Line::TypeElement { text, .. } => AxAction::Insert(text.clone()),
