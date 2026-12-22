@@ -128,7 +128,9 @@ class FakeGitHub:
         self.root = Path(root)
         self.requests: list[tuple[str, str, dict, int]] = []
         self.redirects: dict[str, str] = {}  # file name -> Location
+        self.close_after: set[str] = set()  # files the client may reject on Content-Length alone
         self.delay = 0.0
+        self._stopping = threading.Event()
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -140,8 +142,10 @@ class FakeGitHub:
             def do_GET(self):
                 n = int(self.headers.get("Content-Length") or 0)
                 outer.requests.append(("GET", self.path, dict(self.headers.items()), n))
-                if outer.delay:
-                    time.sleep(outer.delay)
+                if outer.delay and outer._stopping.wait(outer.delay):
+                    # The timeout test already gave up. Do not write or read another request.
+                    self.close_connection = True
+                    return
                 path = urlsplit(self.path).path
                 if path == f"/api/repos/{REPO}/releases":
                     f = outer.root / "releases.json"
@@ -157,6 +161,8 @@ class FakeGitHub:
                         return
                     f = outer.root / tag / name
                     if "/" not in name and ".." not in tag and f.is_file():
+                        if name in outer.close_after:
+                            self.close_connection = True
                         return self._send(f.read_bytes(), "application/octet-stream")
                 self._send(b"not found", "text/plain", 404)
 
@@ -178,6 +184,7 @@ class FakeGitHub:
         return self
 
     def __exit__(self, *exc):
+        self._stopping.set()
         self.server.shutdown()
         self.server.server_close()
 
