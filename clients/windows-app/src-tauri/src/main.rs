@@ -30,6 +30,19 @@ fn context_scope(req: &Value) -> Value {
 static MOTION: AtomicU64 = AtomicU64::new(0);
 static ASR_INSTALL: Mutex<()> = Mutex::new(());
 
+// Compiled with the shell. A webview or a runtime environment cannot select the edition.
+#[tauri::command]
+fn official_build() -> bool {
+    option_env!("STARDIVE_EDITION").is_some_and(|v| v.trim().eq_ignore_ascii_case("official"))
+}
+
+fn key_operation(op: &str) -> bool {
+    matches!(
+        op.split_once('_'),
+        Some(("ark" | "deepseek", "status" | "save" | "verify" | "remove"))
+    )
+}
+
 // Samples stay in this process. Never substitute a projection edge for a
 // cursor outside the shared region, or expose positions in model requests.
 fn local_cursor(app: &AppHandle, region: &Value) -> Option<[i32; 2]> {
@@ -192,6 +205,9 @@ fn launch(root: &std::path::Path, use_boot: bool) -> Result<Command, String> {
             cmd.env_remove(key);
         }
     }
+    if official_build() {
+        cmd.env("STARDIVE_EDITION", "official");
+    }
     let mut args = vec!["-I", "-B", "-X", "utf8", "-u"];
     if use_boot && root.join("brain/boot.py").is_file() {
         args.push("brain/boot.py");
@@ -221,6 +237,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     }
     let operation = req["op"].clone();
     let op = operation.as_str().ok_or("缺少操作")?;
+    let key_op = key_operation(op);
     let _download = if op == "asr_model" && req["action"] == "install" {
         Some(ASR_INSTALL.try_lock().map_err(|_| "已有模型正在下载")?)
     } else {
@@ -245,13 +262,15 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             | "version_info"
             | "update_check"
             | "update_apply"
-    ) {
+    ) && (!key_op || official_build())
+    {
         return Err("未知操作".into());
     }
     // An automatic account lookup must not occupy the island's task/stop pipe.
     let memory_op = matches!(op, "memory" | "notes");
     let read_memory = (memory_op || op == "speaker") && req["action"] == "read";
     let job = !read_memory
+        && !(key_op && op.ends_with("_status"))
         && !(op == "voice_profile" && req["action"] == "status")
         && !matches!(
             op,
@@ -279,7 +298,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     let context = app.state::<Context>();
     let task = matches!(op, "task" | "live");
     let scope = context_scope(&req);
-    if task || (memory_op && !read_memory) || matches!(op, "login" | "logout") {
+    if task || (memory_op && !read_memory) || (key_op && job) || matches!(op, "login" | "logout") {
         let mut cache = context.0.lock().map_err(|_| "记忆状态异常")?;
         if task && let Some((previous_scope, state)) = cache.as_ref() {
             if previous_scope == &scope {
@@ -448,6 +467,7 @@ async fn live_pcm(app: AppHandle, window: WebviewWindow, stream: String, pcm: St
 #[tauri::command]
 async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Value, String> {
     if window.label() == "ink"
+        || (req["op"].as_str().is_some_and(key_operation) && window.label() != "main")
         || (req["op"] == "live" && (window.label() != "island" || !window.is_visible().unwrap_or(false)))
         || (req["op"] == "task"
             && (window.label() != "island"
@@ -503,6 +523,7 @@ fn main() {
             painted,
             ink_trace,
             confirmation_default,
+            official_build,
             live_pcm,
             voice_played
         ])

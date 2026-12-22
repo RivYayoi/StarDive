@@ -614,6 +614,11 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
     strip_install_paths(brain / "python")
 
     prune(brain / "python")
+    with (app / "Contents" / "Info.plist").open("rb") as plist:
+        if plistlib.load(plist).get("StarDiveEdition") != (os.environ.get("STARDIVE_EDITION") or "opensource"):
+            raise SystemExit("error: StarDive.app edition does not match the requested DMG edition")
+    package = brain / "python" / "lib" / f"python{PY_MINOR}" / "site-packages" / "freefall"
+    subprocess.run([py, "-I", "-B", root / "scripts" / "stage_edition.py", package], check=True)
     # Byte-compile once at build time. unchecked-hash: the cache stays valid
     # wherever the app is copied, and the brain runs with -B so it never
     # writes inside the signed bundle. -s/-p: the .pyc files record paths

@@ -13,8 +13,8 @@ import Testing
     var selection = ""
 
     func menuForSelection() throws -> NSMenu {
-        // Each host is a new SwiftUI render. Build its binding from the current
-        // selection instead of reusing the first host's cached initial value.
+        // The test rebuilds a new host after the click. A Binding created
+        // outside both hosts can retain its initial value during rendering.
         let binding = Binding(get: { selection }, set: { selection = $0 })
         let picker = Picker("应用", selection: binding) {
             Text(prompt).tag("")

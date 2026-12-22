@@ -33,6 +33,7 @@ from ..open_links import SCHEME
 from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
 from ..commands import PIXELS
+from .. import raixis_auth
 from ..config import RAIXIS_REALTIME, REALTIME_SPECS, is_ark_live_spec, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
@@ -1710,7 +1711,6 @@ class Session:
 
     def require_key(self, spec):
         """Raise MissingKey when `spec` needs an API key or Raixis sign-in that is not available."""
-        from .. import raixis_auth
         from ..cli import _is_raixis_spec, _key_vendor
 
         if _is_raixis_spec(spec):
@@ -2624,6 +2624,12 @@ class Session:
         if provider is not None and not isinstance(provider, str):
             raise ValueError("invalid live provider")
         spec = provider or cfg.live_provider
+        if not spec or (
+            raixis_auth.is_official_build() and spec != RAIXIS_REALTIME and not raixis_auth.is_raixis_provider(spec)
+        ):
+            error = raixis_auth.RAIXIS_ONLY_ERROR if spec else "Choose a live provider before starting live voice."
+            await self.emit("live.state", on=False, provider=redact(spec[:256]), error=error)
+            raise LiveStartError(error)
         # The app that started the brain sends the user's Live choice; any
         # other client picks only what the brain's config allows (#957/#958).
         if provider and not self.owner:
@@ -2683,8 +2689,6 @@ class Session:
                 if cand_vendor in ("ark", "raixis"):
                     verified = False
                     if cand_vendor == "raixis" and is_ark_live_spec(candidate) and candidate == self.cfg.provider:
-                        from .. import raixis_auth
-
                         if not await asyncio.to_thread(raixis_auth.is_logged_in):
                             raise ProviderError(
                                 "尚未登录锐识账号，请先执行 stardive login 登录后再使用连续语音。",
@@ -2746,7 +2750,7 @@ class Session:
                 if candidate in REALTIME_SPECS and self.owner and "seed.jev" in self.capabilities:
                     from ..decide.jev import JevDecider, RaixisJevDecider
 
-                    if os.environ.get("FREEFALL_JEV_GATEWAY") == "raixis":
+                    if raixis_auth.is_official_build() or os.environ.get("FREEFALL_JEV_GATEWAY") == "raixis":
                         grounder = decider = RaixisJevDecider()
                     elif key := os.environ.get("TYPESAFE_API_KEY"):
                         grounder = decider = JevDecider(api_key=key)
@@ -3091,6 +3095,10 @@ class Session:
             await self.stop(False)
 
     async def call(self, op, **args):
+        # A source MCP process can connect to an official app. Enforce the receiving
+        # service's edition before starting capture or accepting a model override.
+        if op != "status" and raixis_auth.is_official_build():
+            await asyncio.to_thread(raixis_auth.require_official_operation, args.get("provider"), args.get("decider"))
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
         capture_op = self.local and op in ("observe", "run_task", "act", "decide")

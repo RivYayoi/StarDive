@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native import apps, dismissible_dialog, focus_bound_app, screens, u
 from freefall.windows_timing import Timeline
 from freefall.config import ARK_SEED, RAIXIS_SEED, DEFAULT_BASE_URLS
-from freefall.raixis_auth import _windows_session_bytes
+from freefall.raixis_auth import _windows_session_bytes, is_official_build
 from freefall.windows_pipe import lines
 
 ROOT = Path(__file__).resolve().parent
@@ -29,11 +29,13 @@ CLIENT = ROOT / "bin/stardive-windows.exe"
 RECIPIENT = "hosted services the brain sends screen, text or audio to: Raixis (planner)"
 ARK_RECIPIENT = "hosted services the brain sends screen, text or audio to: Volcengine Ark (Doubao) (planner)"
 DEEPSEEK_RECIPIENT = "hosted services the brain sends screen, text or audio to: DeepSeek (planner)"
+LOCAL_RECIPIENT = "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer"
 DEEPSEEK_FLASH = "deepseek:deepseek-flash"
 DIRECT = {
     "ark": ("火山方舟北京区", ARK_SEED, "ARK_API_KEY"),
     "deepseek": ("DeepSeek", DEEPSEEK_FLASH, "DEEPSEEK_API_KEY"),
 }
+RECIPIENTS = {"ark": ARK_RECIPIENT, "raixis": RECIPIENT, "deepseek": DEEPSEEK_RECIPIENT, "ollama": LOCAL_RECIPIENT}
 MODES = {"dry-run": "预演", "guide": "指导", "background": "后台操作", "drive": "前台控制"}
 send_lock = threading.Lock()
 
@@ -346,7 +348,34 @@ def key_settings(req):
         raise Failure("无法更新本机加密密钥，请检查 Windows 用户权限。") from None
 
 
+def task_service(provider, req):
+    """Select the disclosed task destination. No key or endpoint comes from the task request."""
+    if provider == "raixis":
+        return RAIXIS_SEED, "星图锐识", "可能消耗锐识积分", {}
+    if is_official_build():
+        raise Failure("官方版仅支持锐识账号接入，请先登录锐识账号。")
+    if provider == "ollama":
+        model = req.get("ollamaModel")
+        if (
+            not isinstance(model, str)
+            or not 1 <= len(model) <= 128
+            or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*(?::[\w.-]+)?", model, re.ASCII)
+            or model.lower().endswith(("-cloud", ":cloud"))
+        ):
+            raise Failure("请填写本机 Ollama 的视觉模型名称，例如 qwen3-vl:4b-instruct。")
+        return f"ollama:{model}", "本机 Ollama", "由本机 Ollama 服务处理", {}
+    if isinstance(provider, str) and provider in DIRECT:
+        label, spec, key_env = DIRECT[provider]
+        key = saved_key(provider)
+        if not key:
+            raise Failure(f"请先在「模型与语音」保存 {label} API Key。")
+        return spec, label, f"由{label}账号计费", {key_env: check_key_format(key)}
+    raise Failure("请重新选择模型服务。")
+
+
 def problem(message, provider="raixis"):
+    if provider == "ollama":
+        return "请检查本机 Ollama 服务是否已启动，所选模型是否已安装并支持看图。"
     for notice in (
         "锐识实时语音请求无效",
         "锐识登录已过期，请重新登录",
@@ -502,7 +531,7 @@ def scope(req):
 
 
 def verified(probe, provider="raixis"):
-    expected = {"ark": ARK_RECIPIENT, "raixis": RECIPIENT, "deepseek": DEEPSEEK_RECIPIENT}.get(provider)
+    expected = RECIPIENTS.get(provider)
     return (
         "brain verified: it is the brain this launch started" in probe.splitlines()
         and "connected, no screen sent" in probe
@@ -1111,14 +1140,14 @@ class Task:
             self.live_id = req["stream"]
             self.reply_voice = False
             req = dict(req, provider="raixis", text="Raixis-Live")
-        if req.get("provider", "raixis") != "raixis":
-            raise Failure("StarDive 仅支持锐识账号接入，不再支持自定义 API 或其他第三方模型。请先登录锐识账号。")
+        self.provider = req.get("provider", "raixis")
+        service = task_service(self.provider, req)
         selected = scope(req)
         self.binding = None
         for attempt in range(2):
             start = len(self.trace)
             try:
-                return self.run_once(req, island, selected)
+                return self.run_once(req, island, selected, service)
             except Failure:
                 phases = [phase for _, phase in self.trace[start:]]
                 if self.event_error:
@@ -1145,26 +1174,23 @@ class Task:
                 self.problem_code = None
                 self.needs_input = False
 
-    def run_once(self, req, island, selected):
+    def run_once(self, req, island, selected, service):
         app, description, original_pin = selected
         pin = original_pin.copy()
         mode, text = req["mode"], req["text"].strip()
         if mode == "drive" and req.get("drive") is not True:
             raise Failure("请先在安全设置中开启前台控制。")
-        self.provider = req.get("provider", "raixis")
-        if self.provider != "raixis":
-            raise Failure("StarDive 仅支持锐识账号接入，不再支持自定义 API 或其他第三方模型。请先登录锐识账号。")
-        emit("status", text="正在验证锐识账号")
-        profile = allowed_account()
-        if self.live_id:
-            text = live_route(req["speech"], profile)
-            hosted = text == "Raixis-Realtime"
-            emit("live", stream=self.live_id, kind="route", hosted=hosted)
-            self.record("realtime_gateway" if hosted else "voice_disabled")
+        spec, label, cost, service_keys = service
+        if self.provider == "raixis":
+            emit("status", text="正在验证锐识账号")
+            profile = allowed_account()
+            if self.live_id:
+                text = live_route(req["speech"], profile)
+                hosted = text == "Raixis-Realtime"
+                emit("live", stream=self.live_id, kind="route", hosted=hosted)
+                self.record("realtime_gateway" if hosted else "voice_disabled")
         self.scope_note = f"{description}\n本次指令：{text[:150]}{'…' if len(text) > 150 else ''}"
         args = task_args(mode, app, text, island=island)
-        spec, label, cost = RAIXIS_SEED, "星图锐识", "可能消耗锐识积分"
-        service_keys = {}
         self.record(self.provider)
         if self.live_id:
             self.record("live_connect")
@@ -1206,6 +1232,8 @@ class Task:
             STARDIVE_PACE=str([0, 1, 2][int(req["pace"])]),
             STARDIVE_POINTER_TOLERANCE=req["tolerance"],
         )
+        if self.provider == "ollama":
+            env["FREEFALL_OLLAMA_BASE_URL"] = DEFAULT_BASE_URLS["ollama"]
         if self.live_id and self.provider == "raixis":
             speaker = req.get("speaker", "session")
             if speaker not in ("off", "session", "saved"):
@@ -1442,7 +1470,9 @@ def run(req, extra=b""):
         "deepseek_remove",
         "deepseek_verify",
     ):
-        raise Failure("StarDive 仅支持锐识账号登录，不支持自定义 API 密钥。")
+        if is_official_build() or op.startswith("seed_"):
+            raise Failure("当前版本不支持此 API 密钥。")
+        return key_settings(req)
     if op == "notes":
         from freefall.app_notes import AppNotes
         from freefall.server.windows_memory import clean
@@ -1462,10 +1492,13 @@ def run(req, extra=b""):
     if op == "memory":
         from freefall.server.windows_memory import Memory
 
-        if req.get("provider", "raixis") != "raixis":
-            raise Failure("StarDive 仅支持锐识账号服务。")
+        provider = req.get("provider", "raixis")
+        if provider != "raixis" and is_official_build():
+            raise Failure("官方版仅支持锐识账号服务。")
+        if provider not in ("raixis", "ark"):
+            raise Failure("当前模型服务没有本机记忆。")
         try:
-            return Memory("raixis").update(req)
+            return Memory(provider).update(req)
         except (OSError, ValueError):
             raise Failure("未能更新本机记忆，请检查内容是否为空或包含敏感信息，以及本机存储权限。") from None
     if op == "version_info":

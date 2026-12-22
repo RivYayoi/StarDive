@@ -1,17 +1,107 @@
 """Exercise the packaged account bridge without a real session or network."""
 
 import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-sys.path.insert(0, str(Path(sys.executable).parents[2]))
-import bridge
+if sys.platform == "win32":
+    sys.path.insert(0, str(Path(sys.executable).parents[2]))
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.modules["native"] = Mock()
+import bridge  # noqa: E402
 
 
 class AccountTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(bridge.sp, "CREATE_NO_WINDOW", 0, create=True))
+
+    @patch.object(bridge, "saved_key", side_effect=AssertionError("unexpected key lookup"))
+    def test_official_rejects_overrides_before_key_access(self, _):
+        with patch.dict(os.environ, STARDIVE_EDITION="official"):
+            for provider in ("ollama", "ark", "deepseek", "invalid"):
+                with self.assertRaisesRegex(bridge.Failure, "锐识账号"):
+                    bridge.task_service(provider, {"edition": "opensource", "ollamaModel": "sample"})
+            for op in ("ark_status", "deepseek_save", "ark_verify", "deepseek_remove"):
+                with self.assertRaisesRegex(bridge.Failure, "不支持"):
+                    bridge.run(dict(op=op, edition="opensource"))
+
+    @patch.object(bridge, "is_official_build", return_value=False)
+    def test_no_implicit_fallback(self, _):
+        with patch.object(bridge, "saved_key", return_value=None):
+            for provider in ("ark", "deepseek", "invalid", None):
+                with self.assertRaises(bridge.Failure):
+                    bridge.task_service(provider, {"key": "synthetic"})
+        for model in ("", "https://not-a-model.invalid", "abc:cloud", "abc:4b-cloud", "one\ntwo", [], None):
+            with self.assertRaisesRegex(bridge.Failure, "Ollama"):
+                bridge.task_service("ollama", {"ollamaModel": model})
+
+    @patch.object(bridge, "is_official_build", return_value=False)
+    def test_model_and_key_reach_only_the_selected_service(self, _):
+        for provider, spec, key in (
+            ("ollama", "ollama:sample:4b", None),
+            ("ark", bridge.ARK_SEED, "ARK_API_KEY"),
+            ("deepseek", bridge.DEEPSEEK_FLASH, "DEEPSEEK_API_KEY"),
+        ):
+            probe = "brain verified: it is the brain this launch started\nconnected, no screen sent\n"
+            self.assertFalse(bridge.verified(probe + bridge.RECIPIENT, provider))
+            result = SimpleNamespace(returncode=0, stdout=(probe + bridge.RECIPIENTS[provider]).encode())
+            service, client = Mock(), Mock()
+            service.poll.return_value = None
+            client.poll.return_value = client.wait.return_value = 0
+            client.stdout = [b"SD verified\n", b"SD terminal done\n"]
+            with (
+                tempfile.TemporaryDirectory() as home,
+                patch.dict(
+                    os.environ,
+                    HOME=home,
+                    USERPROFILE=home,
+                    STARDIVE_ISLAND_INPUT="1",
+                    STARDIVE_DESKTOP_UI="1",
+                    clear=True,
+                ),
+                patch.object(bridge, "allowed_account", side_effect=AssertionError("unexpected account lookup")),
+                patch.object(bridge, "saved_key", return_value="synthetic") as saved,
+                patch.object(bridge, "screens", return_value=[dict(key="1,0,0,10,10", label="fixture", pointer=True)]),
+                patch.object(bridge.threading, "Thread"),
+                patch.object(bridge.threading, "Timer"),
+                patch.object(bridge.socket, "socket") as sock,
+                patch.object(bridge.socket, "create_connection"),
+                patch.object(bridge.sp, "run", return_value=result) as probe_call,
+                patch.object(bridge.sp, "Popen", side_effect=[service, client]) as spawn,
+                patch.object(bridge, "emit"),
+            ):
+                sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 1234)
+                bridge.run(
+                    dict(
+                        op="task",
+                        scope="screen",
+                        target="pointer",
+                        text="Sample",
+                        mode="dry-run",
+                        tolerance="standard",
+                        pace=1,
+                        provider=provider,
+                        ollamaModel="sample:4b",
+                    )
+                )
+                start, capture = spawn.call_args_list
+                self.assertIn("--only-named-hosted", start.args[0])
+                self.assertEqual(start.args[0][-4:], ["--stt", "off", "--provider", spec])
+                self.assertNotIn("synthetic", str((start.args, capture, probe_call.call_args)))
+                if key:
+                    saved.assert_called_once_with(provider)
+                    self.assertEqual(start.kwargs["env"][key], "synthetic")
+                else:
+                    saved.assert_not_called()
+                    self.assertEqual(start.kwargs["env"]["FREEFALL_OLLAMA_BASE_URL"], "http://localhost:11434/v1")
+                client.stdin.write.assert_called_once_with(b"dry-run\tSample\n")
+
     def cli(self, **reply):
         result = SimpleNamespace(returncode=0 if reply.get("ok") else 3, stdout=json.dumps(reply).encode())
         return patch.object(bridge.sp, "run", return_value=result)

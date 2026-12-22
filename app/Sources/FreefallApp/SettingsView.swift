@@ -212,14 +212,14 @@ struct SettingsView: View {
 
     private var currentProviderLabel: String {
         if state.usesRaixis { return tr("星图锐识", "Raixis") }
-        if state.usesArk { return tr("锐识 Dive 模型", "Raixis Dive") }
+        if state.usesArk { return tr("火山方舟", "Volcengine Ark") }
         if state.provider == "Local" { return tr("本地模型", "Local") }
         return state.provider
     }
 
     private func providerPickerLabel(_ item: BrainLaunch.Provider) -> String {
         if item.vendor == "raixis" { return tr("星图锐识", "Raixis") }
-        if item.vendor == "ark" { return tr("锐识 Dive 模型", "Raixis Dive") }
+        if item.vendor == "ark" { return tr("火山方舟", "Volcengine Ark") }
         if item.name == "Local" { return tr("本地模型 (Ollama)", "Local (Ollama)") }
         return item.name
     }
@@ -408,7 +408,7 @@ struct SettingsView: View {
                     label: tr("接入方式", "Connection"),
                     options: [
                         (true, tr("锐识账号", "Raixis account")),
-                        (false, tr("自有密钥 / 开源方式", "Own key / Open-source")),
+                        (false, tr("自有密钥 / 本地模型", "API key / Local model")),
                     ],
                     selection: Binding(
                         get: { state.usesRaixis },
@@ -477,7 +477,7 @@ struct SettingsView: View {
                                           "Defaults to Ollama at http://127.0.0.1:11434/v1. You can also enter a local llama-server, LM Studio or vLLM /v1 endpoint."))
                     }
                     if state.usesArk {
-                        PreferenceHint(tr("默认使用锐识 Dive 模型（coze-2-2-turbo-261215）；自定义火山方舟推理接入点（ep-*）同样可用于规划与豆包连续语音。", "Defaults to Raixis Dive (coze-2-2-turbo-261215); Ark endpoints (ep-*) also support planning and Doubao voice clips."))
+                        PreferenceHint(tr("默认模型为 \(Doubao.model)。也可以填写火山方舟推理接入点（ep-*），用于规划与豆包连续语音。", "The default model is \(Doubao.model). Ark endpoints (ep-*) also support planning and Doubao voice clips."))
                     } else { ModelPicksNote(provider: state.provider, model: state.model) }
                 }
                 PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {

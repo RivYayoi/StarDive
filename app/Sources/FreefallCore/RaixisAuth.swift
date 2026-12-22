@@ -1,8 +1,7 @@
 import Foundation
 
 /// Pure logic and data types for Raixis account authentication (`raixis:*` provider).
-/// User-facing StarDive builds use Raixis account sign-in exclusively while
-/// retaining underlying multi-provider code in the repository.
+/// Raixis is optional for source builds and required for official releases.
 public enum RaixisAccount {
     public static let providerName = "Raixis"
     public static let testGateway = Bundle.main.object(forInfoDictionaryKey: "StarDiveTestGateway") as? Bool == true
@@ -10,12 +9,12 @@ public enum RaixisAccount {
     public static let defaultModel = "doubao-seed-2-2-turbo"
     public static let rechargeURL = URL(string: "https://www.raixis.com/recharge?tab=credits&from=stardive")!
 
-    /// StarDive app builds lock the user-facing UI to Raixis account sign-in only.
-    public static let officialRaixisOnly = true
+    /// Compatibility for callers checking the running bundle.
+    public static let officialRaixisOnly = isRaixisOnly()
 
     /// True when `edition` restricts the UI strictly to Raixis account sign-in.
     public static func isRaixisOnly(edition: AppEdition = .current) -> Bool {
-        edition == .official || officialRaixisOnly && !edition.allows(providerName: Doubao.name)
+        edition == .official
     }
 
     public struct Profile: Equatable, Sendable {
@@ -191,7 +190,7 @@ public enum RaixisAccount {
         return lower.contains("not signed in") || lower.contains("signed out") || lower.contains("session expired")
     }
 
-    /// Providers shown in the app UI: Raixis only in official (default) builds.
+    /// Providers shown in the app UI: Raixis only in official builds.
     public static func visibleProviders(edition: AppEdition = .current) -> [BrainLaunch.Provider] {
         let raixis = BrainLaunch.provider(named: providerName, edition: edition)
         if isRaixisOnly(edition: edition) { return [raixis] }
