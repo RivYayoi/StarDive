@@ -167,10 +167,21 @@ def text(result) -> str:
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the brain's control socket is a Unix socket here")
 def test_wait_never_returns_another_tasks_result_after_the_local_session_is_replaced(monkeypatch, short_dir):
-    monkeypatch.setattr(freefall_mcp, "WAIT_POLL_S", 0.05)
+    monkeypatch.setattr(freefall_mcp, "WAIT_POLL_S", 0)
     bridge, path = bridge_with_local_sessions(monkeypatch, short_dir)
 
     async def run():
+        # The transient app must answer the status request only. A slow runner
+        # can otherwise send the second lookup to the app instead of local 2.
+        app_gone = asyncio.Event()
+        call_from = bridge.call_from
+
+        async def local_lookups(op, **args):
+            if op == "task_status" and LocalSession.made:
+                await asyncio.wait_for(app_gone.wait(), 5)
+            return await call_from(op, **args)
+
+        monkeypatch.setattr(bridge, "call_from", local_lookups)
         async with create_connected_server_and_client_session(build(bridge)) as c:
             waiting = asyncio.create_task(c.call_tool("freefall_wait_task", {"id": 1, "timeout_s": 10}))
             deadline = asyncio.get_running_loop().time() + 5
@@ -185,6 +196,7 @@ def test_wait_never_returns_another_tasks_result_after_the_local_session_is_repl
             await server.wait_closed()
             path.unlink(missing_ok=True)
             assert LocalSession.made[0].closed  # the app answered, so the bridge closed it
+            app_gone.set()
             result = await asyncio.wait_for(waiting, 10)
             assert len(LocalSession.made) == 2  # the next lookup made a new one, task 1 is "done" there
             assert result.isError and "unknown task" in text(result)
