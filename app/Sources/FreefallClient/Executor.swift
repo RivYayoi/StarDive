@@ -16,7 +16,7 @@ public struct ExecOutcome: Sendable {
     public var observed: [String: String]
     /// The OS events this command maps to (always filled, also in dry-run).
     public var planned: [OSEvent]
-    /// Global point the companion should fly to, if any.
+    /// Global target point, when the command has one.
     public var cursor: CGPoint?
     /// For the user only (client log, pill), never sent to the brain: may
     /// name other apps, e.g. "Blocked by Slack".
@@ -55,6 +55,22 @@ public struct ExecOutcome: Sendable {
 /// Every posted event carries `StarDive.eventTag`.
 public final class Executor {
     public var mode: InputMode
+    var linkedDisplay: DisplayGeometry?
+    var focusedBounds: (pid_t) -> CGRect? = { pid in
+        let root = AXNode.application(pid: pid)
+        AXUIElementSetMessagingTimeout(root.element, 0.1)
+        guard let focused = root.focused, focused.pid == pid else { return nil }
+        return focused.frame ?? root.node(kAXFocusedWindowAttribute)?.frame
+    }
+
+    /// Frame coordinates cannot constrain a keystroke. Check its actual
+    /// destination on each chunk, including two windows of the same app.
+    func acceptsLinkedKey(_ pid: pid_t?) -> Bool {
+        guard let display = linkedDisplay else { return true }
+        guard let pid, pid != ownPID, let rect = focusedBounds(pid),
+              !rect.isEmpty, !rect.isInfinite, !rect.isNull else { return false }
+        return CGRect(x: display.x, y: display.y, width: display.widthPt, height: display.heightPt).contains(rect)
+    }
     /// App name or bundle id to aim background input at; nil = the app under the point.
     public var targetApp: String?
     public let poster: EventPoster
@@ -169,6 +185,7 @@ public final class Executor {
     }
 
     struct TargetLeftFront: Error {}
+    public enum WindowCheck { case ready, advanced, denied }
     /// Keys refused before they are posted; `message` is the outcome's error.
     struct RefusedKeys: Error { let message: String }
     static let sessionChordRefused = "bad_command: system chord (lock, log out or Force Quit) is never sent"
@@ -274,8 +291,10 @@ public final class Executor {
     var injected = InjectedInput.shared
 
     public func execute(_ cmd: Command, mapping: Mapping?, directPixels: Bool = false,
-                        commandID: String? = nil, afterClick: String? = nil) -> ExecOutcome {
+                        commandID: String? = nil, afterClick: String? = nil,
+                        folder: ElementEntry<AXNode>? = nil, singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil) -> ExecOutcome {
         cancelled = false
+        let directory = takeFileRowSelection()
         let binding = stateLock.withLock {
             defer { clickedField = nil }
             return clickedField
@@ -293,6 +312,13 @@ public final class Executor {
         // to the shared app, no system shortcut either. Text typed while cmd or
         // control is held would be shortcuts too.
         if mode != .dryRun && mode != .guide {
+            if case .holdMouse = cmd, let display = linkedDisplay {
+                let current = pointerLocation()
+                let p = mode == .drive ? CGPoint(x: current.x, y: current.y) : lastPoint
+                guard let p, display.contains(p.x, p.y) else {
+                    return ExecOutcome(ok: false, error: "off_target_window", via: "none")
+                }
+            }
             if case .press(let keys) = cmd, let why = Self.refusedChord(held.keys + keys, appOnly: keysStayInApp) {
                 return ExecOutcome(ok: false, error: why, via: "none")
             }
@@ -300,10 +326,22 @@ public final class Executor {
                 return ExecOutcome(ok: false, error: Self.modifiedTypeRefused, via: "none")
             }
         }
+        if singleWindow != nil {
+            guard mode == .background, restrictClicksToTarget, targetApp != nil, linkedDisplay == nil,
+                  held.isEmpty, folder == nil, afterClick == nil, !directPixels, case .press(let keys) = cmd,
+                  keys.count == 1, ["left", "right", "up", "down"].contains(keys[0]) else {
+                return ExecOutcome(ok: false, error: "stale_target", via: "none")
+            }
+        }
+        if folder != nil && !((mode == .background || (mode == .drive && restrictClicksToTarget)) &&
+            preferAX && held.isEmpty && !directPixels &&
+            commandID == nil && afterClick == nil && targetApp != nil && linkedDisplay == nil && Self.isFolderGesture(cmd)) {
+            return ExecOutcome(ok: false, error: "stale_target", via: "none")
+        }
         if let afterClick {
             guard case .type(let text) = cmd, mode == .background, preferAX, held.isEmpty,
                   let binding, binding.id == afterClick, binding.target.pid == lastPID,
-                  targetAlive(binding.target), clock.ms(since: binding.time) <= 5000,
+                  targetAlive(binding.target), acceptsLinkedKey(binding.target.pid), clock.ms(since: binding.time) <= 5000,
                   targetApp == nil || (restrictClicksToTarget ? boundTarget() : keyTarget()) == binding.target,
                   let outcome = binding.insert(self, text) else {
                 return ExecOutcome(ok: false, error: "focus_unverified", via: "none")
@@ -341,8 +379,34 @@ public final class Executor {
             return ExecOutcome(ok: true, via: cmd.isMutating || cursor != nil ? "dry-run" : "noop", postedAt: clock.now(),
                                planned: planned, cursor: cursor)
         case .drive:
+            // Drive retains the physical gesture. Never use the first click
+            // of a bound directory request to activate another application.
+            var beforeDown: (() -> Bool)?
+            if let folder {
+                func refuseFolder(_ reason: String) -> ExecOutcome {
+                    ExecOutcome(ok: false, error: "off_target_window", via: "none",
+                                observed: ["ax_result": reason], cursor: cursor)
+                }
+                guard let capture = boundTarget(), let cursor, capture.pid != ownPID,
+                      frontmostPID() == capture.pid, targetAlive(capture) else {
+                    return refuseFolder("target_not_front")
+                }
+                guard let hit = Self.boundFolderHit(folder, pid: capture.pid, point: cursor),
+                      hit.listFocused(), hit.stillMatches(), FolderMenu.modifiersClear() else {
+                    return refuseFolder("row_changed")
+                }
+                guard let window = Self.folderReceiver(cursor, target: capture.pid) else {
+                    return refuseFolder("receiver_blocked")
+                }
+                beforeDown = { [unowned self] in
+                    !self.cancelled && self.boundTarget() == capture && self.targetAlive(capture)
+                        && hit.stillMatches() && hit.listFocused() && FolderMenu.modifiersClear()
+                        && Self.folderReceiver(cursor, target: capture.pid) == window
+                        && self.frontmostPID() == capture.pid && !self.cancelled
+                }
+            }
             // A release without a point (`release_mouse`) always goes through.
-            if targetApp != nil, restrictClicksToTarget, planned.contains(where: { $0.kind == .mouseDown || $0.kind == .scroll || ($0.kind == .mouseUp && $0.x != nil) }) {
+            if beforeDown == nil, targetApp != nil, restrictClicksToTarget, planned.contains(where: { $0.kind == .mouseDown || $0.kind == .scroll || ($0.kind == .mouseUp && $0.x != nil) }) {
                 // HID events land on the frontmost window under the point:
                 // refuse any where that is not the target app's.
                 guard let stack = windowStack() else {
@@ -378,16 +442,30 @@ public final class Executor {
                         releaseAll()
                         return ExecOutcome(ok: false, error: Self.keysOffTarget, via: "none", planned: planned, cursor: cursor)
                     }
-                    keyGuard = { [unowned self] in self.frontmostPID() == target.pid && self.targetAlive(target) }
+                    let proof: FileRowSelection?
+                    if case .press(let keys) = cmd, Self.chordKeys(keys) == ["cmd", "o"] {
+                        proof = directory
+                    } else { proof = nil }
+                    keyGuard = { [unowned self] in
+                        self.frontmostPID() == target.pid && self.targetAlive(target)
+                            && (proof?.valid(target) ?? true)
+                    }
                     keyPID = target.pid
                 }
                 // A release goes where its key went down.
                 keysTo = keyPID.map { .process($0) }
             }
+            let sentBefore = postedCount
             let t = clock.now()
             do {
-                try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard)
+                try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard, beforeDown: beforeDown)
             } catch is TargetLeftFront {
+                if beforeDown != nil {
+                    return ExecOutcome(ok: false, error: "press_unverified", via: "hid-events",
+                                       postedAt: t, observed: ["ax_result": "receiver_changed",
+                                                               "posted": String(postedCount - sentBefore)],
+                                       planned: planned, cursor: cursor)
+                }
                 // Keys stop only on the pid path, so what went out went to the pid.
                 return ExecOutcome(ok: false, error: Self.targetChanged, via: keysTo != nil ? "pid-events" : "hid-events",
                                    postedAt: t, planned: planned, cursor: cursor)
@@ -399,10 +477,17 @@ public final class Executor {
             // Keys posted to the shared app's process are not HID events.
             let via = planned.isEmpty ? "noop"
                 : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
-            return ExecOutcome(ok: true, via: via, postedAt: t, planned: planned, cursor: cursor)
+            var observed: [String: String] = [:]
+            if beforeDown != nil { observed = ["front": "1", "posted": String(postedCount - sentBefore)] }
+            if commandID != nil, cmd.verb == "click" || cmd.verb == "double",
+               let down = planned.first(where: { $0.kind == .mouseDown }), let x = down.x, let y = down.y {
+                observed = ["screen_x": String(x), "screen_y": String(y)]
+            }
+            return ExecOutcome(ok: true, via: via, postedAt: t, observed: observed, planned: planned, cursor: cursor)
         case .background:
             return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection,
-                              directPixels: directPixels && cursor != nil, commandID: commandID)
+                              directPixels: directPixels && cursor != nil, commandID: commandID, directory: directory,
+                              folder: folder, singleWindow: singleWindow)
         }
     }
 
@@ -410,10 +495,25 @@ public final class Executor {
     /// stops the batch (held keys are released) with `TargetLeftFront`.
     /// `keysTo`: where key and unicode events go instead of `target`
     /// (Private Drive: the shared app's pid).
-    func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil, beforeKey: (() -> Bool)? = nil) throws {
+    func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil,
+                 beforeKey: (() -> Bool)? = nil, beforeDown: (() -> Bool)? = nil) throws {
         do {
             for e in evs {
+                // Let the receiver process the first up before the second
+                // down. Cancellation during this gap must suppress that down.
+                if case .process = target, e.kind == .mouseDown, e.clickState > 1 {
+                    usleep(40_000)
+                }
                 if cancelled { throw CancellationError() }
+                if linkedDisplay != nil, e.kind == .keyDown || e.kind == .unicode {
+                    let pid: pid_t?
+                    switch keysTo ?? target {
+                    case .system: pid = frontmostPID()
+                    case .process(let id): pid = id
+                    }
+                    guard acceptsLinkedKey(pid) else { throw TargetLeftFront() }
+                }
+                if let beforeDown, e.kind == .mouseDown, !beforeDown() { throw TargetLeftFront() }
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
                 // Lock, log out and Force Quit chords reach loginwindow even when
                 // posted to one process: never, in any acting mode, however the
@@ -462,7 +562,8 @@ public final class Executor {
     }
 
     func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
-                    directPixels: Bool, commandID: String? = nil) -> ExecOutcome {
+                    directPixels: Bool, commandID: String? = nil, directory: FileRowSelection? = nil,
+                    folder: ElementEntry<AXNode>? = nil, singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
         switch cmd {
@@ -481,7 +582,11 @@ public final class Executor {
 
         let pid: pid_t
         var capture: ProcessIdentity?
-        if directPixels, let cursor {
+        if singleWindow != nil {
+            guard let target = boundTarget(), targetAlive(target) else { return fail("stale_target") }
+            pid = target.pid
+            capture = target
+        } else if directPixels, let cursor {
             // A background pixel belongs to this capture, never the last app
             // used for keyboard input or an AX ancestor of the point.
             if targetApp != nil {
@@ -513,13 +618,25 @@ public final class Executor {
         }
         lastPID = pid
         launchingPath = nil  // a click on another app names where keys go now
+        if linkedDisplay != nil, planned.contains(where: { $0.kind == .keyDown || $0.kind == .unicode }),
+           !acceptsLinkedKey(pid) {
+            releaseAll()
+            return fail("off_target_window")
+        }
         if let selection, case .type(let text) = cmd {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
+        }
+        if let folder {
+            guard let capture, let cursor, let hit = Self.boundFolderHit(folder, pid: pid, point: cursor)
+            else { return fail("stale_target") }
+            return openFolder(hit, at: cursor, target: capture) { FolderMenu.lookup(pid) }
         }
         lazy var app = AXNode.application(pid: pid)
         var textTarget: ClickedField?
 
         switch cmd {
+        // A double click is a gesture. AXOpen can change selection and
+        // return an error both when it opens and when it does nothing.
         case .click(_, _, .left, 1) where preferAX && held.isEmpty:
             guard let p = cursor else { return fail("no_frame_mapping") }
             if directPixels, let capture {
@@ -528,6 +645,8 @@ public final class Executor {
                 if let insert = hit?.insert, let id = commandID, !id.isEmpty {
                     textTarget = ClickedField(id: id, target: capture, time: clock.now(), insert: insert)
                 }
+            } else if targetApp != nil, let capture, let hit = Self.fileRowHit(pid: pid, point: p) {
+                return selectFileRow(hit, at: p, target: capture, planned: planned)
             } else if let hit = app.elementOrDeepest(at: p),
                       let out = axClick(hit, planned: planned, cursor: p) {
                 return out
@@ -552,21 +671,52 @@ public final class Executor {
 
         // AX discovery can take time. Revalidate before posting the fallback.
         if cancelled || capture.map({ !targetAlive($0) }) == true { return fail("stale_target") }
-        let t = clock.now()
+        if !directPixels, let capture, boundTarget() != capture { return fail("stale_target") }
+        var beforeKey: (() -> Bool)?
+        if let directory, case .press(let keys) = cmd, Self.chordKeys(keys) == ["cmd", "o"] {
+            guard let capture, planHeld.isEmpty, commandID == nil else { return fail("selection_unverified") }
+            beforeKey = { directory.valid(capture) }
+        }
+        // Direct pixel receipts stay scoped to the bound process. Only
+        // planned input needs the additional dispatch diagnostics.
+        var observed = ["pid": String(pid)]
+        if !directPixels { observed["front"] = frontmostPID() == pid ? "1" : "0" }
+        let sentBefore = postedCount
+        var t = clock.now()
+        var windowCheck = WindowCheck.denied
+        if let singleWindow {
+            guard let capture else { return fail("stale_target") }
+            beforeKey = { [unowned self] in
+                let check = singleWindow(capture)
+                guard boundTarget() == capture, targetAlive(capture), !cancelled else { return false }
+                windowCheck = check
+                t = clock.now()
+                return check == .ready
+            }
+        }
         do {
-            try postAll(planned, to: .process(pid))
+            try postAll(planned, to: .process(pid), beforeKey: beforeKey)
+        } catch is TargetLeftFront {
+            if singleWindow != nil {
+                // Only a bare arrow can reach this check, before its first OS event.
+                return fail(windowCheck == .advanced && postedCount == sentBefore && !cancelled
+                            ? "strategy_frame_advanced" : "stale_target")
+            }
+            return fail(beforeKey == nil ? "off_target_window" : "selection_unverified")
         } catch let refused as RefusedKeys {
             return fail(refused.message)
         } catch {
             return fail("\(error)")
         }
-        var observed: [String: String] = ["pid": String(pid)]
+        if !directPixels { observed["posted"] = String(postedCount - sentBefore) }
         if let textTarget, stateLock.withLock({ () -> Bool in
             guard !_cancelled else { return false }
             clickedField = textTarget
             return true
         }) { observed["text_target"] = "bound" }
-        if !directPixels, let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
+        if !directPixels, singleWindow == nil, let f = app.focused {
+            observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a })
+        }
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
 
@@ -578,6 +728,22 @@ public final class Executor {
         let insert: (Executor, String) -> ExecOutcome?
     }
     private var clickedField: ClickedField?
+    private var fileRowSelection: FileRowSelection?
+
+    func bindFileRowSelection(_ proof: FileRowSelection) -> Bool {
+        stateLock.withLock {
+            guard !_cancelled else { return false }
+            fileRowSelection = proof
+            return true
+        }
+    }
+
+    func takeFileRowSelection() -> FileRowSelection? {
+        stateLock.withLock {
+            defer { fileRowSelection = nil }
+            return fileRowSelection
+        }
+    }
 
     struct PixelHit {
         let pid: pid_t
@@ -629,35 +795,65 @@ public final class Executor {
                            planned: planned, cursor: point)
     }
 
-    /// Press a button-like element, or focus a text element.
+    /// Passive leaf content inside a button/link/menu item whose hit may safely
+    /// resolve to its enclosing pressable control when its bounds match `cursor`.
+    static let passiveLeafRoles: Set<String> = ["AXStaticText", "AXImage"]
+
+    struct AXClickCandidate {
+        let pid: pid_t
+        let role: String
+        let frame: () -> CGRect?
+        let enabled: () -> Bool
+        let canPress: () -> Bool
+        let summary: () -> [String: String]
+        let press: () -> AXError
+    }
+
+    /// Press a button-like element only when the hit itself (or the immediate
+    /// pressable parent of a passive text/image leaf) contains `cursor`. Never
+    /// replace a coordinate click with `AXFocus` on a text field or walk past
+    /// containers to an unrelated ancestor: caret placement, click-triggered
+    /// search popovers, and canvas clicks fall through to exact coordinate events.
     func axClick(_ hit: AXNode, planned: [OSEvent], cursor: CGPoint) -> ExecOutcome? {
+        var chain: [AXClickCandidate] = []
         var node: AXNode? = hit
-        for _ in 0..<4 {
+        for _ in 0..<3 {
             guard let n = node else { break }
+            let pid = n.pid
+            if pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
+            let role = n.role
+            chain.append(AXClickCandidate(
+                pid: pid,
+                role: role,
+                frame: { n.frame },
+                enabled: { n.enabled },
+                canPress: { n.actions.contains(kAXPressAction) },
+                summary: { n.summary },
+                press: { AXUIElementPerformAction(n.element, kAXPressAction as CFString) }
+            ))
+            guard Self.passiveLeafRoles.contains(role) else { break }
+            node = n.parent
+        }
+        return resolveAXClick(chain, planned: planned, cursor: cursor)
+    }
+
+    func resolveAXClick(_ chain: [AXClickCandidate], planned: [OSEvent], cursor: CGPoint) -> ExecOutcome? {
+        for n in chain {
             if n.pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
             guard n.pid == lastPID, !cancelled else {
                 return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: cursor)
             }
-            if n.isText {
-                guard n.enabled else { return ExecOutcome(ok: false, error: "element_disabled", via: "none") }
+            if AXNode.pressRoles.contains(n.role), n.canPress() {
+                guard n.frame()?.contains(cursor) == true else { return nil }
+                guard n.enabled() else { return ExecOutcome(ok: false, error: "element_disabled", via: "none") }
                 let t = clock.now()
-                guard n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return nil }
-                guard let focus = AXNode.application(pid: n.pid).focused, CFEqual(focus.element, n.element) else {
-                    return ExecOutcome(ok: false, error: "focus_unverified", via: "ax-focus", postedAt: t, planned: planned, cursor: cursor)
-                }
-                var obs = n.summary
-                obs["focused"] = "true"
-                return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: obs, planned: planned, cursor: cursor)
+                let result = n.press()
+                if result == .actionUnsupported { return nil }
+                return ExecOutcome(ok: result == .success, error: result == .success ? nil : "press_unverified",
+                                   via: "ax-press", postedAt: t, observed: n.summary(),
+                                   planned: planned, cursor: cursor)
             }
-            if AXNode.pressRoles.contains(n.role), n.actions.contains(kAXPressAction) {
-                guard n.enabled else { return ExecOutcome(ok: false, error: "element_disabled", via: "none") }
-                let t = clock.now()
-                guard n.perform(kAXPressAction) else {
-                    return ExecOutcome(ok: false, error: "press_unverified", via: "ax-press", postedAt: t, planned: planned, cursor: cursor)
-                }
-                return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: n.summary, planned: planned, cursor: cursor)
-            }
-            node = n.parent
+            guard Self.passiveLeafRoles.contains(n.role) else { break }
         }
         return nil
     }
@@ -1091,6 +1287,7 @@ public final class Executor {
     public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
                                axOnly: Bool = false) -> ExecOutcome {
         cancelled = false
+        _ = takeFileRowSelection()
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -1141,6 +1338,13 @@ public final class Executor {
 
         switch cmd {
         case .pressElement:
+            if mode == .background || (mode == .drive && restrictClicksToTarget && linkedDisplay == nil),
+               preferAX, held.isEmpty, node.isText, let center,
+               let capture = boundTarget(), capture.pid == pid,
+               let hit = Self.fileRowHit(pid: pid, point: center, expected: node) {
+                if axOnly { return Self.axFocusFailed }
+                return selectFileRow(hit, at: center, target: capture, planned: [])
+            }
             if node.isText {
                 if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
             } else if node.actions.contains(kAXPressAction) {
@@ -1229,6 +1433,7 @@ public final class Executor {
         selectedAll = nil
         let (names, evs, keysPID, bgPID): ([String], [OSEvent], pid_t?, pid_t?) = stateLock.withLock {
             clickedField = nil
+            fileRowSelection = nil
             openedLivePath = nil
             let names = _held.names
             guard !names.isEmpty else { return ([], [], nil, nil) }

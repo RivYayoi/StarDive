@@ -1,0 +1,466 @@
+#![windows_subsystem = "windows"]
+
+mod island;
+
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Write},
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::{ChildStdin, Command, Stdio},
+    sync::Mutex,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+#[derive(Default)]
+struct Running(Mutex<Option<ChildStdin>>);
+
+// Python exits after each submitted task. Keep recent outcomes in the native
+// process only. Never expose them to the webviews or include them in progress.
+#[derive(Default)]
+struct Context(Mutex<Option<(Value, Value)>>);
+
+fn context_scope(req: &Value) -> Value {
+    json!([req["provider"], req["scope"], req["target"]])
+}
+
+static MOTION: AtomicU64 = AtomicU64::new(0);
+
+// Samples stay in this process. Never substitute a projection edge for a
+// cursor outside the shared region, or expose positions in model requests.
+fn local_cursor(app: &AppHandle, region: &Value) -> Option<[i32; 2]> {
+    let p = app.cursor_position().ok()?;
+    relative_pixel(p.x, p.y, region)
+}
+
+fn relative_pixel(x: f64, y: f64, region: &Value) -> Option<[i32; 2]> {
+    let at = |i: usize| region.get(i)?.as_f64().map(f64::round);
+    let w = at(2)?;
+    let h = at(3)?;
+    if w < 1. || h < 1. {
+        return None;
+    }
+    let (x, y) = (x.floor() - at(0)?, y.floor() - at(1)?);
+    ((0.0..w).contains(&x) && (0.0..h).contains(&y)).then_some([x as i32, y as i32])
+}
+
+fn follow(app: AppHandle, region: Value, id: u64, mut last: Option<[i32; 2]>) {
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_millis(900) {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            if MOTION.load(Ordering::Acquire) != id {
+                break;
+            }
+            let pos = local_cursor(&app, &region);
+            if pos != last {
+                let _ = app.emit_to("ink", "motion", json!({"serial":id,"pos":pos}));
+                last = pos;
+            }
+        }
+    });
+}
+
+fn show(app: &AppHandle, label: &str) {
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn notify(app: &AppHandle, msg: Value) {
+    if let Ok(mut lock) = app.state::<Running>().0.lock() {
+        if let Some(pipe) = lock.as_mut() {
+            let _ = writeln!(pipe, "{msg}");
+        }
+    }
+}
+
+fn stop(app: &AppHandle) {
+    MOTION.fetch_add(1, Ordering::AcqRel);
+    notify(app, json!({"stop": true}));
+    let _ = app.emit("cancel", ());
+    if let Some(ink) = app.get_webview_window("ink") {
+        let _ = ink.hide();
+    }
+}
+
+#[tauri::command]
+fn panel(app: AppHandle, action: &str) -> Result<(), String> {
+    match action {
+        "stop" => stop(&app),
+        "settings" => show(&app, "main"),
+        "voice-settings" => {
+            show(&app, "main");
+            let _ = app.emit_to("main", "voice-settings", ());
+        }
+        "input" => {
+            show(&app, "island");
+            let _ = app.emit_to("island", "input", ());
+        }
+        "hide" => {
+            let _ = app.emit_to("main", "cancel-recording", ());
+            let _ = app.get_webview_window("main").unwrap().hide();
+        }
+        "clear" | "fade" => {
+            MOTION.fetch_add(1, Ordering::AcqRel);
+            if action == "clear" {
+                let _ = app.emit_to("ink", "reset-ink", ());
+            }
+            let _ = app.get_webview_window("ink").unwrap().hide();
+        }
+        "quit" => {
+            stop(&app);
+            app.exit(0);
+        }
+        _ => return Err("未知命令".into()),
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn painted(app: AppHandle, window: WebviewWindow, id: String, ok: bool) {
+    if window.label() == "ink" {
+        notify(&app, json!({"draw":id,"ok":ok}));
+    }
+}
+
+fn project(app: &AppHandle, event: &Value) -> Option<()> {
+    let ink = app.get_webview_window("ink")?;
+    let r = event["region"].as_array()?;
+    let n = |i: usize| r.get(i)?.as_f64().map(|x| x.round() as i32);
+    let (w, h) = (n(2)?, n(3)?);
+    if !(1..=32768).contains(&w) || !(1..=32768).contains(&h) {
+        return None;
+    }
+    ink.set_position(PhysicalPosition::new(n(0)?, n(1)?)).ok()?;
+    ink.set_size(PhysicalSize::new(w as u32, h as u32)).ok()?;
+    ink.show().ok()?;
+    app.emit_to("ink", "draw", event).ok()
+}
+
+fn launch(root: &std::path::Path) -> Result<Command, String> {
+    let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法确定本机用户目录")?)
+        .join("StarDiveIslandTest007")
+        .join("Service");
+    std::fs::create_dir_all(&home).map_err(|_| "无法打开账号目录")?;
+    let mut cmd = Command::new(root.join("brain/python/python.exe"));
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if ["STARDIVE_", "FREEFALL_", "SEEDDIVE_", "RAIXIS_", "PYTHON"]
+            .iter()
+            .any(|s| name.starts_with(s))
+            || name.ends_with("_BASE_URL")
+            || name.ends_with("_API_KEY")
+            || name == "BROWSER"
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.current_dir(root)
+        .args(["-I", "-B", "-X", "utf8", "-u", "bridge.py"])
+        .env("STARDIVE_DESKTOP_UI", "1")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    Ok(cmd)
+}
+
+fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
+    if let Some(fields) = req.as_object_mut() {
+        fields.remove("_previous");
+    }
+    let operation = req["op"].clone();
+    let op = operation.as_str().ok_or("缺少操作")?;
+    if !matches!(
+        op,
+        "screens"
+            | "apps"
+            | "memory"
+            | "notes"
+            | "speaker"
+            | "login"
+            | "logout"
+            | "whoami"
+            | "task"
+            | "live"
+            | "voice"
+            | "voice_profile"
+    ) {
+        return Err("未知操作".into());
+    }
+    // An automatic account lookup must not occupy the island's task/stop pipe.
+    let memory_op = matches!(op, "memory" | "notes");
+    let read_memory = (memory_op || op == "speaker") && req["action"] == "read";
+    let job = !read_memory
+        && !(op == "voice_profile" && req["action"] == "status")
+        && !matches!(op, "screens" | "apps" | "whoami");
+    let runtime = app.state::<Running>();
+    let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
+    let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?)?;
+    if matches!(op, "task" | "live") {
+        cmd.env("STARDIVE_ISLAND_INPUT", "1");
+    }
+    let mut lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
+    if job && lock.is_some() {
+        return Err("请先停止当前任务".into());
+    }
+    let context = app.state::<Context>();
+    let task = matches!(op, "task" | "live");
+    let scope = context_scope(&req);
+    if task || (memory_op && !read_memory) || matches!(op, "login" | "logout") {
+        let mut cache = context.0.lock().map_err(|_| "记忆状态异常")?;
+        if task && let Some((previous_scope, state)) = cache.as_ref() {
+            if previous_scope == &scope {
+                req["_previous"] = state.clone();
+            } else {
+                *cache = None;
+            }
+        } else {
+            *cache = None;
+        }
+    }
+    let mut child = cmd.spawn().map_err(|_| "找不到内置 Python 服务")?;
+    let mut pipe = child.stdin.take().unwrap();
+    writeln!(pipe, "{req}").map_err(|_| "无法提交指令")?;
+    if job {
+        *lock = Some(pipe);
+    }
+    drop(lock);
+    let mut active: Option<(u64, Option<Value>)> = None;
+    let mut result = Err("操作已停止或本机服务意外退出".to_string());
+    for line in BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+    {
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        match msg["event"].as_str() {
+            Some("private_context") if task => {
+                if let Ok(mut cache) = context.0.lock() {
+                    *cache = Some((scope.clone(), msg["value"].clone()));
+                }
+            }
+            Some("live") if op == "live" => {
+                let _ = app.emit_to("island", "live", &msg);
+            }
+            Some("result") => result = Ok(msg["value"].clone()),
+            Some("failure") => result = Err(msg["text"].as_str().unwrap_or("操作失败").to_string()),
+            Some("draw") => {
+                MOTION.fetch_add(1, Ordering::AcqRel);
+                active = None;
+                let ev = &msg["drawing"];
+                if project(&app, ev).is_none() {
+                    notify(&app, json!({"draw":ev["id"],"ok":false}));
+                }
+            }
+            Some("pointer_end") => {
+                if let Some((id, region)) = active.take() {
+                    if MOTION
+                        .compare_exchange(id, id + 1, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        // Direct jumps can finish before the first poll.
+                        let pos = region.as_ref().and_then(|r| local_cursor(&app, r));
+                        let _ = app.emit_to(
+                            "ink",
+                            "arrival",
+                            json!({
+                                "serial":id, "ok":msg["ok"], "verb":msg["verb"], "pos":pos
+                            }),
+                        );
+                    }
+                }
+            }
+            Some("status" | "answer" | "step") => {
+                if req["pointer"] == true && msg["point"].is_object() && msg["verb"] != "inspect" {
+                    let mut point = msg["surface"].clone();
+                    if point.is_object() {
+                        let id = MOTION.fetch_add(1, Ordering::AcqRel) + 1;
+                        let live = req["mode"] == "drive"
+                            && matches!(
+                                msg["verb"].as_str(),
+                                Some("click" | "double" | "move" | "drag" | "scroll")
+                            );
+                        let start = live.then(|| local_cursor(&app, &point["region"])).flatten();
+                        point["serial"] = json!(id);
+                        point["origin"] = json!(start);
+                        point["live"] = json!(live);
+                        point["verb"] = msg["verb"].clone();
+                        point["mode"] = req["mode"].clone();
+                        point["shape"] = json!("point");
+                        point["args"] = msg["point"].clone();
+                        if project(&app, &point).is_some() {
+                            active = Some((id, live.then(|| point["region"].clone())));
+                            if live {
+                                follow(app.clone(), point["region"].clone(), id, start);
+                            }
+                        }
+                    }
+                }
+                let _ = app.emit("progress", msg);
+            }
+            _ => {}
+        }
+    }
+    if let Some((id, _)) = active {
+        let _ = MOTION.compare_exchange(id, id + 1, Ordering::AcqRel, Ordering::Acquire);
+    }
+    let _ = child.wait();
+    if job {
+        runtime.0.lock().map_err(|_| "任务状态异常")?.take();
+    }
+    if task {
+        let _ = app.emit_to("main", "memory-changed", ());
+    }
+    result
+}
+
+// The standard build uses the Mac default. Only an explicitly opted-in
+// local build starts with the switch off. Runtime environment cannot flip it.
+#[tauri::command]
+fn confirmation_default() -> bool {
+    option_env!("STARDIVE_LOCAL_DIRECT_ACTIONS") != Some("1")
+}
+
+#[tauri::command]
+fn voice_played(app: AppHandle, window: WebviewWindow, stream: String) {
+    if window.label() == "island" && stream.len() == 36 {
+        notify(&app, json!({"stream":stream,"played":true}));
+    }
+}
+
+#[tauri::command]
+async fn live_pcm(app: AppHandle, window: WebviewWindow, stream: String, pcm: String) -> Result<(), String> {
+    if window.label() != "island"
+        || stream.len() != 36
+        || pcm.len() != 2732
+        || !pcm.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+    {
+        return Err("实时音频格式不符".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || notify(&app, json!({"stream":stream,"pcm":pcm})))
+        .await
+        .map_err(|_| "实时音频传输失败".to_string())
+}
+
+#[tauri::command]
+async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Value, String> {
+    if window.label() == "ink"
+        || (req["op"] == "live" && (window.label() != "island" || !window.is_visible().unwrap_or(false)))
+        || (req["op"] == "task"
+            && (window.label() != "island"
+                || !window.is_visible().unwrap_or(false)
+                || req["text"]
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 2000)))
+        || (matches!(
+            req["op"].as_str(),
+            Some("memory" | "voice_profile" | "notes" | "speaker")
+        ) && window.label() != "main")
+    {
+        return Err("拒绝请求".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || execute(app, req))
+        .await
+        .map_err(|_| "本机服务中断")?
+}
+
+fn main() {
+    tauri::Builder::default()
+        .manage(Running::default())
+        .manage(island::HitArea::default())
+        .manage(Context::default())
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app, "main")))
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        let _ = panel(app.clone(), "input");
+                    }
+                })
+                .build(),
+        )
+        .invoke_handler(tauri::generate_handler![
+            request,
+            panel,
+            island::island_shape,
+            painted,
+            confirmation_default,
+            live_pcm,
+            voice_played
+        ])
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let ink = app.get_webview_window("ink").unwrap();
+            ink.set_ignore_cursor_events(true)?;
+            let island = app.get_webview_window("island").unwrap();
+            if let Some(m) = island.primary_monitor()? {
+                island.set_position(PhysicalPosition::new(
+                    m.position().x + (m.size().width as i32 - island.outer_size()?.width as i32) / 2,
+                    m.position().y + 12,
+                ))?;
+            }
+            use tauri::menu::{Menu, MenuItem};
+            let items = ["打开指令框", "设置", "停止", "退出"]
+                .into_iter()
+                .zip(["input", "settings", "stop", "quit"])
+                .map(|(label, id)| MenuItem::with_id(app, id, label, true, None::<&str>))
+                .collect::<tauri::Result<Vec<_>>>()?;
+            let menu = Menu::with_items(app, &[&items[0], &items[1], &items[2], &items[3]])?;
+            tauri::tray::TrayIconBuilder::new()
+                .tooltip("StarDive")
+                .menu(&menu)
+                .icon(app.default_window_icon().unwrap().clone())
+                .on_menu_event(|app, e| {
+                    let _ = panel(app.clone(), e.id().as_ref());
+                })
+                .build(app)?;
+            if handle.global_shortcut().register("Ctrl+Shift+Space").is_err() {
+                let _ = handle
+                    .get_webview_window("main")
+                    .unwrap()
+                    .set_title("StarDive · 指令快捷键已占用");
+            }
+            island::start(island.clone())?;
+            island.show()?;
+            show(&handle, "main");
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                if window.label() == "island" {
+                    stop(window.app_handle());
+                } else if window.label() == "main" {
+                    let _ = window.emit("cancel-recording", ());
+                }
+                let _ = window.hide();
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("StarDive WebView2");
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    #[test]
+    fn negative_origin_and_edges_do_not_invent_positions() {
+        let region = json!([-1920, -150, 1920, 1080]);
+        assert_eq!(relative_pixel(-1920., -150., &region), Some([0, 0]));
+        assert_eq!(relative_pixel(-1., 929., &region), Some([1919, 1079]));
+        assert_eq!(relative_pixel(0., 100., &region), None);
+        assert_eq!(relative_pixel(-100., 930., &region), None);
+        assert_eq!(relative_pixel(-1921., 0., &region), None);
+        assert_eq!(relative_pixel(-1., 0., &Value::Null), None);
+    }
+}

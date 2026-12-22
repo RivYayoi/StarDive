@@ -140,6 +140,7 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    seed_live: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -174,6 +175,7 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            seed_live: false,
             monitor: None,
             log: Vec::new(),
             said: Vec::new(),
@@ -191,10 +193,18 @@ impl<T: Transport> Client<T> {
         self.stopped
     }
 
+    pub(crate) fn capture_blocked(&self) -> bool {
+        self.guard.tripped().is_some()
+    }
+
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
         self.t.send_text(text)
+    }
+
+    pub fn set_pointer_tolerance(&mut self, value: safety::PointerTolerance) {
+        self.arbiter.set_tolerance(value);
     }
 
     fn binding(&self) -> Option<TargetBinding> {
@@ -218,8 +228,7 @@ impl<T: Transport> Client<T> {
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
-            && let CaptureScope::Private { display, .. } = self.cfg.scope
-            && let Some(index) = displays.iter().position(|d| d.id == display)
+            && let Some(index) = displays.iter().position(|d| d.id == self.cfg.scope.display())
         {
             displays[..=index].rotate_right(1);
         }
@@ -289,6 +298,23 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    pub(crate) fn start_seed_live(&mut self, route: &str) -> Result<(), String> {
+        // Only the two explicit, desktop-owned routes. Never fall back to direct service.
+        let payload = match route {
+            "Raixis-Live" => json!({"provider":"raixis:doubao-seed-2-2-turbo","speak":false}),
+            "Seed-Realtime" => json!({"provider":"seed-realtime:1.3.0.0","speak":true}),
+            _ => return Err("invalid desktop voice route".into()),
+        };
+        self.send(ev::LIVE_START, &payload)?;
+        self.seed_live = true;
+        Ok(())
+    }
+
+    pub(crate) fn stop_seed_live(&mut self) -> Result<(), String> {
+        self.seed_live = false;
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
@@ -298,6 +324,7 @@ impl<T: Transport> Client<T> {
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
+        self.b.capture.verify_display()?;
         let display = self.cfg.scope.display();
         let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
         let windows = self.b.capture.windows();
@@ -333,6 +360,7 @@ impl<T: Transport> Client<T> {
             region: private.then_some(plan.region),
             windows: plan.windows,
             captured: Some(captured),
+            mapping_floor: (self.seed_live && !private).then(|| seq.saturating_sub(KEEP_FRAMES as u32 - 1)),
         };
         self.send(ev::FRAME_META, &meta)?;
         self.frames.push_back((
@@ -497,7 +525,8 @@ impl<T: Transport> Client<T> {
             if self.poll_user()? != Decision::Ignore {
                 break;
             }
-            if let Ok(Line::Wait { ms }) = lines::parse(&c.line)
+            if c.single_window.is_none()
+                && let Ok(Line::Wait { ms }) = lines::parse(&c.line)
                 && !self.stopped
             {
                 let now = Instant::now();
@@ -523,8 +552,14 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
+        #[cfg(windows)]
+        let trace = crate::timing::begin(&c.cmd_id);
         let outcome = self.run(c);
         let at = self.now();
+        #[cfg(windows)]
+        if let Some(start) = trace {
+            crate::timing::finish(&c.cmd_id, start, outcome.is_ok());
+        }
         match outcome {
             Ok(observed) => CommandResult {
                 cmd_id: c.cmd_id.clone(),
@@ -544,6 +579,11 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
+        if c.open_folder.is_some() || c.single_window.is_some() {
+            // Neither Rust client can verify the macOS directory row or
+            // the unique window and its keyboard focus.
+            return Err("stale_target".into());
+        }
         if c.after_click.is_some() {
             // This backend cannot prove which AX field received the click.
             return Err("focus_unverified".into());
@@ -556,7 +596,9 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "noop" }));
         }
         let target = self.binding();
-        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        self.b.capture.verify_display()?;
+        let can_bind = target.is_some() || (self.cfg.owner_token.is_some() && self.b.input.screen_background());
+        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, can_bind)?;
         if line.is_element() {
             return self.run_element(c, &line);
         }
@@ -579,6 +621,12 @@ impl<T: Transport> Client<T> {
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
         let events = plan::plan(&line, &mapping)?;
+        if let Some((x, y)) = events.iter().rev().find_map(|event| match event {
+            plan::PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
+            _ => None,
+        }) {
+            self.show_pointer(x, y);
+        }
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
@@ -656,6 +704,12 @@ impl<T: Transport> Client<T> {
         Ok(strongest)
     }
 
+    fn show_pointer(&self, x: f64, y: f64) {
+        if self.cfg.owner_token.is_some() && std::env::var("STARDIVE_SHOW_POINTER").as_deref() == Ok("1") {
+            eprintln!("SDPOINT {}", json!({"x": x, "y": y}));
+        }
+    }
+
     /// `open "name"`: no input events. A session with a target app opens only
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
@@ -731,6 +785,9 @@ impl<T: Transport> Client<T> {
             );
         }
         let read_back = json!({ "role": current.role, "title": current.title, "label": current.label });
+        if let Ok((x, y)) = m.to_global(current.x + current.w / 2, current.y + current.h / 2) {
+            self.show_pointer(x, y);
+        }
         if self.cfg.mode == Mode::DryRun {
             let verb = match action {
                 AxAction::Press => "press",
