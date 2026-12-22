@@ -2224,8 +2224,8 @@ class Brain:
         does not decode, a window that opened or closed, a frame of another
         size, or a capture that moved to another display, scale or region (the
         same point lands elsewhere)."""
-        points = self._turn_points
-        if not points or None in points:
+        points = [p for p in self._turn_points if p is not None]
+        if not points or len(points) != len(self._turn_points):
             return False
         self._watch_turn()
         frames = self._turn_frames
@@ -2253,14 +2253,14 @@ class Brain:
             with Image.open(BytesIO(f.jpeg)) as img:
                 return img.convert("RGB")
 
-        def changed(a, b):
+        def changed(a: Image.Image, b: Image.Image) -> tuple[tuple[int, int, int, int], Image.Image] | None:
             if a.size != b.size:
                 raise ValueError("frame size")
             r, g, blue = ImageChops.difference(a, b).split()
             level = ImageChops.lighter(ImageChops.lighter(r, g), blue)
             pixels = level.point(lambda v: 255 if v > REPEAT_CHANGE_LEVEL else 0)
             box = pixels.getbbox()
-            return (box, pixels.crop(box)) if box else (None, None)
+            return (box, pixels.crop(box)) if box else None
 
         def covered(pixels, x, y, allowed):
             if x < 0 or y < 0 or x + pixels.width > allowed.width or y + pixels.height > allowed.height:
@@ -2275,12 +2275,15 @@ class Brain:
             slack = int(REPEAT_AREA_SLACK_PX * sx)
             anchor = frames[self._turn_acted - 1]
             pending = decode(anchor) if anchor is not before else base
-            initial = changed(base, pending) if pending is not base else (None, None)
-            first = initial[0]
+            initial = changed(base, pending) if pending is not base else None
+            first = initial[0] if initial else None
             own = []
             for a, b in looks:
-                box, mask = initial if a is before and b is anchor else changed(decode(a), decode(b))
-                if not box or mask.width * mask.height >= limit:
+                delta = initial if a is before and b is anchor else changed(decode(a), decode(b))
+                if delta is None:
+                    continue
+                box, mask = delta
+                if mask.width * mask.height >= limit:
                     continue
                 # Two animated badges can enclose a step number. Apply the same
                 # slack to changed pixels, leaving the gap between them alone.
@@ -2292,11 +2295,13 @@ class Brain:
                 return False
             after = []
             for frame in frames[self._turn_acted :]:
-                box, mask = changed(pending, decode(frame))
-                if box:
-                    if not any(covered(mask, box[0] - x, box[1] - y, allowed) for x, y, allowed in own):
-                        return False
-                    after.append(box)
+                delta = changed(pending, decode(frame))
+                if delta is None:
+                    continue
+                box, mask = delta
+                if not any(covered(mask, box[0] - x, box[1] - y, allowed) for x, y, allowed in own):
+                    return False
+                after.append(box)
         except Exception:
             return False
         near = REPEAT_NEAR_PX * sx
