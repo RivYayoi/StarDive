@@ -412,7 +412,7 @@ def test_mapping_changes_while_sending_the_working_label(line):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("arrival", ["waiting", "working", "moved"])
+@pytest.mark.parametrize("arrival", ["waiting", "working", "same_frame", "moved"])
 def test_desktop_step_matches_the_dispatched_pointer(arrival):
     from freefall.server import windows_ui
 
@@ -435,19 +435,20 @@ def test_desktop_step_matches_the_dispatched_pointer(arrival):
         try:
             s.media(frame(17))
             old = s.ring.newest()
-            if arrival != "working":
+            if arrival not in ("working", "same_frame"):
                 s.media(frame(18))
             if arrival == "moved":
                 old.t -= 2
                 await meta(17, 7)
                 await meta(18, 8)
-            elif arrival == "working":
-                # Keep the native client's order. Both mappings arrive before the label returns.
+            elif arrival in ("working", "same_frame"):
+                # Metadata for the source can arrive during the label, with or without a second JPEG.
                 async def during_label(value):
                     assert value == "Working"
                     await meta(17, 7)
-                    s.media(frame(18))
-                    await meta(18, 7)
+                    if arrival == "working":
+                        s.media(frame(18))
+                        await meta(18, 7)
 
                 s.label = during_label
             else:

@@ -756,8 +756,8 @@ class WireSink(Executor):
             item["seq"] = item["frame_seq"] = fresh.seq
         if outdated and approved:
             return _expired_approval(s, cmd, "point")
-        if mapping_pending and frame.meta.get("meta_received") and s.ring.newest() is not frame:
-            # The label can yield long enough for both mappings to arrive.
+        if mapping_pending and frame.meta.get("meta_received"):
+            # The source mapping can arrive during the label even without a newer JPEG.
             # A new frame validates the old one, but never supplies its target.
             item["target"] = target(cmd, frame)
         if (
