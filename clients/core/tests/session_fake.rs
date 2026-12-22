@@ -349,6 +349,69 @@ fn background_refuses_focus_stealing_element_lines_and_says_why() {
 }
 
 #[test]
+fn typing_requires_a_fresh_table_after_a_field_value_changes() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().push(AxNode {
+        role: "field".into(),
+        value: Some("1".into()),
+        ..button("Quantity", [20, 20, 80, 30], true)
+    });
+    for (seq, value) in [(1, "1"), (2, "10")] {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(table["elements"][0]["value"], value);
+        // Only the value changes between capture and the first insert.
+        h.tree.borrow_mut()[0].value = Some("10".into());
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": format!("c{seq}"), "line": "type #1 \"0\"", "frame_seq": seq,
+                    "mode": "background", "element": {"table": table["table"], "n": 1}}]),
+        );
+        if seq == 1 {
+            assert_eq!(r[0]["error"], "stale_target");
+            assert!(h.acted.borrow().is_empty());
+        } else {
+            assert_eq!(r[0]["observed"]["via"], "ax-insert");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn an_insert_must_reconfirm_a_value_the_planner_saw() {
+    for before in [Some("1"), Some(""), None] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        h.tree.borrow_mut().push(AxNode {
+            role: "field".into(),
+            value: before.map(str::to_owned),
+            ..button("Quantity", [20, 20, 80, 30], true)
+        });
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        h.tree.borrow_mut()[0].value = None;
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": "type #1 \"0\"", "frame_seq": 1,
+                    "mode": "background", "element": {"table": table["table"], "n": 1}}]),
+        );
+        assert_eq!(h.ax_reads.borrow().len(), 2);
+        if before.is_some() {
+            assert_eq!(r[0]["error"], "stale_target");
+            assert!(h.acted.borrow().is_empty());
+        } else {
+            assert_eq!(r[0]["observed"]["via"], "ax-insert");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
 fn private_capture_stops_for_good_when_the_pid_is_reused() {
     let (mut c, mut brain, h) = session(Mode::DryRun, true);
     assert!(c.capture_once().unwrap());
