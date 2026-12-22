@@ -45,10 +45,12 @@ def input_diagnostics(observed: object) -> dict:
     if not isinstance(observed, dict):
         return {}
     result = {}
-    for key, maximum in (("front", 1), ("posted", 4096)):
+    for key, maximum in (("front", 1), ("posted", 4096), ("row_verified", 1), ("window_main", 1)):
         raw = observed.get(key)
         if isinstance(raw, str) and 1 <= len(raw) <= 4 and raw.isascii() and raw.isdecimal() and int(raw) <= maximum:
             result[key] = int(raw)
+    if observed.get("menu_state") in ("enabled", "disabled", "unknown"):
+        result["menu_state"] = observed["menu_state"]
     action = observed.get("ax_action")
     if action in ("AXOpenFinderItem", "AXOpen", "AXPressMenu"):
         result["ax_action"] = action
@@ -73,6 +75,7 @@ def input_diagnostics(observed: object) -> dict:
         "menu_command_mismatch",
         "menu_modifiers_unknown",
         "menu_disabled",
+        "menu_read_failed",
         "menu_no_press",
         "menu_changed",
         "row_changed",
@@ -599,6 +602,7 @@ class WireSink(Executor):
         self.stopping = lambda: False
         self.releasing = lambda: False
         self.live_action = None
+        self.strategy_guard = None
         self.display_read_only = False
         self.display_request = None
         self.display_versions: dict[int, int] = {}
@@ -850,6 +854,14 @@ class WireSink(Executor):
         ):
             s.desktop.send("input_refused", reason="no_frame_mapping")
             return ExecResult(cmd, error="no_frame_mapping")
+        if self.strategy_guard is not None:
+            # A newer image may still be waiting for its AX table. The old
+            # decision never goes on the wire. Re-observe before replanning.
+            if s.ring.seq > frame.seq:
+                return ExecResult(cmd, error="strategy_frame_advanced")
+            if not self.strategy_guard():
+                return ExecResult(cmd, error="stale_target")
+            item["single_window"] = True
         s.sent_cmd_id = s.cmd_id
         if action:
             sent_at = s.clock.now()
@@ -941,6 +953,17 @@ class WireSink(Executor):
             await s.emit("say", text=cmd.args["text"])
         observed = reply.get("observed")
         if (
+            _windows_desktop(s)
+            and cmd.verb == "open"
+            and not (
+                isinstance(observed, dict)
+                and observed.get("via") == "windows-app"
+                and observed.get("open") == "app"
+                and observed.get("opened_app") == cmd.args["text"]
+            )
+        ):
+            return ExecResult(cmd, error="focus_unverified")
+        if (
             goal
             and selecting
             and isinstance(observed, dict)
@@ -957,6 +980,7 @@ class WireSink(Executor):
                     "ax-press": "uia",
                     "ax-focus": "uia",
                     "ax-value": "uia",
+                    "windows-app": "native_open",
                 }.get(via)
                 if isinstance(via, str)
                 else None
@@ -1391,6 +1415,10 @@ class SessionBrain(Brain):
         if timing.extra.get("verify_only"):
             # The queue is closed. A negative receipt is retained for diagnostics,
             # but this request may still have opened the intended directory.
+            return
+        if error == "strategy_frame_advanced" and self.executor.strategy_guard is not None:
+            # Client proved that it posted nothing. Only the local policy may
+            # evaluate the newer frame; never replay the command here.
             return
         if error or timing.extra.get("verdict") == "deny":
             self._done_summary = None
