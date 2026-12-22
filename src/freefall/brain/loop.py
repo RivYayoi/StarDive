@@ -67,6 +67,9 @@ from .prompt import NAVIGATION_CHECK, build_context, folder_hint, system_prompt
 from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
+# Scope Portuguese to the selected speech language. Otherwise names such as
+# Ali and Dali can trigger a target question for unrelated requests.
+DEICTIC_PT = re.compile(r"\b(?:[nd]?(?:isso|isto|aquilo)|[nd]?(?:ess|est|aquel)[ea]s?|d?(?:aqui|ali))\b", re.I)
 # How long a run or batch that ends on an error, a cancel or a closed
 # connection waits for the move back and release that let go of the mouse.
 LET_GO_TIMEOUT_S = 3.0
@@ -664,7 +667,9 @@ class Brain:
     # --------------------------------------------------------------- grounding
     async def ground_target(self, utterance: str, frame: Frame) -> None:
         """Resolve 'this/that' to an AX element near the cursor via `target`."""
-        if not DEICTIC.search(utterance) or not self.ax_chain or not self.cursor or frame.display is None:
+        if not self.ax_chain or not self.cursor or frame.display is None:
+            return
+        if not DEICTIC.search(utterance) and not (self.cfg.language == "pt" and DEICTIC_PT.search(utterance)):
             return
         try:
             gx, gy = self.cursor()

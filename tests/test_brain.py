@@ -84,6 +84,33 @@ def test_target_decider_sees_the_newest_frame():
     assert decide.await_args.kwargs["images"] == [newest]
 
 
+@pytest.mark.parametrize(
+    ("language", "utterance", "questions"),
+    [
+        ("pt", "Clica nisso", ["target"]),
+        ("pt", "Fecha essa janela", ["target"]),
+        ("pt", "Digita aqui", ["target"]),
+        ("pt", "O que há naquela janela?", ["target"]),
+        ("pt", "Abre o Figma aí pra mim", []),
+        ("pt", "Role a página para baixo", []),
+        ("en", "Find the notes from Ali", []),
+        ("", "Look up Dali", []),
+        ("en", "Select this", ["target"]),
+    ],
+)
+def test_portuguese_pointing_words_respect_the_selected_language(language, utterance, questions):
+    brain, _, backend, decider = make('done "ok"\n', verify_done=False, language=language)
+    brain.cursor = lambda: (50, 30)
+    brain.ax_chain = lambda x, y: [AXElement("AXButton", "Save"), AXElement("AXWindow", "Editor")]
+    brain.transcript.append(utterance)
+    try:
+        asyncio.run(brain.run("Explain the control"))
+        assert [q for call in decider.calls for q in call["questions"]] == questions
+        assert not backend.posted
+    finally:
+        brain.tasks.close()
+
+
 def test_commands_dispatch_while_model_is_still_streaming():
     script = "click 10 10\n" + "x" * 200 + '\ndone "ok"\n'
     brain, provider, backend, _ = make(script, delay=0.005)
