@@ -16,14 +16,21 @@ def requested(task):
 
 def landmarks(frame):
     try:
+        with Image.open(BytesIO(frame.jpeg)) as image:
+            return _landmarks(frame, image)
+    except (ValueError, OSError):
+        return []
+
+
+def _landmarks(frame, image):
+    try:
         import numpy as np
     except ImportError:
         return []
     try:
-        with Image.open(BytesIO(frame.jpeg)) as image:
-            if image.size != (frame.width, frame.height):
-                return []
-            grey = np.asarray(image.convert("L"), dtype=np.int16)
+        if image.size != (frame.width, frame.height):
+            return []
+        grey = np.asarray(image.convert("L"), dtype=np.int16)
     except (ValueError, OSError):
         return []
     h, w = grey.shape
@@ -102,12 +109,14 @@ def review(before, after, point):
     ):
         return "unverified"
     x, y = point
-    if any(abs(a - x) <= 6 and abs(b - y) <= 6 for a, b in landmarks(after)):
-        return "still_visible"
-    box = (max(0, x - 140), y - 10, x - 24, y + 11)
     try:
-        with Image.open(BytesIO(before.jpeg)) as old, Image.open(BytesIO(after.jpeg)) as new:
-            diff = ImageChops.difference(old.crop(box).convert("L"), new.crop(box).convert("L"))
-            return "changed" if sum(diff.histogram()[32:]) >= 16 else "unverified"
+        # Reuse this JPEG for the comparison only when the landmark is gone.
+        with Image.open(BytesIO(after.jpeg)) as new:
+            if any(abs(a - x) <= 6 and abs(b - y) <= 6 for a, b in _landmarks(after, new)):
+                return "still_visible"
+            box = (max(0, x - 140), y - 10, x - 24, y + 11)
+            with Image.open(BytesIO(before.jpeg)) as old:
+                diff = ImageChops.difference(old.crop(box).convert("L"), new.crop(box).convert("L"))
+                return "changed" if sum(diff.histogram()[32:]) >= 16 else "unverified"
     except (OSError, ValueError):
         return "unverified"
