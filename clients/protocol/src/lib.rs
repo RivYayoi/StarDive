@@ -373,6 +373,9 @@ pub struct SessionCreated {
     /// Owner-only opt-in for segmented views. Absent for single-display clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_segments: Option<bool>,
+    /// Echo the push-to-talk end event ID on a speech fallback request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_fallback_id: Option<bool>,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -395,6 +398,8 @@ pub struct LabelUpdated {
     pub label: String,
     #[serde(default)]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nack_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -468,6 +473,8 @@ pub struct ErrorEvent {
     /// client may transcribe its own copy on device (the Mac app does).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech_fallback: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_end_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

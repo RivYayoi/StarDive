@@ -6,6 +6,7 @@ import json
 import math
 import ntpath
 import os
+import re
 import struct
 import sys
 import time
@@ -555,12 +556,13 @@ class Session:
             self.media_seq += 1
             await self.ws.send(HEADER.pack(kind, self.clock.now(), self.media_seq) + payload)
 
-    async def label(self, value):
+    async def label(self, value, *, nack_id=None):
         if value in ("Paused", "Listening"):
             self.held.clear()
-        if value != self.status:
+        # Two stops can bracket new PCM even when the label has not changed.
+        if value != self.status or (value == "Paused" and "audio.fallback_id" in self.capabilities):
             self.status = value
-            await self.emit("computer.label.updated", label=value)
+            await self.emit("computer.label.updated", label=value, **({"nack_id": nack_id} if nack_id else {}))
 
     async def request(self, key, kind, timeout, **data):
         if self.desktop and kind == "confirm.request":
@@ -676,6 +678,7 @@ class Session:
             voice_local=voice_stays_local(self.cfg),
             guide_points=True,
             discard_audio=True,
+            **({"speech_fallback_id": True} if "audio.fallback_id" in self.capabilities else {}),
             **({"display_segments": True} if self.display_inbox else {}),
             **({"routines": True} if "routines" in self.capabilities else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
@@ -953,7 +956,17 @@ class Session:
             return None
         return DisplayRequest(location.sources, read_only=True, unresolved=True)
 
-    async def listen(self, pcm, early=None, transcript: str | None = None, *, selection=None, pointer=None):
+    async def listen(
+        self,
+        pcm,
+        early=None,
+        transcript: str | None = None,
+        *,
+        selection=None,
+        pointer=None,
+        audio_end_id: str | None = None,
+    ):
+        fallback_id = None
         try:
             failure = None
             text = transcript
@@ -965,7 +978,12 @@ class Session:
                     self.telemetry.event("stt_early", wait_ms=round(early.stats.wait_ms, 1))
             if text is None:
                 # Silence is never transcribed (nor sent to a cloud speech service).
-                text = await self.transcribe(pcm) if heard_speech(pcm, 24000) else ""
+                text = ""
+                if heard_speech(pcm, 24000):
+                    # Only failure of this recording's transcription can request its local copy.
+                    fallback_id = audio_end_id
+                    text = await self.transcribe(pcm)
+                    fallback_id = None
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
@@ -993,6 +1011,7 @@ class Session:
                     "Not signed in to Raixis for speech to text. Sign in in Settings > Models or run `stardive login`, "
                     "or pick a speech model on this Mac in Settings > Voice. You can still type.",
                     fallback=True,
+                    audio_end_id=fallback_id,
                 )
             else:
                 await self.audio_error(
@@ -1004,6 +1023,7 @@ class Session:
                     f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
                     "a speech model on this Mac in Settings > Voice. You can still type.",
                     fallback=True,
+                    audio_end_id=fallback_id,
                 )
         except SpeechOff:
             if self.cfg.provider.startswith("ark:") and not is_ark_live_spec(self.cfg.provider):
@@ -1013,6 +1033,7 @@ class Session:
                     "restore the default Doubao desktop model and select Live A/V under Doubao Live. "
                     "For push to talk with a custom endpoint, select a local speech model.",
                     fallback=True,
+                    audio_end_id=fallback_id,
                 )
                 return
             # public #1220: a local planner sends no voice to a hosted service.
@@ -1022,6 +1043,7 @@ class Session:
                 "speech service. Pick a speech model on this computer in Settings > Voice, or set stt to "
                 "choose one. Nothing was sent. You can still type.",
                 fallback=True,
+                audio_end_id=fallback_id,
             )
         except AudioTooLong as exc:
             # DeepSeek takes 120 s at most: say so instead of failing silently.
@@ -1031,7 +1053,12 @@ class Session:
                 f"{exc.limit_s:.0f} s at a time. Nothing was sent. Say it in shorter parts, or type it.",
             )
         except LocalSpeechError as exc:
-            await self.audio_error(_fit(str(exc), "Speech model not ready. See Settings."), exc.detail, fallback=True)
+            await self.audio_error(
+                _fit(str(exc), "Speech model not ready. See Settings."),
+                exc.detail,
+                fallback=True,
+                audio_end_id=fallback_id,
+            )
         except MissingKey as exc:
             # Speech was recognized; the model has no key. Same code and words
             # as a typed request, so the app can send the user to Settings.
@@ -1042,9 +1069,12 @@ class Session:
                 failure or _transcription_error(self.cfg.stt, exc),
                 f"{type(exc).__name__}: {exc}"[:300],
                 fallback=failure is None,  # only when transcription itself failed
+                audio_end_id=fallback_id,
             )
 
-    async def audio_error(self, short: str, detail: str, fallback: bool = False) -> None:
+    async def audio_error(
+        self, short: str, detail: str, fallback: bool = False, *, audio_end_id: str | None = None
+    ) -> None:
         """A push-to-talk failure: `short` is the whole line the app's overlay
         shows (at most OVERLAY_CHARS), `detail` the reason, kept for brain.log.
         `fallback`: this computer's speech-to-text could not transcribe the
@@ -1052,7 +1082,13 @@ class Session:
         (`speech_fallback`, Apple's on-device speech on macOS)."""
         self.last_error = detail
         log(f"push to talk: {short} {redact(detail)}" if detail != short else f"push to talk: {short}")
-        await self.emit("error", code="audio", message=short, **({"speech_fallback": True} if fallback else {}))
+        fields: dict[str, object] = {}
+        if fallback:
+            if "audio.fallback_id" not in self.capabilities:
+                fields["speech_fallback"] = True
+            elif audio_end_id is not None and not self.stopping and not self._closed:
+                fields.update(speech_fallback=True, audio_end_id=audio_end_id)
+        await self.emit("error", code="audio", message=short, **fields)
 
     def _lookup_task(self, key: object) -> Task | None:
         # Never truncate a fractional id or treat True as task 1. The wire
@@ -1071,6 +1107,16 @@ class Session:
         # of a new request may reopen desktop commands without a voice reply.
         if isinstance(self.live, SeedRealtimeAgent):
             await self.emit("live.activity", who="user", active=False, manual_input=True)
+
+    def _speech_event_id(self, event) -> str | None:
+        key = event.get("id")
+        if (
+            "audio.fallback_id" in self.capabilities
+            and isinstance(key, str)
+            and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", key)
+        ):
+            return key
+        return None
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
@@ -1145,8 +1191,10 @@ class Session:
                 pointer = self.request_pointer = _point(d.get("pointer"))
                 early, self.early = self.early, None
                 selection = self._guide_selection(d.get("guide_points"))
+                # The next press can arrive before this task finishes. Keep its ID with the PCM.
+                end_id = self._speech_event_id(event)
                 self.transcription = asyncio.create_task(
-                    self.listen(bytes(self.audio), early, selection=selection, pointer=pointer)
+                    self.listen(bytes(self.audio), early, selection=selection, pointer=pointer, audio_end_id=end_id)
                 )
                 self.drop_audio()
             case "input.text.append":
@@ -1219,6 +1267,8 @@ class Session:
             case "computer.input.nack":
                 if isinstance(self.live, SeedRealtimeAgent):
                     await self.live.takeover("escape" if d.get("scope") == "escape" else "input")
+                elif d.get("scope") == "escape" and (nack_id := self._speech_event_id(event)):
+                    await self.stop(nack_id=nack_id)
                 else:
                     await self.stop()
                 if d.get("scope") == "escape":
@@ -2731,7 +2781,7 @@ class Session:
         self.job = asyncio.create_task(run())
         return self.job
 
-    async def stop(self, notify=True):
+    async def stop(self, notify=True, *, nack_id=None):
         async with self._stop_lock:
             self.stopping = True
             self._invalidate_observations()
@@ -2775,7 +2825,10 @@ class Session:
                 try:
                     await self.publish_tasks()
                 finally:
-                    await self.label("Paused")
+                    if nack_id is None:
+                        await self.label("Paused")
+                    else:
+                        await self.label("Paused", nack_id=nack_id)
 
     def _capture_active(self) -> bool:
         return (
