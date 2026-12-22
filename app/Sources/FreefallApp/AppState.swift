@@ -688,6 +688,7 @@ final class AppState: ObservableObject {
             HistoryStore.shared.save(tasks, session: brainSession)
         }
         brainSession = nil
+        brainReportsTranscriptionOff = false
     }
 
     private var canRestoreDraft: Bool {
@@ -869,7 +870,11 @@ final class AppState: ObservableObject {
         }
     }
     var forcedMode: InputMode?
-    var session: ClientSession?
+    var session: ClientSession? {
+        didSet {
+            if oldValue !== session && brainReportsTranscriptionOff { brainReportsTranscriptionOff = false }
+        }
+    }
     let mic: any MicrophoneStreaming
     var audioSeq: UInt32 = 0
     /// Monotonic clock for the microphone arrival watchdog; replaced in tests.
@@ -1049,6 +1054,8 @@ final class AppState: ObservableObject {
     /// What the connected brain says about its speech-to-text
     /// (`session.created.voice_local`); nil before it says so or for an older brain.
     @Published var brainReportsVoiceLocal: Bool?
+    /// Only the primary push-to-talk transcriber. Local fallback and Live are separate.
+    @Published private(set) var brainReportsTranscriptionOff = false
     /// A same-service override can change the planner without changing the disclosure.
     private var reportedPlanner: String?
     /// The planner, safety check and speech-to-text the connected brain
@@ -1619,6 +1626,9 @@ final class AppState: ObservableObject {
                 self.showDisclosure()
                 return
             }
+            // Match the service name before the first colon, as in split_spec.
+            let speechVendor = created.stt?.prefix { $0 != ":" }.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.brainReportsTranscriptionOff = !self.firstLook && speechVendor?.lowercased() == "off"
             self.rememberedTaskIDs.removeAll()
             if !self.firstLook { self.sendMemory() }  // before any queued request, so its plan gets it
             if !self.usesSeedModel || self.quietSessions || self.firstLook {
