@@ -137,6 +137,14 @@ enum TaskBook {
         return tasks.firstIndex { $0.state == "active" && ($0.run?.hasPrefix(prefix) ?? false) }
     }
 
+    /// Stop, step updates and approvals belong to the connected session.
+    /// Offline previews have neither a session ID nor a run key.
+    static func current(status: ConnectionStatus, session: String?, in tasks: [TaskRecord]) -> TaskRecord? {
+        guard status == .connected else { return nil }
+        guard let session else { return tasks.first { $0.run == nil && $0.state == "active" } }
+        return activeIndex(session: session, in: tasks).map { tasks[$0] }
+    }
+
     /// Records a finished command as a step of the active task, matching
     /// command ids within that record only.
     static func record(_ step: Step, session: String?, in tasks: inout [TaskRecord]) {
@@ -1353,7 +1361,7 @@ final class AppState: ObservableObject {
         return "\(p.name) needs a key. Paste it in Settings > Models."
     }
 
-    var current: TaskRecord? { tasks.first { $0.state == "active" } }
+    var current: TaskRecord? { TaskBook.current(status: status, session: brainSession, in: tasks) }
     var recent: [TaskRecord] { Array(tasks.filter { $0.state != "active" }.prefix(3)) }
 
     // MARK: - Session
