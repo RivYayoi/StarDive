@@ -125,7 +125,7 @@ class RaixisProvider(ArkProvider):
                 error_prefix="Raixis",
                 transcript=transcript,
                 vendor="raixis",
-                sse=partial(sse_json, map_http_error=_gateway_error),
+                sse=partial(sse_json, map_http_error=_gateway_error, read_responses_tail=True),
             )
             retry_with_refresh = False
             try:
