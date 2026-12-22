@@ -128,18 +128,20 @@ def test_url_is_not_compared_to_the_frontmost_app_name():
 
 @pytest.mark.parametrize("background", [True, False])
 @pytest.mark.parametrize(
-    "kind, changed, dry, hint",
+    "address, kind, changed, dry, hint",
     [
-        ("url", False, False, True),
-        ("url", True, False, False),
-        ("url", False, True, False),
-        (None, False, False, False),
+        ("https://example.org/page", "url", False, False, True),
+        ("HTTP://example.org/page", "url", False, False, True),
+        ("https://example.org/page", "url", True, False, False),
+        ("https://example.org/page", "url", False, True, False),
+        ("https://example.org/page", None, False, False, False),
+        ("https://example.org/page", "app", False, False, False),
+        ("mailto:info@example.org", "url", False, False, False),
     ],
 )
-def test_open_link_feedback_needs_an_ack_and_no_visible_change(background, kind, changed, dry, hint):
+def test_open_link_feedback_needs_an_ack_and_no_visible_change(background, address, kind, changed, dry, hint):
     from freefall.types import Frame
 
-    address = "https://example.org/page"
     brain, provider, backend, _ = make(
         [f'open "{address}"\n', 'say "Where is the page?"\n'],
         platform="macos",
@@ -165,6 +167,7 @@ def test_open_link_feedback_needs_an_ack_and_no_visible_change(background, kind,
     feedback = next((line for line in context.splitlines() if line.startswith("Feedback: ")), "")
     assert ("accepted the link request" in feedback) is hint
     assert address not in feedback
+    assert "Keys and typing now go to it" not in feedback
     assert not backend.posted
 
 
