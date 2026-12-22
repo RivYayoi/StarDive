@@ -127,3 +127,17 @@ confirmation and client acknowledgment. An unresolved step passes the
 original request and progress to the configured planner. A denial, a stop
 or an uncertain acknowledgment ends the run. Guide never acts. Clients
 without this capability keep the ordinary task flow.
+
+### Scoped directory lookup (macOS, ax.directory)
+
+Only with the advertised capability, send an ax.query with
+directory_frame and either directory_names plus directory_gesture (open, double,
+shortcut) or a previous directory_token for readback. No app override.
+Screen capture searches only the input display. Private capture requires the
+live capture binding and checks its process instance before any AX read. Responses
+contain directory_status and, on a unique match, an opaque dir_ token and one
+numbered rectangle. No URL or other window's text crosses the wire.
+Use open_folder {table: token, n: 1} on the corresponding point, preview, double,
+or select then Command-O. The client checks the process instance, window, row,
+frame and gesture again. Never replay an uncertain input. Other clients never
+advertise this capability and receive only ordinary queries.

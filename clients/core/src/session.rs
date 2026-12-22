@@ -572,8 +572,13 @@ impl<T: Transport> Client<T> {
                 )?;
             }
             BrainEvent::AxQuery(q) => {
-                // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
+                // A directory query cannot be satisfied by a general AX tree.
+                let directory = q.directory_frame.is_some()
+                    || q.directory_names.is_some()
+                    || q.directory_token.is_some()
+                    || q.directory_gesture.is_some();
+                let binding = if directory { None } else { self.binding() };
+                let (elements, frame) = match (binding, self.frames.back().map(|(_, m)| *m)) {
                     (Some(target), Some(m)) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
                         (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
@@ -587,6 +592,8 @@ impl<T: Transport> Client<T> {
                 self.send(
                     ev::AX_RESULT,
                     &AxResult {
+                        directory_status: None,
+                        directory_token: None,
                         query_id: q.query_id.clone(),
                         app,
                         elements,
