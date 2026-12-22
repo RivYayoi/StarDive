@@ -5,7 +5,9 @@
 
 <p align="center"><img width="348" src="assets/stardive-island-zh.png" alt="macOS 上的 Agent Island 正在听，可随时开口打断"></p>
 
-**StarDive** 基于 [Freefall](https://github.com/walidboulanouar/freefall)，由 [Starixs](https://github.com/starixs/StarDive) 独立维护。Mac 和 Windows 桌面版都支持中文语音和文字指令。你可以让豆包 Seed 2.2 Turbo 看你共享的画面、指出按钮、预演步骤，也可以授权它点击和输入。
+**StarDive** 由 [Starixs](https://github.com/starixs/StarDive) 基于 [Freefall](https://github.com/walidboulanouar/freefall) 独立开发，针对 macOS 和 Windows 上的中文语音操作做了优化。你可以用语音或文字让它指出按钮、预演步骤，也可以授权它帮你点击和输入。
+
+StarDive 用字节跳动的豆包 Seed 2.2 Turbo 理解你共享的画面并规划操作。想把录音留在本机，可以选用阿里通义千问 Qwen3-ASR 转写语音。
 
 <a id="install"></a>
 

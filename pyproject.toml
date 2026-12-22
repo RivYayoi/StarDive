@@ -5,10 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "stardive"
 version = "0.0.14"
-description = "Mandarin voice control for macOS and Windows with Doubao Seed, plus a Linux command-line client"
+description = "Mandarin voice control for macOS and Windows with Doubao Seed and optional local Qwen3-ASR, plus a Linux CLI"
 maintainers = [{ name = "Starixs" }]
 keywords = [
-  "StarDive", "Doubao Seed", "Volcengine Ark", "macOS", "Windows", "Mandarin voice agent",
+  "StarDive", "Doubao Seed", "Qwen3-ASR", "Volcengine Ark", "macOS", "Windows", "Mandarin voice agent",
   "computer use", "desktop automation", "豆包", "中文语音控制",
 ]
 readme = "README.md"

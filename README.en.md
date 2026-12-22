@@ -5,7 +5,9 @@
 
 <p align="center"><img width="348" src="assets/stardive-island-en.png" alt="Agent Island on macOS listening, with a Stop button"></p>
 
-**StarDive** is built on [Freefall](https://github.com/walidboulanouar/freefall) and maintained independently by [Starixs](https://github.com/starixs/StarDive). The macOS and Windows desktop apps take voice or text instructions and use Doubao Seed 2.2 Turbo to understand the screen you share. You choose when to allow input.
+[Starixs](https://github.com/starixs/StarDive) built **StarDive** on [Freefall](https://github.com/walidboulanouar/freefall) and optimized it for Mandarin voice control on macOS and Windows. Speak or type a request to find a button, preview the steps or authorize a click or keystroke.
+
+StarDive uses ByteDance’s Doubao Seed 2.2 Turbo to interpret the screen you share and plan actions. To keep recordings on your device, you can choose Alibaba’s Qwen3-ASR for local transcription.
 
 <a id="install"></a>
 
