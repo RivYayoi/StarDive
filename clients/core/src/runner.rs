@@ -365,15 +365,16 @@ pub fn run_with_output(
         output(NO_SCREEN_SENT.into());
         return Ok(());
     }
-    // Real runs: the user accepts the recipients before the first frame.
-    if let Some(gate) = &mut hooks.consent {
-        // A brain on another machine receives the screen itself.
-        let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
-        recipients.extend(disclosure::brain_recipient(&a.brain));
-        c.during_consent(|prompt| gate.check_with_prompt(&recipients, &mut output, prompt))?;
-    }
+    let ready = ready_to_share(&mut c, hooks.consent.as_mut(), &created, &a.brain, &mut output)?;
     if desktop {
         println!("SD verified");
+    }
+    if !ready {
+        if desktop {
+            println!("SD terminal escape");
+        }
+        output("stopped: Esc pressed twice".into());
+        return Ok(());
     }
     let sent = c.capture_once().map_err(|e| {
         if a.text.is_some() {
@@ -488,6 +489,24 @@ pub fn run_with_output(
         output(line);
     }
     outcome
+}
+
+/// A stop can arrive while the terminal is asking, or before a remembered
+/// answer is used. Drain it once, before the first frame, task or Live turn.
+fn ready_to_share<T: Transport + Send>(
+    c: &mut Client<T>,
+    gate: Option<&mut consent::Gate>,
+    created: &crate::protocol::SessionCreated,
+    url: &str,
+    output: &mut dyn FnMut(String),
+) -> Result<bool, String> {
+    if let Some(gate) = gate {
+        let mut recipients = disclosure::recipients(created, &disclosure::env_base_url);
+        recipients.extend(disclosure::brain_recipient(url));
+        c.during_consent(|prompt| gate.check_with_prompt(&recipients, output, prompt))?;
+    }
+    c.poll_user()?;
+    Ok(!c.stopped())
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
@@ -716,6 +735,40 @@ fn stay_connected<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_before_sharing_applies_with_or_without_a_prompt() {
+        use crate::safety::{UserEvent, UserEventKind};
+        use crate::transport::{Incoming, mem_pair};
+
+        let created = serde_json::from_value(serde_json::json!({"session":"s", "brain":"fixture"})).unwrap();
+        for (prompt, yes) in [(true, false), (false, true), (false, false)] {
+            let (wire, mut peer) = mem_pair();
+            let (backends, handles) = fakes::backends(Some(FAKE_TARGET));
+            let mut client = Client::new(ClientConfig::new("fixture"), wire, backends);
+            let mut gate = (prompt || yes).then(|| consent::Gate::new(None, yes, Box::new(|_| Some("yes".into()))));
+            let mut events = vec![];
+            for t in [1.0, 1.1] {
+                events.push(UserEvent {
+                    kind: UserEventKind::KeyDown { escape: true },
+                    tag: 0,
+                    t,
+                });
+            }
+            client.set_user_monitor(Box::new(move || std::mem::take(&mut events)));
+            assert!(!ready_to_share(&mut client, gate.as_mut(), &created, DEFAULT_BRAIN_URL, &mut |_| {}).unwrap());
+            assert!(client.stopped());
+            assert_eq!(*handles.grabs.borrow(), 0);
+            assert!(handles.ax_reads.borrow().is_empty() && handles.posted.borrow().is_empty());
+            let Some(Incoming::Text(line)) = peer.recv(Duration::ZERO).unwrap() else {
+                panic!("missing stop notification");
+            };
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(msg["type"], "computer.input.nack");
+            assert_eq!(msg["data"]["scope"], "escape");
+            assert!(peer.recv(Duration::ZERO).unwrap().is_none());
+        }
+    }
 
     #[test]
     fn log_lines_prefix_each_line_and_count_repeats() {
