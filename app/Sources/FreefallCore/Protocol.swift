@@ -273,6 +273,8 @@ public struct LiveActivity: Codable, Equatable, Sendable {
 }
 
 public struct AXQuery: Codable, Equatable, Sendable {
+    public var directory_side: String?
+    public var directory_app: String?
     public var directory_names: [String]?
     public var directory_frame: UInt32?
     public var directory_gesture: String?

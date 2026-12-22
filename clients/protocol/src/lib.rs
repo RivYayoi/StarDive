@@ -481,6 +481,10 @@ pub struct AxQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_names: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_gesture: Option<String>,
