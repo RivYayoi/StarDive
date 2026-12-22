@@ -21,6 +21,15 @@ OLLAMA_PORT = 11434
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
 
 
+def _chat_completions_url(base_url: str) -> str:
+    """Accept an API base or a full gateway route, keeping the query intact."""
+    parts = urlsplit(base_url)
+    path = parts.path.rstrip("/")
+    if not path.endswith("/chat/completions"):
+        path += "/chat/completions"
+    return parts._replace(path=path).geturl()
+
+
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
     out: list[dict] = [{"role": m.role, "content": m.content} for m in messages]
     if images:
@@ -116,7 +125,7 @@ class OpenAICompatibleProvider:
         self.timing = StreamTiming()
         received = False
         async for ev in sse_json(
-            f"{self.base_url}/chat/completions",
+            _chat_completions_url(self.base_url),
             headers=self.headers(),
             payload=self.payload(messages, images, max_tokens),
             timing=self.timing,
