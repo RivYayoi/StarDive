@@ -201,6 +201,19 @@ def test_freefall_brain_cmd_works_by_name_from_path():
         assert needle in CHECK, needle
 
 
+def test_start_menu_rejects_arguments_before_the_connection_check():
+    # Freefall #2555: the menu silently ignored a requested fake provider.
+    before_probe, _ = START.split('if not exist "%CLIENT%"', 1)
+    assert 'if not "%~1"=="" goto unsupported_args' in before_probe
+    assert 'if not "%1"=="" goto unsupported_args' in before_probe
+    usage = START.split("\n:unsupported_args\n")[1]
+    assert "%*" not in START and "%" not in usage
+    assert "echo   stardive-windows.exe --help" in usage
+    assert "echo   stardive-brain.cmd --help" in usage
+    assert "fake:demo" not in usage and "--self-test" not in usage
+    assert usage.rstrip().endswith("exit /b 2")
+
+
 def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     assert START.isascii()
     lines = [ln.strip() for ln in START.splitlines() if not ln.strip().lower().startswith(("rem", "echo"))]
@@ -264,7 +277,7 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
     script = script.replace(token_call, "echo 0000000000000000000000000000000000000000000000000000000000000000")
     assert script.count('call "%CLIENT%" --fake') == 2 and "TASK-PROMPT" in script and 'start "' not in script
 
-    def run(codes, default=0, *, client=True, brain=True, python=True, env=None):
+    def run(codes, default=0, *, client=True, brain=True, python=True, env=None, args=()):
         here = tmp_path / f"case {len(list(tmp_path.iterdir()))}" / "Free fall (x86) & co"
         (here / "bin").mkdir(parents=True)
         (here / "stardive.cmd").write_text(script, encoding="ascii")
@@ -282,7 +295,7 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
             (here / "brain/python/python.exe").write_bytes(b"MZ")
         # stdin from nul: timeout and pause return at once.
         done = subprocess.run(
-            ["cmd.exe", "/d", "/c", "call", str(here / "stardive.cmd")],
+            ["cmd.exe", "/d", "/c", "call", str(here / "stardive.cmd"), *args],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -294,13 +307,27 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
         started = here / "started.txt"
         if started.exists():
             assert started.read_text().split() == ["0" * 64, "ws://127.0.0.1:8765/v1/session"]
-        return done.returncode, done.stdout, probes, started.exists()
+        return done.returncode, done.stdout + done.stderr, probes, started.exists()
 
     def stopped(result, *named):
         code, out, _, started = result
         assert code == 1 and "StarDive is ready" not in out and "TASK-PROMPT" not in out and not started, out
         for text in named:
             assert text in out, (text, out)
+
+    # Without the argument guard these codes would launch a brain and prompt.
+    for args in (
+        ("run", "--provider", "fake:demo", "--decider", "local", "--text", "PRIVATE TASK"),
+        ("doctor",),
+        ("--help",),
+        ("PRIVATE TASK & notes",),
+        ("",),
+        ("", "PRIVATE TASK"),
+    ):
+        code, out, probes, started = run([1, 0], args=args)
+        assert code == 2 and probes == 0 and not started, out
+        assert "PRIVATE TASK" not in out and "TASK-PROMPT" not in out, out
+        assert "stardive-brain.cmd --help" in out and "stardive-windows.exe --help" in out, out
 
     client = "Free fall (x86) & co\\bin\\stardive-windows.cmd"
     stopped(run([], client=False), "client is missing", client)

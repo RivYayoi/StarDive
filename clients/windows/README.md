@@ -158,6 +158,13 @@ to start it on loopback, and `stardive.cmd`, the Start menu entry. Only
 folder up: `stardive-brain.cmd` (arguments pass through, e.g. `--port 8799`)
 and `stardive-windows` both work by name in a new terminal (public #1105).
 
+- **Start menu or terminal.** Open `stardive.cmd` without arguments for the
+  task prompt. With arguments it exits with code 2 before checking the
+  connection. In a new terminal, run `stardive-windows.exe --help` for client
+  options or `stardive-brain.cmd --help` for server options. The client's
+  `--fake` option simulates the desktop only. It does not select a model.
+  `run` and `doctor` are Python CLI commands.
+
 - **Started by hand.** `stardive-windows` run from a terminal, without
   `--fake`, starts the bundled brain itself when nothing listens at `--brain`
   (public #1213: it used to stop at "connection refused"). It finds the brain

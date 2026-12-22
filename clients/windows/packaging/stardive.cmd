@@ -5,6 +5,9 @@ rem Windows client in its default mode, dry-run: nothing is clicked or typed.
 rem No program of its own: cmd.exe runs this, and the brain runs through
 rem stardive-brain.cmd (python.exe -I -B).
 setlocal EnableExtensions DisableDelayedExpansion
+rem Check only the first argument. The second check catches an explicit "".
+if not "%~1"=="" goto unsupported_args
+if not "%1"=="" goto unsupported_args
 title StarDive
 set "HERE=%~dp0"
 set "CLIENT=%HERE%bin\stardive-windows.exe"
@@ -120,3 +123,11 @@ set "TASK=!TASK:"=!"
 endlocal
 echo.
 goto ask
+
+:unsupported_args
+echo stardive.cmd takes no arguments. Open it without options for the task prompt.
+echo The run and doctor commands require the Python CLI.
+echo For client and server options, run these commands in a new terminal.
+echo   stardive-windows.exe --help
+echo   stardive-brain.cmd --help
+exit /b 2
