@@ -87,6 +87,29 @@ def test_speaking_again_after_the_pause_discards_the_early_transcript():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("tail,expected", [(voiced(20), None), (quiet(20), "search for jev")])
+def test_release_checks_the_last_incomplete_window(tail, expected):
+    async def run():
+        early = EarlyTranscriber(CountingSTT(), RATE)
+        feed_all(early, voiced(600), quiet(300), tail)
+        assert early.stats.started == 1
+        assert await early.take() == expected
+
+    asyncio.run(run())
+
+
+def test_a_window_straddling_the_snapshot_checks_only_new_audio():
+    async def run(covered, tail, expected):
+        early = EarlyTranscriber(CountingSTT(), RATE)
+        # At 880 ms the snapshot contains the first 10 ms of the next window.
+        feed_all(early, voiced(600), quiet(270) + covered, tail)
+        assert early.stats.started == 1
+        assert await early.take() == expected
+
+    asyncio.run(run(quiet(10), tone(20, -51), None))
+    asyncio.run(run(voiced(10), quiet(20), "search for jev"))
+
+
 def test_a_soft_last_word_over_a_fan_drops_the_early_transcript():
     """The reviewer's probe on #280: a fan at -48 dBFS, the request at -30, a
     pause, then its end said softly at -40. -40 is under the voice threshold
