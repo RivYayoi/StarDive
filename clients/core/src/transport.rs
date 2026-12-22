@@ -258,6 +258,12 @@ impl Transport for WsTransport {
                 Ok(Message::Binary(b)) => Ok(Some(Incoming::Binary(b.to_vec()))),
                 Ok(Message::Close(frame)) => {
                     self.close_reason = frame.map(|f| f.reason.to_string()).filter(|r| !r.is_empty());
+                    // A peer Close queues a reply. The caller drops us on Closed,
+                    // so try it now without losing the reason if the peer is gone.
+                    let socket = &self.ws.get_ref().tcp;
+                    if socket.set_write_timeout(Some(Duration::from_millis(100))).is_ok() {
+                        let _ = self.ws.flush();
+                    }
                     Ok(Some(Incoming::Closed))
                 }
                 Ok(_) => continue, // ping/pong: tungstenite answers on the next write
@@ -396,6 +402,65 @@ mod tests {
     #[test]
     fn a_huge_timeout_does_not_overflow() {
         assert!(deadline_after(Duration::MAX) > Instant::now());
+    }
+
+    // Preload the Close into the reader channel and observe the client's bytes
+    // on a loopback socket. No second WebSocket read or explicit client flush.
+    fn close_bytes(sent_first: bool, broken: bool) -> Vec<u8> {
+        use tungstenite::protocol::Role;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (tx, rx) = sync_channel(1);
+        // Server Close, normal status (1000), UTF-8 reason "finished".
+        tx.send(Ok(b"\x88\x0a\x03\xe8finished".to_vec())).unwrap();
+        let pipe = Pipe {
+            tcp,
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+            done: false,
+            err: None,
+            block_until: None,
+        };
+        let mut t = WsTransport {
+            ws: WebSocket::from_raw_socket(pipe, Role::Client, None),
+            close_reason: None,
+        };
+        if sent_first {
+            t.ws.close(None).unwrap();
+        }
+        if broken {
+            t.ws.get_ref().tcp.shutdown(Shutdown::Write).unwrap();
+        }
+        assert_eq!(t.recv(Duration::ZERO).unwrap(), Some(Incoming::Closed));
+        assert_eq!(t.close_reason().as_deref(), Some("finished"));
+        drop(t);
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn ws_close_replies_once_before_drop() {
+        use tungstenite::protocol::{Role, frame::coding::CloseCode};
+
+        let bytes = close_bytes(false, false);
+        assert_eq!(bytes.len(), 8 + "finished".len()); // masked header, code, reason
+        let mut peer = WebSocket::from_raw_socket(io::Cursor::new(bytes), Role::Server, None);
+        let Message::Close(Some(frame)) = peer.read().unwrap() else {
+            panic!("expected a close reply");
+        };
+        assert_eq!(frame.code, CloseCode::Normal);
+        assert_eq!(frame.reason.as_str(), "finished");
+    }
+
+    #[test]
+    fn ws_close_does_not_reply_twice_or_lose_a_reason_on_write_failure() {
+        assert_eq!(close_bytes(true, false).len(), 6); // only the client's original empty Close
+        assert!(close_bytes(false, true).is_empty());
     }
 
     /// A brain on a loopback port that runs `serve` on the accepted socket.
