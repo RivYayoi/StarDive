@@ -16,8 +16,10 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native import apps, dismissible_dialog, focus_bound_app, screens, u
+from freefall.windows_timing import Timeline
 from freefall.config import ARK_SEED, RAIXIS_SEED, DEFAULT_BASE_URLS
 from freefall.raixis_auth import _windows_session_bytes
+from freefall.windows_pipe import lines
 
 ROOT = Path(__file__).resolve().parent
 CLI = [sys.executable, "-I", "-B", "-X", "utf8", "-u", "-m", "freefall.cli"]
@@ -78,8 +80,7 @@ def read_request():
             continue
         body.extend(stream.read(end + 1))
         req = json.loads(body)
-        # Other operations continue to use the buffered stream as before.
-        extra = stream.read(len(block) - end - 1) if req.get("op") == "voice" else b""
+        extra = stream.read(len(block) - end - 1) if req.get("op") in ("voice", "live", "task") else b""
         return req, extra
     raise EOFError
 
@@ -255,7 +256,7 @@ def key_settings(req):
     path = key_path(provider)
     try:
         if op == "remove":
-            if not confirm("移除密钥", f"从当前 Windows 用户中移除星潜保存的 {label} API Key？"):
+            if not confirm("移除密钥", f"从当前 Windows 用户中移除 StarDive 保存的 {label} API Key？"):
                 raise Failure("已取消移除。")
             path.unlink(missing_ok=True)
             return dict(saved=False)
@@ -303,8 +304,21 @@ def problem(message, provider="raixis"):
     return "模型请求未完成，请检查网络和服务状态。"
 
 
+REFUSAL_DETAILS = {
+    "hit": "点击位置在共享范围外，或被其他窗口遮挡。已停止，请核对目标。",
+    "landing": "实际光标偏离目标，已阻止按下。请核对已执行的步骤。",
+    "changed": "落点处的窗口已变化，已阻止按下。请核对已执行的步骤。",
+    "keys": "目标未取得前台焦点，按键未发送。",
+    "typing": "输入时窗口发生切换，已停止。请检查已输入的内容。",
+    "interrupted": "检测到接管或窗口变化，已停止操作。",
+    "element_disabled": "目标控件当前不可用，已停止操作。",
+}
+
+
 def live_problem(code, message, refusal=None):
     """The desktop may refuse an action after a valid response from the gateway."""
+    if refusal in REFUSAL_DETAILS:
+        return REFUSAL_DETAILS[refusal]
     if refusal in ("no_frame_mapping", "stale_target", "frame_changed"):
         return "画面已变化，未执行该步。请核对当前画面，已执行的步骤不会自动撤销。"
     if refusal == "ambiguous_app":
@@ -442,7 +456,10 @@ def terminal(output, code):
 
 
 class Task:
-    def __init__(self):
+    def __init__(self, extra=b""):
+        self.extra = extra
+        self.startup_lock = threading.Lock()
+        self.awaiting_live = True
         self.service = self.client = None
         self.cancelled = threading.Event()
         self.failure = ""
@@ -457,6 +474,9 @@ class Task:
         self.pending_prompt = None
         self.needs_input = False
         self.trace_lock = threading.Lock()
+        self.timeline = None
+        self.first_pcm = True
+        self.partial_received = False
         self.live_id = None
         self.live_ready = False
         self.live_error = None
@@ -472,6 +492,9 @@ class Task:
         # Only fixed internal codes. Replace the previous run, never persist text or pixels.
         with self.trace_lock:
             self.trace.append([round((time.monotonic() - self.start) * 1000), phase])
+            if self.timeline is not None:
+                self.timeline.add(phase, legacy=self.trace[-120:])
+                return
             try:
                 dest = Path.home() / ".stardive" / "desktop-last.json"
                 dest.parent.mkdir(exist_ok=True)
@@ -494,7 +517,15 @@ class Task:
         for line in output.splitlines():
             if line in ("SD verified", "SD accepted", "SD refused"):
                 self.record(line[3:])
+            elif line in ("SD landing uia_focus", "SD landing uia_hit", "SD landing visual_hit", "SD landing settled"):
+                self.record(line[3:].replace(" ", "_"))
+        if expired and self.live_id:
+            self.record("live_watchdog")
+            raise Failure("本机执行端在 345 秒内未退出，已停止通话。最后一步结果待核对，请勿重复提交。")
         state = "timeout" if expired else terminal(output, code)
+        if self.live_id and "SD live_limit" in output.splitlines() and state == "done":
+            self.record("live_limit")
+            return dict(text="本次通话已满 5 分钟，已停止共享。请核对最后一步。", limit=True)
         if state == "task_stopped":
             if self.approval_error:
                 state = self.approval_error
@@ -505,6 +536,8 @@ class Task:
                 raise Failure(self.failure)
         if state != "done":
             self.record("stopped_after_approval" if state == "approval_stale" else state)
+            if state in ("refused", "task_stopped") and self.refusal in REFUSAL_DETAILS:
+                raise Failure(REFUSAL_DETAILS[self.refusal])
             raise Failure(REASONS[state])
         self.record("needs_input" if self.needs_input else "done")
         return dict(text="\n".join(self.answers) or "任务已结束，请核对结果。", needs_input=self.needs_input)
@@ -518,7 +551,7 @@ class Task:
     def commands(self):
         reason = "pipe"
         try:
-            for line in sys.stdin.buffer:
+            for line in lines(sys.stdin.buffer, self.extra):
                 data = json.loads(line)
                 if data.get("stop"):
                     reason = "manual"
@@ -541,6 +574,10 @@ class Task:
                                 try:
                                     self.service.stdin.write((json.dumps({"pcm": pcm}) + "\n").encode())
                                     self.service.stdin.flush()
+                                    if self.first_pcm:
+                                        self.first_pcm = False
+                                        if self.timeline:
+                                            self.timeline.add("first_pcm")
                                 except (OSError, ValueError):
                                     # A final audio chunk can race service shutdown. Keep reading
                                     # stop requests and let run_once return the native result.
@@ -624,6 +661,15 @@ class Task:
             # The service can exit while the dialog is closing. Never retry.
             self.record("approval_pipe_closed")
 
+    def expire_live_start(self):
+        with self.startup_lock:
+            if not self.awaiting_live or self.cancelled.is_set() or self.client.poll() is not None:
+                return
+            self.awaiting_live = False
+            self.live_error = "连续语音启动超时，已停止。请检查语音服务后重试。"
+            self.record("live_start_timeout")
+            self.client.kill()
+
     def events(self):
         try:
             self.read_events()
@@ -647,7 +693,23 @@ class Task:
             msg = json.loads(line[5:])
             event, ident = msg.get("event"), msg.get("id")
             text = str(msg.get("text", ""))
-            if event == "private_context":
+            if event == "timing":
+                if self.timeline is not None:
+                    self.timeline.service(msg)
+                continue
+            if event in ("mic_loading", "mic_ready", "mic_failed") and self.live_id:
+                self.record(event)
+                if event == "mic_failed":
+                    self.live_error = "本机人声模型加载失败，请检查声纹设置和模型文件。"
+                elif event == "mic_loading":
+                    emit("status", text="正在加载本机人声模型")
+            elif event == "speech_stage" and self.live_id and self.provider == "raixis":
+                stage = msg.get("stage")
+                if stage in ("onset", "checking", "recognizing", "preview", "preview_error", "understood", "ignored"):
+                    self.record("speech_" + stage)
+                    if stage != "preview_error":
+                        emit("live", stream=self.live_id, kind="speech", stage=stage, text=text[:400])
+            elif event == "private_context":
                 emit("private_context", value=msg["value"])
             elif event == "live" and self.live_id:
                 kind = msg.get("kind")
@@ -661,7 +723,11 @@ class Task:
                     if self.reply_voice and self.live_ready and answer:
                         self.queue_reply(answer)
                 if kind == "state":
-                    self.live_ready = msg.get("on") is True
+                    with self.startup_lock:
+                        if not self.awaiting_live and self.live_error:
+                            continue
+                        self.awaiting_live = False
+                        self.live_ready = msg.get("on") is True
                     self.record("live_on" if self.live_ready else "live_off")
                     emit("live", stream=self.live_id, kind="state", on=self.live_ready)
                     if not self.live_ready:
@@ -684,7 +750,14 @@ class Task:
                     emit("live", stream=self.live_id, kind=kind, pcm=msg["pcm"])
                 elif kind == "transcript" and msg.get("role") in ("agent", "user"):
                     final = msg.get("final") is True
+                    if not final and not self.partial_received:
+                        self.partial_received = True
+                        if self.timeline:
+                            self.timeline.add("partial_" + msg["role"])
                     if final:
+                        self.partial_received = False
+                        if msg["role"] == "user":
+                            self.live_audio = False
                         self.record("live_" + msg["role"])
                         if msg["role"] == "user":
                             if self.provider == "raixis":
@@ -713,9 +786,15 @@ class Task:
                 self.begin_prompt(ident, msg)
             elif event == "dismiss" and ident:
                 self.dismiss_prompt(ident)
+            elif event in ("readback_begin", "readback_only"):
+                self.record(event)
+            elif event == "post_frame":
+                self.record("fresh_after_input" if msg.get("fresh") is True else "missing_after_input")
             elif event in ("approval_pending", "ack"):
                 if event == "ack":
                     self.refusal = None
+                    if msg.get("channel") in ("uia", "postmessage", "sendinput"):
+                        self.record("via_" + msg["channel"])
                 verb = msg.get("verb")
                 if verb not in (
                     "open",
@@ -737,6 +816,13 @@ class Task:
                     emit("pointer_end", verb=verb, ok=True)
             elif event == "speech_cancelled_job" and self.live_id:
                 self.record("speech_cancelled_job")
+            elif (
+                event == "speaker"
+                and self.live_id
+                and msg.get("state") in ("short", "other", "recognizing", "locked", "matched", "ignored", "retry")
+            ):
+                self.record("speaker_" + msg["state"])
+                emit("live", stream=self.live_id, kind="speaker", state=msg["state"])
             elif event == "caption" and msg.get("state") in (
                 "found",
                 "unclear",
@@ -769,7 +855,10 @@ class Task:
                     "modifier_held",
                 ):
                     reason = "other"
-                self.refusal = reason
+                detail = msg.get("detail")
+                self.refusal = detail if isinstance(detail, str) and detail in REFUSAL_DETAILS else reason
+                if self.refusal != reason:
+                    self.record("guard_" + self.refusal)
                 self.record("refused_" + reason)
             elif event in ("approval_timeout", "approval_stale"):
                 if ident:
@@ -786,25 +875,30 @@ class Task:
                 self.failure = problem(text, self.provider)
                 if self.live_id and self.provider == "raixis":
                     self.record("live_turn_error")
+                    if self.problem_code == "timeout":
+                        self.record("live_turn_timeout")
                     self.failure = live_problem(self.problem_code, text, self.refusal)
                     self.voice_answer = ""
                     emit("live", stream=self.live_id, kind="turn_error", text=self.failure)
                     if self.reply_voice and self.live_ready:
-                        notice = (
-                            "目标窗口不在当前操作范围内，这一步没有完成。"
-                            if self.refusal == "off_target_window"
-                            else "这一步没有完成，请查看小岛提示。"
-                        )
+                        notice = REFUSAL_DETAILS.get(self.refusal, "这一步没有完成，请查看小岛提示。")
                         self.queue_reply(notice)
             elif event == "task":
                 self.needs_input = msg.get("needs_input") is True
                 if msg.get("state") in ("active", "done", "stopped"):
                     self.record("planner_" + msg["state"])
+            elif event == "summary" and not self.live_id:
+                if text and not self.answers:
+                    self.answers.append(text)
+                    self.record("summary_received")
             elif event == "say":
                 self.answer(text)
             elif event == "step":
                 verb = msg.get("verb")
-                self.record(verb if verb in ("click", "type", "press", "scroll", "move", "inspect", "drag") else "step")
+                known = ("click", "type", "press", "scroll", "move", "inspect", "drag", "wait", "do", "done")
+                self.record(verb if verb in known else "step")
+                if self.timeline and msg.get("point") and msg.get("surface") and self.pointer and verb != "inspect":
+                    self.timeline.add("overlay_requested", cmd_id=msg.get("cmd_id"), verb=verb)
                 emit("step", verb=msg.get("verb"), point=msg.get("point"), surface=msg.get("surface"))
             elif event == "draw":
                 if msg.get("shape") == "answer":
@@ -870,23 +964,36 @@ class Task:
                 emit("answer", text=text)
 
     def run(self, req):
+        self.pointer = req.get("pointer") is True
+        self.timeline = Timeline("live" if req.get("op") == "live" else "task")
+        try:
+            return self._run(req)
+        except Exception:
+            self.timeline.add("failed")
+            raise
+        finally:
+            self.timeline.add("ended")
+            self.timeline.close()
+
+    def _run(self, req):
         self.record("start")
         threading.Thread(target=self.commands, daemon=True).start()
         island = os.environ.pop("STARDIVE_ISLAND_INPUT", "") == "1" and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
         if req.get("op") == "live":
-            route = (req.get("provider"), req.get("speech"))
+            route = (req.get("provider", "raixis"), req.get("speech"))
             if (
                 not island
-                or route not in (("ark", "seed"), ("raixis", "raixis-live"))
+                or route != ("raixis", "raixis-live")
                 or req.get("mode") not in ("drive", "guide", "dry-run")
                 or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(req.get("stream")))
             ):
-                raise Failure("请核对任务与语音服务是否匹配，并从小岛使用前台、指导或预演模式。")
+                raise Failure("StarDive 仅支持通过锐识网关使用连续语音，请从小岛使用前台、指导或预演模式。")
             self.live_id = req["stream"]
-            self.reply_voice = route[0] == "raixis" and req.get("gatewaySpeak") is True
-            if route[0] == "raixis":
-                self.record("voice_enabled" if self.reply_voice else "voice_disabled")
-            req = dict(req, text="Raixis-Live" if route[0] == "raixis" else "Seed-Realtime")
+            self.reply_voice = False
+            self.record("voice_disabled")
+            req = dict(req, provider="raixis", text="Raixis-Live")
+        if req.get("provider", "raixis") != "raixis":
+            raise Failure("StarDive 仅支持锐识账号接入，不再支持自定义 API 或其他第三方模型。请先登录锐识账号。")
         selected = scope(req)
         self.binding = None
         for attempt in range(2):
@@ -928,26 +1035,13 @@ class Task:
             raise Failure("请先在安全设置中开启前台控制。")
         args = task_args(mode, app, text, island=island)
         self.provider = req.get("provider", "raixis")
-        if self.provider == "raixis":
-            emit("status", text="正在验证锐识账号")
-            allowed_account()
-            spec, label, cost = RAIXIS_SEED, "锐识 · 豆包 Seed", "可能消耗锐识积分"
-            service_keys = {}
-        elif self.provider in DIRECT:
-            label, spec, key_env = DIRECT[self.provider]
-            key = saved_key(self.provider)
-            if not key:
-                raise Failure(f"请先在「模型与语音」保存 {label} API Key。")
-            cost = "由方舟账号计费" if self.provider == "ark" else "由 DeepSeek 账号计费"
-            service_keys = {key_env: check_key_format(key)}
-        else:
-            raise Failure("请重新选择模型服务。")
+        if self.provider != "raixis":
+            raise Failure("StarDive 仅支持锐识账号接入，不再支持自定义 API 或其他第三方模型。请先登录锐识账号。")
+        emit("status", text="正在验证锐识账号")
+        allowed_account()
+        spec, label, cost = RAIXIS_SEED, "锐识 · 豆包 Seed", "可能消耗锐识积分"
+        service_keys = {}
         self.record(self.provider)
-        if self.live_id and self.provider == "ark":
-            voice_key = saved_key("seed")
-            if not voice_key:
-                raise Failure("请在「模型与语音」保存豆包实时音视频密钥。")
-            service_keys["SEED_REALTIME_API_KEY"] = check_key_format(voice_key)
         if self.live_id:
             self.record("live_connect")
         self.record(mode)
@@ -978,11 +1072,22 @@ class Task:
             FREEFALL_OWNER_TOKEN=secrets.token_hex(32),
             FREEFALL_OWNER_BRAIN=url,
             STARDIVE_LIVE="1" if self.live_id else "0",
+            STARDIVE_SPEAKER="off",
+            STARDIVE_GATEWAY_MIC="1" if self.live_id and self.provider == "raixis" else "0",
+            STARDIVE_TIMELINE="1",
+            STARDIVE_FILTER_MIC="1" if self.live_id else "0",
             FREEFALL_EXIT_WITH_APP="1",
             STARDIVE_CONFIRM_RISKY="1" if ask else "0",
             STARDIVE_PACE=str([0, 1, 2][int(req["pace"])]),
             STARDIVE_POINTER_TOLERANCE=req["tolerance"],
         )
+        if self.live_id and self.provider == "raixis":
+            speaker = req.get("speaker", "session")
+            if speaker not in ("off", "session", "saved"):
+                raise Failure("请重新选择说话人校验模式。")
+            if speaker == "saved" and not (Path.home() / ".stardive" / "speaker-cam-v1.bin").is_file():
+                raise Failure("请先在语音设置里录入声纹，或改为仅本次通话。")
+            env["STARDIVE_SPEAKER"] = speaker
         options = dict(creationflags=sp.CREATE_NO_WINDOW, stdout=sp.PIPE, stdin=sp.PIPE, stderr=sp.DEVNULL)
         emit("status", text="正在连接本机服务")
         previous = None
@@ -1019,8 +1124,12 @@ class Task:
         try:
             deadline = time.monotonic() + 35
             while True:
-                if self.service.poll() is not None or time.monotonic() >= deadline:
-                    raise Failure("本机服务启动失败。")
+                if self.service.poll() is not None:
+                    reader.join(timeout=1)
+                    raise Failure(self.live_error or "本机服务启动失败。")
+                if time.monotonic() >= deadline:
+                    self.record("service_start_timeout")
+                    raise Failure("本机服务启动超时，已停止。")
                 try:
                     with socket.create_connection(("127.0.0.1", int(port)), 0.2):
                         break
@@ -1071,11 +1180,23 @@ class Task:
                     self.client.kill()
 
             timer = threading.Timer(345 if self.live_id else 220, expire)
+            startup = threading.Timer(25, self.expire_live_start) if self.live_id else None
+            if startup:
+                startup.start()
             timer.start()
             try:
-                output = self.client.stdout.read().decode("utf8", "replace")
+                lines_out = []
+                for raw in self.client.stdout:
+                    if raw.startswith(b"SD timing "):
+                        if self.timeline:
+                            self.timeline.native(raw)
+                    else:
+                        lines_out.append(raw)
+                output = b"".join(lines_out).decode("utf8", "replace")
                 code = self.client.wait()
             finally:
+                if startup:
+                    startup.cancel()
                 timer.cancel()
             self.live_ready = False
             self.service.kill()
@@ -1094,8 +1215,37 @@ class Task:
             self.service.wait()
 
 
-def run(req):
+def run(req, extra=b""):
     op = req["op"]
+    if op == "speaker":
+        from freefall.audio.windows_speaker import enroll, profile_path
+
+        try:
+            action = req.get("action")
+            if action == "enroll":
+                audio = req.get("pcm")
+                if not isinstance(audio, str) or len(audio) > 512000:
+                    raise ValueError
+                enroll(base64.b64decode(audio, validate=True))
+            elif action == "remove":
+                profile_path().unlink(missing_ok=True)
+            elif action != "read":
+                raise ValueError
+            return dict(saved=profile_path().is_file())
+        except (OSError, ValueError, RuntimeError):
+            raise Failure("声纹操作失败。录入时请单独连续说话至少 3 秒，并检查本机模型。") from None
+    if op == "voice_profile":
+        from freefall.audio.windows_frontend import AudioError, profile
+
+        try:
+            raw = req.get("pcm", "")
+            if not isinstance(raw, str) or len(raw) > 960000:
+                raise AudioError("声纹录音长度无效。")
+            return profile(req.get("action"), base64.b64decode(raw, validate=True), req.get("enabled"))
+        except AudioError as exc:
+            raise Failure(str(exc)) from None
+        except Exception:
+            raise Failure("无法准备本地声纹，请检查网络、模型及本机存储权限。") from None
     if op in (
         "seed_status",
         "seed_save",
@@ -1109,7 +1259,7 @@ def run(req):
         "deepseek_remove",
         "deepseek_verify",
     ):
-        return key_settings(req)
+        raise Failure("StarDive 仅支持锐识账号登录，不支持自定义 API 密钥。")
     if op == "notes":
         from freefall.app_notes import AppNotes
         from freefall.server.windows_memory import clean
@@ -1129,8 +1279,10 @@ def run(req):
     if op == "memory":
         from freefall.server.windows_memory import Memory
 
+        if req.get("provider", "raixis") != "raixis":
+            raise Failure("StarDive 仅支持锐识账号服务。")
         try:
-            return Memory(req.get("provider")).update(req)
+            return Memory("raixis").update(req)
         except (OSError, ValueError):
             raise Failure("未能更新本机记忆，请检查内容是否为空或包含敏感信息，以及本机存储权限。") from None
     if op == "screens":
@@ -1138,26 +1290,50 @@ def run(req):
     if op == "apps":
         return apps()
     if op in ("task", "live"):
-        return Task().run(req)
+        return Task(extra).run(req)
     if op == "voice":
-        import asyncio
-        from freefall.audio.utterance import clean_transcript
-        from freefall.server.windows_ui import transcribe
-
-        pcm = base64.b64decode(req["pcm"], validate=True)
-        if not 9600 <= len(pcm) <= 1440000 or len(pcm) % 2 or max(map(abs, memoryview(pcm).cast("h"))) < 100:
-            raise Failure("录音太短或声音太轻，请重试。")
-        model = "sensevoice:small"
-        if req.get("speech") == "raixis":
-            if not confirm("语音转写", "仅将本次录音发送给锐识 · 豆包 Seed 转为文字？可能消耗积分。"):
-                raise Failure("已取消转写")
-            allowed_account()
-            model = RAIXIS_SEED
-        text = clean_transcript(asyncio.run(transcribe(model, pcm)))
-        if not text:
-            raise Failure("没有识别到语音，请重试。")
-        return dict(text=text)
+        timeline = Timeline("voice")
+        try:
+            timeline.add("recording_received")
+            return transcribe_voice(req, timeline)
+        except Exception:
+            timeline.add("failed")
+            raise
+        finally:
+            timeline.close()
     return account(op)
+
+
+def transcribe_voice(req, timeline):
+    import asyncio
+    from freefall.audio.utterance import clean_transcript
+    from freefall.server.windows_ui import transcribe
+
+    pcm = base64.b64decode(req["pcm"], validate=True)
+    if not 9600 <= len(pcm) <= 1440000 or len(pcm) % 2 or max(map(abs, memoryview(pcm).cast("h"))) < 100:
+        raise Failure("录音太短或声音太轻，请重试。")
+    from freefall.audio.windows_frontend import Microphone
+
+    try:
+        timeline.add("filter_start")
+        pcm = Microphone().process(pcm)
+        timeline.add("filter_end")
+    except Exception:
+        raise Failure("本机语音过滤不可用，请检查模型与声纹设置。") from None
+    if not pcm:
+        raise Failure("没有识别到语音或声纹不匹配，请重试。")
+    model = "sensevoice:small"
+    if req.get("speech") == "raixis":
+        if not confirm("语音转写", "仅将本次录音发送给锐识 · 豆包 Seed 转为文字？可能消耗积分。"):
+            raise Failure("已取消转写")
+        allowed_account()
+        model = RAIXIS_SEED
+    timeline.add("local_asr_request" if model == "sensevoice:small" else "asr_request")
+    text = clean_transcript(asyncio.run(transcribe(model, pcm)))
+    if not text:
+        raise Failure("没有识别到语音，请重试。")
+    timeline.add("transcript_ready")
+    return dict(text=text)
 
 
 if __name__ == "__main__":
@@ -1177,7 +1353,7 @@ if __name__ == "__main__":
             "deepseek_verify",
         ):
             threading.Thread(target=watch_shutdown, daemon=True).start()
-        emit("result", value=run(request))
+        emit("result", value=run(request, extra))
     except Failure as exc:
         emit("failure", text=str(exc))
     except sp.TimeoutExpired:
