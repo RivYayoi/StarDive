@@ -148,7 +148,10 @@ public final class ClientSession {
     public let overlay: OverlayController?
     public private(set) var sessionID: String?
     public private(set) var busy = false
-    public private(set) var stopped = false
+    public private(set) var stopped = false {
+        didSet { if !stopped { announcedStopHint = false } }
+    }
+    private var announcedStopHint = false
     private var planning = false
     private enum SeedReply { case idle, active, playbackCanceled, takingOver, interrupted, manual }
     private var seedReply = SeedReply.idle
@@ -1341,7 +1344,7 @@ public final class ClientSession {
                     ordinaryTakeover = false
                     halt(nack: nil)
                 }
-                // The brain can acknowledge a local stop with Paused. Keep the hint on the pill only.
+                // A Paused acknowledgement restores the local hint without changing the label event.
                 if stopped && l.label == AgentLabel.paused.rawValue {
                     showStoppedHint()
                 } else {
@@ -2061,7 +2064,11 @@ public final class ClientSession {
     // MARK: - Stop paths
 
     private func showStoppedHint() {
-        overlay?.model.set(state: .paused, text: "Stopped. Talk or type a new request.")
+        // The pill can change during one stop, or stay the same across two stops.
+        guard let model = overlay?.model else { return }
+        let announce = !announcedStopHint
+        announcedStopHint = true
+        model.showStoppedHint(announce: announce)
     }
 
     func userInput(_ d: InputArbiter.Decision) {

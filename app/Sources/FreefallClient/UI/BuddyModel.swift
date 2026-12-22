@@ -177,15 +177,27 @@ public final class BuddyModel: ObservableObject {
         set(state: s, text: s == .working ? String((detail ?? label).prefix(28)) : (s == .idle ? "" : label))
     }
 
+    var announceStatus: (String, Bool) -> Void = { Announcer.shared.announce($0, high: $1) }
+
     public func set(state s: BuddyState, text: String? = nil) {
+        update(state: s, text: text, announceChange: true)
+    }
+
+    func showStoppedHint(announce: Bool) {
+        let hint = tr("已停止。请说出或输入新请求。", "Stopped. Talk or type a new request.")
+        update(state: .paused, text: hint, announceChange: false)
+        if announce { announceStatus(hint, true) }
+    }
+
+    private func update(state s: BuddyState, text: String?, announceChange: Bool) {
         onNeedsDisplay?()
         let changed = s != state
         state = s
         labelText = text ?? s.word
-        if changed {
-            lastStateChange = Self.now
+        if changed { lastStateChange = Self.now }
+        if changed && announceChange {
             let status = labelText.isEmpty || labelText == s.word ? s.localizedWord : labelText
-            Announcer.shared.announce(tr("StarDive，\(status)", "StarDive is \(status)"))
+            announceStatus(tr("StarDive，\(status)", "StarDive is \(status)"), false)
         }
         errorStart = s == .error ? Self.now : nil
         if s == .done { burstStart = Self.now }
