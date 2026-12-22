@@ -1101,7 +1101,8 @@ final class AppState: ObservableObject {
     /// safety check), and whoever the connected brain reported it uses.
     func recipients(includeLive: Bool) -> [String] {
         Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? selectedLiveProvider : nil,
-                              openAIKey: edition.supportsOpenAI && !singlePlatform && KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
+                              openAIKey: edition.supportsOpenAI && !singlePlatform && KeychainStore.has(account: "OPENAI_API_KEY"),
+                              localBaseURL: singlePlatform ? nil : localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: singlePlatform ? nil : deciderSpec,
                               brainSpecs: brainReportsSpecs + (includeLive && usesJev ? jevRecipients : []),
                               baseURL: { self.brainBaseURL(vendor: $0) })
@@ -1206,29 +1207,50 @@ final class AppState: ObservableObject {
     }
 
     var menuBarAccessibilityLabel: String {
+        menuBarAccessibilityLabel(sending: nil)
+    }
+
+    func menuBarAccessibilityLabel(sending detail: String?) -> String {
         // A reconnect can leave the mic open. Don't announce Listening during a stall.
         if status != .connected && audioWarningShowing { return "StarDive" }
         let label = menuBarActivity.displayLabel
         let word = menuBarMicWarning ?? (label == .idle ? "" : label.localizedWord)
         let name = word.isEmpty ? "StarDive" : "StarDive, \(word)"
-        return status == .connected ? "\(name). \(sendingText)" : name
+        return status == .connected ? "\(name). \(detail ?? sendingText)" : name
     }
 
     /// The streaming indicator line, while connected.
-    var sendingText: String {
-        if captureMode == .screen, reviewDisplays { return tr("请重新确认共享显示器", "Review the shared displays") }
-        if SeedLanguage.chinese {
-            if needsTarget { return "请选择要共享的应用" }
-            let scope = sharingScope
-            let recipients = recipients(includeLive: live)
-            if recipients.isEmpty { return "\(scope)，仅在本机处理" }
-            let target = recipients.map(Self.recipientLabel).joined(separator: "、")
-            let when = menuBarActivity.isActive ? "正在发送给" : "请求时发送给"
-            return "\(scope)，\(when)\(target)" + (voiceStaysLocal ? "。语音留在本机" : "")
+    var sendingText: String { menuBarText.detail }
+
+    /// One recipient list for the title, tooltip and accessibility label.
+    var menuBarText: (title: String, detail: String) { menuBarText(recipients: recipients) }
+
+    func menuBarText(recipients resolve: (Bool) -> [String]) -> (title: String, detail: String) {
+        if captureMode == .screen, reviewDisplays {
+            return (tr("共享已暂停", "Sharing paused"), tr("请重新确认共享显示器", "Review the shared displays"))
         }
-        let indicator = Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
-                             active: menuBarActivity.isActive, voiceLocal: voiceStaysLocal)
-        return linkedDisplays == nil ? indicator : "\(sharingScope) · \(indicator)"
+        if SeedLanguage.chinese, needsTarget { return ("未选择共享应用", "请选择要共享的应用") }
+        let names = resolve(live)
+        let active = menuBarActivity.isActive
+        if SeedLanguage.chinese {
+            let scope = sharingScope
+            let target = names.map(Self.recipientLabel).joined(separator: "、")
+            let title: String
+            if target.isEmpty {
+                title = "仅限本机"
+            } else {
+                let source = captureMode == .screen ? "屏幕" : (sharedApp ?? "")
+                title = active ? "\(source) → \(target)" : "请求时发送给\(target)"
+            }
+            if names.isEmpty { return (title, "\(scope)，仅在本机处理") }
+            let when = active ? "正在发送给" : "请求时发送给"
+            let detail = "\(scope)，\(when)\(target)" + (voiceStaysLocal ? "。语音留在本机" : "")
+            return (title, detail)
+        }
+        let title = Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: names, active: active)
+        let detail = Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: names,
+                                          active: active, voiceLocal: voiceStaysLocal)
+        return (title, linkedDisplays == nil ? detail : "\(sharingScope) · \(detail)")
     }
 
     /// Apps Private mode can share: running apps with a Dock icon, not StarDive.
@@ -1272,16 +1294,7 @@ final class AppState: ObservableObject {
     }
 
     var menuBarTitle: String {
-        if captureMode == .screen, reviewDisplays { return tr("共享已暂停", "Sharing paused") }
-        if SeedLanguage.chinese {
-            if needsTarget { return "未选择共享应用" }
-            let scope = captureMode == .screen ? "屏幕" : (sharedApp ?? "")
-            let to = recipients(includeLive: live).map(Self.recipientLabel).joined(separator: "、")
-            if to.isEmpty { return "仅限本机" }
-            return menuBarActivity.isActive ? "\(scope) → \(to)" : "请求时发送给\(to)"
-        }
-        return Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
-                                active: menuBarActivity.isActive)
+        menuBarText.title
     }
 
     /// What the session gets: Demo forces dry run whatever the mode switch says.

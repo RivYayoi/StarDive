@@ -240,19 +240,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             voiceHint = tr("按住 \(state.companion.talk.display) 说话。", "Hold \(state.companion.talk.display) to talk.")
         }
         if state.status == .connected {
+            let text = state.menuBarText
             let showScope = activity.isActive || BrainLaunch.localEndpoint(state.brainURL) == nil
             item.length = showScope ? NSStatusItem.variableLength : NSStatusItem.squareLength
             b.imagePosition = showScope ? .imageLeading : .imageOnly
-            b.title = showScope ? " " + state.menuBarTitle : ""
+            b.title = showScope ? " " + text.title : ""
             let warning = state.menuBarMicWarning.map { "\($0). " } ?? ""
-            b.toolTip = tr("\(warning)\(state.sendingText)。", "\(warning)\(state.sendingText). ") + voiceHint
+            b.toolTip = tr("\(warning)\(text.detail)。", "\(warning)\(text.detail). ") + voiceHint
+            b.setAccessibilityLabel(state.menuBarAccessibilityLabel(sending: text.detail))
         } else {
             item.length = NSStatusItem.squareLength
             b.title = ""
             b.imagePosition = .imageOnly
             b.toolTip = tr("StarDive 暂未发送数据。", "StarDive is idle. ") + voiceHint
+            b.setAccessibilityLabel(state.menuBarAccessibilityLabel)
         }
-        b.setAccessibilityLabel(state.menuBarAccessibilityLabel)
     }
 
     @objc func toggleIsland() {
