@@ -228,15 +228,16 @@ def test_detect_changes_full_matrix_when_paths_none():
     assert res["msi"] is True
     assert res["audit"] is True
     assert res["workflows"] is True
+    assert res["skip_rust_backtracking"] is False
     assert [m["name"] for m in res["python_matrix"]] == ["macos", "ubuntu", "windows"]
     assert [m["name"] for m in res["rust_matrix"]] == ["macos", "ubuntu", "windows"]
 
 
-def test_detect_changes_swift_only_skips_heavy_macos_python_and_rust():
+def test_detect_changes_swift_only_uses_single_macos_slot_and_ubuntu_python():
     detect = load_script("detect_changes")
     res = detect.classify(["app/Sources/FreefallApp/AppState.swift", "app/Tests/FreefallAppTests/FooTests.swift"])
     assert res["swift"] is True
-    assert res["install"] is True
+    assert res["install"] is False
     assert res["has_rust"] is False
     assert res["linux_e2e"] is False
     assert res["msi"] is False
@@ -252,15 +253,16 @@ def test_detect_changes_protocol_swift_triggers_schema():
     assert res["swift"] is True
 
 
-def test_detect_changes_tests_only_skips_swift_install_and_rust():
+def test_detect_changes_src_or_tests_pr_runs_fast_ubuntu_only_without_macos_slots():
     detect = load_script("detect_changes")
-    res = detect.classify(["tests/test_http_client_loops.py"])
-    assert [m["name"] for m in res["python_matrix"]] == ["macos", "ubuntu", "windows"]
+    res = detect.classify(["src/freefall/cli.py", "tests/test_http_client_loops.py"])
+    assert [m["name"] for m in res["python_matrix"]] == ["ubuntu"]
     assert res["has_rust"] is False
     assert res["swift"] is False
     assert res["install"] is False
     assert res["linux_e2e"] is False
     assert res["msi"] is False
+    assert res["schema"] is True
 
 
 def test_detect_changes_windows_client_skips_macos_and_linux_e2e():
@@ -268,10 +270,18 @@ def test_detect_changes_windows_client_skips_macos_and_linux_e2e():
     res = detect.classify(["clients/windows/src/lib.rs"])
     assert [m["name"] for m in res["rust_matrix"]] == ["ubuntu", "windows"]
     assert [m["name"] for m in res["python_matrix"]] == ["ubuntu", "windows"]
+    assert res["skip_rust_backtracking"] is True
     assert res["msi"] is True
     assert res["linux_e2e"] is False
     assert res["swift"] is False
     assert res["install"] is False
+
+
+def test_detect_changes_rust_gate_change_enables_backtracking():
+    detect = load_script("detect_changes")
+    res = detect.classify(["clients/brain/gate/src/deny.rs"])
+    assert [m["name"] for m in res["rust_matrix"]] == ["ubuntu", "windows"]
+    assert res["skip_rust_backtracking"] is False
 
 
 def test_detect_changes_docs_only_skips_all_heavy_jobs():
@@ -287,7 +297,7 @@ def test_detect_changes_docs_only_skips_all_heavy_jobs():
     assert res["workflows"] is False
 
 
-def test_detect_changes_ci_workflow_triggers_full_checks():
+def test_detect_changes_ci_workflow_triggers_pr_checks_without_macos_python_or_rust():
     detect = load_script("detect_changes")
     for path in (".github/workflows/ci.yml", "./.github/workflows/ci.yml"):
         res = detect.classify([path])
@@ -295,8 +305,9 @@ def test_detect_changes_ci_workflow_triggers_full_checks():
         assert res["audit"] is True
         assert res["swift"] is True
         assert res["install"] is True
-        assert [m["name"] for m in res["python_matrix"]] == ["macos", "ubuntu", "windows"]
-        assert [m["name"] for m in res["rust_matrix"]] == ["macos", "ubuntu", "windows"]
+        assert res["skip_rust_backtracking"] is False
+        assert [m["name"] for m in res["python_matrix"]] == ["ubuntu", "windows"]
+        assert [m["name"] for m in res["rust_matrix"]] == ["ubuntu", "windows"]
 
 
 def test_detect_changes_aux_workflow_runs_only_workflows():
@@ -315,3 +326,58 @@ def test_detect_changes_falls_back_to_full_matrix_without_merge_parents(tmp_path
     # Give this case its own empty repository with no parents to compare.
     subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
     assert detect.changed_paths_from_git(tmp_path) is None
+
+
+def test_run_python_tests_partition_covers_every_file_once():
+    runner = load_script("run_python_tests")
+    files = runner.discover_test_files(ROOT / "tests")
+    assert len(files) >= 100
+    shards = runner.partition_files(files, 4)
+    assert len(shards) == 4
+    flattened = [p for shard in shards for p in shard]
+    assert sorted(flattened) == files
+    assert len(set(flattened)) == len(files)
+
+
+@pytest.mark.parametrize(
+    ("codes", "expected"),
+    [((0, 5, 5, 5), 0), ((5, 5, 5, 5), 5), ((0, 1, 5, 5), 1), ((0, 2, 5, 5), 1)],
+)
+def test_python_shards_handle_empty_selections_together(tmp_path, monkeypatch, capsys, codes, expected):
+    runner = load_script("run_python_tests")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    for i in range(len(codes)):
+        (tests / f"test_{i}.py").touch()
+
+    def shard(idx, files, **kwargs):
+        return idx, codes[idx - 1], 0.0, "recorded result"
+
+    monkeypatch.setattr(runner, "_run_shard", shard)
+    assert runner.main(["--workers", "4"]) == expected
+    output = capsys.readouterr()
+    assert output.out.count("EMPTY") == codes.count(5)
+    if expected == 1:
+        assert f"exit {codes[1]}" in output.err
+
+
+def test_python_shards_accept_relative_test_directory(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    runner = load_script("run_python_tests")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    assert runner.main([]) == 5
+    (tests / "test_one.py").touch()
+
+    def record(cmd, **kwargs):
+        assert cmd[-1] == str(Path("tests/test_one.py"))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(runner, "subprocess", SimpleNamespace(run=record))
+    assert runner.main(["--tests-dir", "tests"]) == 0
+    with pytest.raises(SystemExit, match="2"):
+        runner.main(["--tests-dir", ".."])
