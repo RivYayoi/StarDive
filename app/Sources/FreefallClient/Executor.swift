@@ -1043,10 +1043,12 @@ public final class Executor {
         if field.isSecure {
             return ExecOutcome(ok: true, via: via, postedAt: t, observed: field.summary(), planned: planned)
         }
-        guard let after = waitForAXInsert(text, before: original ?? "", field: field, requireCountIncrease: append)
+        // Without the original value, a match could be text that was already there.
+        guard let original,
+              let after = waitForAXInsert(text, before: original, field: field, requireCountIncrease: append)
         else { return unverified }
         var obs = field.summary()
-        obs["value"] = after
+        obs["value"] = String(after.prefix(200))
         return ExecOutcome(ok: true, via: via, postedAt: t, observed: obs, planned: planned)
     }
 
