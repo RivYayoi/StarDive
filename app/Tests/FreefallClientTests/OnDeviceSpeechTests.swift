@@ -11,6 +11,7 @@ final class FakeRecognizer: OnDeviceRecognizer {
     var allowed: Bool
     var result: Result<String, Error>
     var heard: [Data] = []
+    var beforeResult: (() async -> Void)?
 
     init(onDevice: Bool = true, allowed: Bool = true, result: Result<String, Error> = .success("open safari")) {
         self.onDevice = onDevice
@@ -22,6 +23,7 @@ final class FakeRecognizer: OnDeviceRecognizer {
     func authorize() async -> Bool { allowed }
     func transcribe(_ pcm: Data, locale: Locale) async throws -> String {
         heard.append(pcm)
+        await beforeResult?()
         return try result.get()
     }
 }
@@ -143,6 +145,44 @@ final class FakeRecognizer: OnDeviceRecognizer {
         #expect(s.talkPCM.isEmpty)
         audioError(s, fallback: true)
         #expect(errors().count == 1)
+    }
+
+    @Test(arguments: ["stop", "restart", "new recording", "close", "Paused", "Listening", "normal"])
+    func fallbackBelongsToTheRecordingThatStartedIt(_ edge: String) async {
+        let r = FakeRecognizer()
+        let (s, sent, errors) = session(r)
+        let started = AsyncStream<Void>.makeStream()
+        let resume = AsyncStream<Void>.makeStream()
+        r.beforeResult = {
+            started.continuation.yield(())
+            for await _ in resume.stream { break }
+        }
+        let task = Task {
+            defer { started.continuation.finish() }
+            let error = ErrorEvent(code: "audio", message: "fixture", speech_fallback: true)
+            await s.transcribeOnDevice(Data([1, 0]), after: error)
+        }
+        var ready = started.stream.makeAsyncIterator()
+        let entered = await ready.next() != nil
+        #expect(entered)
+        switch edge {
+        case "stop": s.userStop()
+        case "restart":
+            s.userStop()
+            s.resumeInput()
+        case "new recording": s.beginTalk()
+        case "close": s.close()
+        case "Paused", "Listening":
+            s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": .string(edge)]))
+        default: break
+        }
+        resume.continuation.finish()
+        await task.value
+        let expected = edge == "normal" || edge == "Listening"
+        #expect(sent().filter { $0.type == EventType.inputTextAppend }.count == (expected ? 1 : 0))
+        #expect(s.saidOnDeviceNotice == expected)
+        #expect(errors().isEmpty)
+        if edge == "stop" || edge == "close" { #expect(s.stopped) }
     }
 
     @Test func eachPushToTalkStartsAFreshCopy() {

@@ -205,6 +205,12 @@ public final class ClientSession {
         set { generationLock.withLock { _generation = newValue } }
     }
     private var _generation = UUID()
+    // Listening also halts input. Only a cancelled or superseded recording invalidates speech.
+    private var speechGeneration: UUID {
+        get { generationLock.withLock { _speechGeneration } }
+        set { generationLock.withLock { _speechGeneration = newValue } }
+    }
+    private var _speechGeneration = UUID()
     private let generationLock = NSLock()
 
     func backend(for command: WireCommand) -> Executor? {
@@ -423,6 +429,7 @@ public final class ClientSession {
         captureEpoch = UUID()
         tableEpoch = UUID()
         stopped = true
+        speechGeneration = UUID()
         linkedCapture?.stop()
         linkedCapture = nil
         Self.clearCurrentIf(self)
@@ -916,20 +923,24 @@ public final class ClientSession {
     /// Apple's on-device speech tries the copy kept on this Mac. The text goes
     /// to the brain like a typed request; when nothing on this Mac can
     /// transcribe it, the brain's message (which says what to set up) shows.
-    func transcribeOnDevice(_ pcm: Data, after e: ErrorEvent) async {
+    func transcribeOnDevice(_ pcm: Data, after e: ErrorEvent, token: UUID? = nil) async {
+        let token = token ?? speechGeneration
+        guard speechGeneration == token else { return }
         let recognizer = config.onDeviceSpeech
         let locale = config.speechLocale
         let choice = await SpeechFallback.choose(brainAsked: e.speech_fallback == true, recognizer: recognizer,
                                                  locale: locale, hasAudio: !pcm.isEmpty)
+        guard speechGeneration == token else { return }
         var text: String?
         if choice == .appleOnDevice, let recognizer {
             text = try? await recognizer.transcribe(pcm, locale: locale)
         }
         let heard = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        await MainActor.run { self.finishOnDevice(heard, after: e) }
+        await MainActor.run { self.finishOnDevice(heard, after: e, token: token) }
     }
 
-    func finishOnDevice(_ text: String, after e: ErrorEvent) {
+    func finishOnDevice(_ text: String, after e: ErrorEvent, token: UUID) {
+        guard speechGeneration == token, !stopped else { return }
         guard !text.isEmpty else {
             overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
             events.error(e)
@@ -948,6 +959,7 @@ public final class ClientSession {
 
     /// Push to talk pressed (not Live, which streams continuously).
     public func beginTalk() {
+        speechGeneration = UUID()
         talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
@@ -1419,6 +1431,7 @@ public final class ClientSession {
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
                 if l.label == "Paused" || l.label == "Listening" {
+                    if l.label == "Paused" { speechGeneration = UUID() }
                     ordinaryTakeover = false
                     halt(nack: nil)
                 }
@@ -1573,8 +1586,11 @@ public final class ClientSession {
             if let e = try? env.payload(ErrorEvent.self) {
                 if e.code == "audio", e.speech_fallback == true, config.onDeviceSpeech != nil {
                     let pcm = talk.take()
+                    if stopped { return }
                     if !pcm.isEmpty {
-                        Task { await self.transcribeOnDevice(pcm, after: e) }
+                        let token = UUID()
+                        speechGeneration = token
+                        Task { [weak self] in await self?.transcribeOnDevice(pcm, after: e, token: token) }
                         return
                     }
                 }
@@ -2185,6 +2201,7 @@ public final class ClientSession {
                 clearLinkedHistory()
             }
             events.stoppedInput()
+            speechGeneration = UUID()
             talk.begin(keeping: false)
             flushVoice()
             escapePressed()
