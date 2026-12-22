@@ -292,6 +292,7 @@ public final class Executor {
     public func execute(_ cmd: Command, mapping: Mapping?, directPixels: Bool = false,
                         commandID: String? = nil, afterClick: String? = nil) -> ExecOutcome {
         cancelled = false
+        let directory = takeFileRowSelection()
         let binding = stateLock.withLock {
             defer { clickedField = nil }
             return clickedField
@@ -430,7 +431,7 @@ public final class Executor {
             return ExecOutcome(ok: true, via: via, postedAt: t, observed: observed, planned: planned, cursor: cursor)
         case .background:
             return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection,
-                              directPixels: directPixels && cursor != nil, commandID: commandID)
+                              directPixels: directPixels && cursor != nil, commandID: commandID, directory: directory)
         }
     }
 
@@ -441,6 +442,11 @@ public final class Executor {
     func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil, beforeKey: (() -> Bool)? = nil) throws {
         do {
             for e in evs {
+                // Let the receiver process the first up before the second
+                // down. Cancellation during this gap must suppress that down.
+                if case .process = target, e.kind == .mouseDown, e.clickState > 1 {
+                    usleep(40_000)
+                }
                 if cancelled { throw CancellationError() }
                 if linkedDisplay != nil, e.kind == .keyDown || e.kind == .unicode {
                     let pid: pid_t?
@@ -498,7 +504,7 @@ public final class Executor {
     }
 
     func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
-                    directPixels: Bool, commandID: String? = nil) -> ExecOutcome {
+                    directPixels: Bool, commandID: String? = nil, directory: FileRowSelection? = nil) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
         switch cmd {
@@ -561,6 +567,8 @@ public final class Executor {
         var textTarget: ClickedField?
 
         switch cmd {
+        // A double click is a gesture. AXOpen can change selection and
+        // return an error both when it opens and when it does nothing.
         case .click(_, _, .left, 1) where preferAX && held.isEmpty:
             guard let p = cursor else { return fail("no_frame_mapping") }
             if directPixels, let capture {
@@ -569,6 +577,8 @@ public final class Executor {
                 if let insert = hit?.insert, let id = commandID, !id.isEmpty {
                     textTarget = ClickedField(id: id, target: capture, time: clock.now(), insert: insert)
                 }
+            } else if targetApp != nil, let capture, let hit = Self.fileRowHit(pid: pid, point: p) {
+                return selectFileRow(hit, at: p, target: capture, planned: planned)
             } else if let hit = app.elementOrDeepest(at: p),
                       let out = axClick(hit, planned: planned, cursor: p) {
                 return out
@@ -593,15 +603,28 @@ public final class Executor {
 
         // AX discovery can take time. Revalidate before posting the fallback.
         if cancelled || capture.map({ !targetAlive($0) }) == true { return fail("stale_target") }
+        if !directPixels, let capture, boundTarget() != capture { return fail("stale_target") }
+        var beforeKey: (() -> Bool)?
+        if let directory, case .press(let keys) = cmd, Self.chordKeys(keys) == ["cmd", "o"] {
+            guard let capture, planHeld.isEmpty, commandID == nil else { return fail("selection_unverified") }
+            beforeKey = { directory.valid(capture) }
+        }
+        // Direct pixel receipts stay scoped to the bound process. Only
+        // planned input needs the additional dispatch diagnostics.
+        var observed = ["pid": String(pid)]
+        if !directPixels { observed["front"] = frontmostPID() == pid ? "1" : "0" }
+        let sentBefore = postedCount
         let t = clock.now()
         do {
-            try postAll(planned, to: .process(pid))
+            try postAll(planned, to: .process(pid), beforeKey: beforeKey)
+        } catch is TargetLeftFront {
+            return fail(beforeKey == nil ? "off_target_window" : "selection_unverified")
         } catch let refused as RefusedKeys {
             return fail(refused.message)
         } catch {
             return fail("\(error)")
         }
-        var observed: [String: String] = ["pid": String(pid)]
+        if !directPixels { observed["posted"] = String(postedCount - sentBefore) }
         if let textTarget, stateLock.withLock({ () -> Bool in
             guard !_cancelled else { return false }
             clickedField = textTarget
@@ -619,6 +642,22 @@ public final class Executor {
         let insert: (Executor, String) -> ExecOutcome?
     }
     private var clickedField: ClickedField?
+    private var fileRowSelection: FileRowSelection?
+
+    func bindFileRowSelection(_ proof: FileRowSelection) -> Bool {
+        stateLock.withLock {
+            guard !_cancelled else { return false }
+            fileRowSelection = proof
+            return true
+        }
+    }
+
+    func takeFileRowSelection() -> FileRowSelection? {
+        stateLock.withLock {
+            defer { fileRowSelection = nil }
+            return fileRowSelection
+        }
+    }
 
     struct PixelHit {
         let pid: pid_t
@@ -1162,6 +1201,7 @@ public final class Executor {
     public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
                                axOnly: Bool = false) -> ExecOutcome {
         cancelled = false
+        _ = takeFileRowSelection()
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -1212,6 +1252,12 @@ public final class Executor {
 
         switch cmd {
         case .pressElement:
+            if mode == .background, preferAX, held.isEmpty, node.isText, let center,
+               let capture = boundTarget(), capture.pid == pid,
+               let hit = Self.fileRowHit(pid: pid, point: center, expected: node) {
+                if axOnly { return Self.axFocusFailed }
+                return selectFileRow(hit, at: center, target: capture, planned: [])
+            }
             if node.isText {
                 if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
             } else if node.actions.contains(kAXPressAction) {
@@ -1300,6 +1346,7 @@ public final class Executor {
         selectedAll = nil
         let (names, evs, keysPID, bgPID): ([String], [OSEvent], pid_t?, pid_t?) = stateLock.withLock {
             clickedField = nil
+            fileRowSelection = nil
             openedLivePath = nil
             let names = _held.names
             guard !names.isEmpty else { return ([], [], nil, nil) }
