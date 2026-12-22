@@ -4,6 +4,7 @@ import base64
 import asyncio
 import math
 import os
+import re
 import unicodedata
 import uuid
 from asyncio import CancelledError, current_task
@@ -12,10 +13,12 @@ from io import BytesIO
 
 from PIL import Image
 from .. import draw
+from ..windows_timing import mark as timeline_mark
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.completion import FolderGoal
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain, chord_keys
+from ..capture.ring import shows_after
 from ..clock import ActionTiming
 from ..commands import (
     COORD_VERBS,
@@ -620,7 +623,9 @@ class WireSink(Executor):
                 shown = await s.desktop.show(s, cmd, frame)
                 return ExecResult(cmd, posted_t=s.clock.now(), error=None if shown else "drawing unavailable")
             # Never send typed content, field values or raw command strings to the history.
-            s.desktop.send("step", verb=cmd.verb, point=target(cmd, frame), surface=s.desktop.surface(s, frame))
+            s.desktop.send(
+                "step", cmd_id=s.cmd_id, verb=cmd.verb, point=target(cmd, frame), surface=s.desktop.surface(s, frame)
+            )
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
@@ -660,6 +665,18 @@ class WireSink(Executor):
                 typed_table = _type_source(cmd, s.elements.for_frame(frame.width, frame.height))
         decided = s.clock.now()
         await s.label("Working")
+        live = getattr(s, "live", None)
+        if (
+            cmd.verb in MUTATING
+            and cmd.verb != "release"
+            and not self.releasing()
+            and getattr(live, "holding_input", lambda: False)()
+        ):
+            await live.wait_for_speech()
+            if self.stopping() or s.live is not live or s.job is not live.job or live.job.cancelling():
+                return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
+            if _approved_frame(frame, s.ring.newest(), s.clock.now()) is None:
+                return ExecResult(cmd, error="stale_target")
         action = self.live_action if cmd.verb != "release" and not self.releasing() else None
         if action and not await action.check_target(cmd):
             return ExecResult(cmd, error="stale_target")
@@ -791,7 +808,13 @@ class WireSink(Executor):
             sent_at = s.clock.now()
             serial = s.serial
             action.trace_command("dispatch", cmd, serial)
+        timeline_mark("dispatch", cmd_id=s.cmd_id, verb=cmd.verb)
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        timeline_mark(
+            "no_ack" if not reply else "command_ack" if reply.get("ok") is True else "command_rejected",
+            cmd_id=item["cmd_id"],
+            verb=cmd.verb,
+        )
         if self.trace_receipt is not None:
             observed = (reply or {}).get("observed")
             via = observed.get("via") if isinstance(observed, dict) else None
@@ -840,7 +863,23 @@ class WireSink(Executor):
                     "chat_button",
                     "chat_send_point",
                 }
-                s.desktop.send("input_refused", reason=category if category in known else "other")
+                detail = (
+                    {
+                        "off_target_window: hit": "hit",
+                        "off_target_window: landing": "landing",
+                        "off_target_window: changed": "changed",
+                        "off_target_window: the target app is not in front": "keys",
+                        "off_target_window: another window came to the front while typing": "typing",
+                        "input: interrupted": "interrupted",
+                    }.get(error)
+                    if isinstance(error, str)
+                    else None
+                )
+                s.desktop.send(
+                    "input_refused",
+                    reason=category if category in known else "other",
+                    **({"detail": detail} if detail else {}),
+                )
             if approved and error == "stale_target":
                 return _expired_approval(s, cmd, "client")
             if typed_table and item.get("ax_only") and isinstance(error, str) and error.startswith(AX_FOCUS_FAILED):
@@ -863,7 +902,21 @@ class WireSink(Executor):
         ):
             self._selected_folder = (goal, frame.seq)
         if _windows_desktop(s):
-            s.desktop.send("ack", verb=cmd.verb)
+            via = observed.get("via") if isinstance(observed, dict) else None
+            channel = (
+                {
+                    "hid-events": "sendinput",
+                    "pid-events": "postmessage",
+                    "ax-press": "uia",
+                    "ax-focus": "uia",
+                    "ax-value": "uia",
+                }.get(via)
+                if isinstance(via, str)
+                else None
+            )
+            if channel:
+                timeline_mark("via_" + channel, cmd_id=item["cmd_id"], verb=cmd.verb)
+            s.desktop.send("ack", verb=cmd.verb, **({"channel": channel} if channel else {}))
             if cmd.verb in MUTATING:
                 self.last_input_seq = s.ring.seq
             if cmd.verb == "click" and self.caption_points and self.caption_points[0] == frame.seq:
@@ -907,6 +960,8 @@ class WireSink(Executor):
             await s.emit("say", text=CLIPBOARD_NOTICE)
         if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
             s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
+        if cmd.verb in MUTATING and _windows_desktop(s):
+            self.last_input_clock = (acked, client_t)
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
             result.opened_kind = observed["open"]
@@ -975,13 +1030,54 @@ def client_to_session(at, frame):
     return at + (frame.t - client_ts)
 
 
+def _after_input(s, executor, frame, marker):
+    if frame.seq <= marker or s.frame_hold(frame) is not None:
+        return False
+    clock = getattr(executor, "last_input_clock", None)
+    return clock is None or shows_after(frame, *clock)
+
+
+def _click_then_observe(task: str) -> bool:
+    """One activation followed only by a question. Never infer this for a workflow."""
+    text = task.strip().casefold()
+    if not re.match(r"^(?:(?:请|帮我|麻烦|please)\s*)*(?:点击|点按|单击|点一下|click\b)", text):
+        return False
+    if len(re.findall(r"点击|点按|单击|点一下|\bclick\b", text)) != 1:
+        return False
+    if re.search(
+        r"双击|多次|重复|连续|依次|分别|直到|每个|[两二三四五六七八九十\d]次|输入|键入|按下|拖动|滚动|"
+        r"\b(?:twice|times|repeat|each|until|type|press|drag|scroll)\b",
+        text,
+    ):
+        return False
+    return bool(re.search(r"告诉我|回答|报告|读出|说出|看看|查看|观察|核对|tell me|report|read out|describe", text))
+
+
 class SessionBrain(Brain):
     recording: Recording | None = None
+    _observe_seq: int | None = None
+    _readback_turns = 0
     _recoveries = 0
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     async def _frame_hints(self, frame):
         s = getattr(self.executor, "s", None)
+        if self._observe_seq is not None:
+            from ..live.seed_view import majority_rgb
+
+            hints = [
+                "The requested click was acknowledged. This is the new view. Only report what is visible "
+                "now using done. Do not click, activate or type again. If unclear, say what cannot be verified."
+            ]
+            # Same captured JPEG as the planner, never a second screen or a private control.
+            if color := await asyncio.to_thread(majority_rgb, frame.jpeg):
+                channel = ("red", "green", "blue")[color.index(max(color))]
+                balance = f" Strongly {channel}-dominant." if max(color) - sorted(color)[1] >= 96 else ""
+                hints.append(
+                    f"Measured on the new image: over half of all pixels are RGB {color}.{balance} "
+                    "Use this measurement for the background rather than earlier images. Check controls separately."
+                )
+            return hints
         if not _windows_desktop(s) or s.private_capture or not isinstance(self.executor, WireSink):
             return []
         from . import windows_caption
@@ -1119,6 +1215,22 @@ class SessionBrain(Brain):
         return el
 
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
+        if (
+            self._observe_seq is not None
+            and not self._releasing
+            and (cmd.verb in MUTATING | {"point", "move"} or frame.seq <= self._observe_seq)
+            and not self._lets_go(cmd)
+        ):
+            # Includes later lines in the same response, UIA -> coordinates,
+            # and keyboard activation. Never accept a summary from before the click.
+            if assessment:
+                assessment.cancel()
+            self._not_run(cmd)
+            self.executor.s.desktop.send("readback_only")
+            self.feedback.append("The click already ran. Inspect the new image and report the answer only.")
+            self._done_summary = None
+            self.interrupt("readback only")
+            return
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
@@ -1161,6 +1273,7 @@ class SessionBrain(Brain):
         # and a denied or stopped line never reaches the client).
         preview = target(cmd, frame) if cmd.verb in MUTATING and cmd.verb != "copy" and s.mode != "guide" else None
         cmd_id = s.cmd_id
+        timeline_mark("command_ready", cmd_id=cmd_id, verb=cmd.verb)
         if self.gate.direct:
             preview = None
         elif preview:
@@ -1287,6 +1400,16 @@ class SessionBrain(Brain):
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
             self._recoveries = 0
+            if (
+                _windows_desktop(s)
+                and cmd.verb in ("click", "el_press")
+                and self.executor.live_action is None
+                and timing.extra.get("verdict") in ("allow", "confirm")
+                and hasattr(self.executor, "last_input_seq")
+                and _click_then_observe(getattr(self, "task", ""))
+            ):
+                self._observe_seq = self.executor.last_input_seq
+                s.desktop.send("readback_begin")
             if self.recording is not None and timing.extra.get("verdict") in ("allow", "confirm"):
                 hit = None
                 if cmd.verb in COORD_VERBS:
@@ -1378,18 +1501,27 @@ class SessionBrain(Brain):
 
     async def _turn(self, turn):
         self._bound_field = None
+        marker = self._observe_seq
+        if marker is not None:
+            # One observation plus one correction for a non-compliant response.
+            # Do not spend the remaining action budget trying the same click.
+            if self._readback_turns >= 2:
+                self.killswitch.trigger("no readback after click")
+                return 0, True
+            self._readback_turns += 1
+            s = self.executor.s
+            if not await s.ring.wait_for(lambda f: _after_input(s, self.executor, f, marker), 5):
+                self.killswitch.trigger("no fresh frame")
+                return 0, True
         result = await super()._turn(turn)
         await self.report_updates()
         return result
 
     async def run(self, task):
         s = self.executor.s
-        gateway = (
-            _windows_desktop(s)
-            and getattr(s, "live", None) is not None
-            and s.cfg.provider.startswith("raixis:")
-            and not s.target_app
-        )
+        self._observe_seq = None
+        self._readback_turns = 0
+        require_fresh = _windows_desktop(s)
         result = await super().run(task)
         click = getattr(self.executor, "caption_click", None)
         if click and result.status == "done":
@@ -1405,10 +1537,11 @@ class SessionBrain(Brain):
             # A second window could have the same position. Never retry the click.
             if state != "changed":
                 result.status, result.error = "unverified", "window close could not be verified"
-        if gateway and result.status == "done" and hasattr(self.executor, "last_input_seq"):
+        if require_fresh and result.status == "done" and hasattr(self.executor, "last_input_seq"):
             # Acknowledged input is not proof that a screen became available afterwards.
             marker = self.executor.last_input_seq
-            fresh = await s.ring.wait_for(lambda f: f.seq > marker and s.frame_hold(f) is None, 5)
+            fresh = await s.ring.wait_for(lambda f: _after_input(s, self.executor, f, marker), 5)
+            s.desktop.send("post_frame", fresh=fresh is not None)
             if fresh is None:
                 result.status, result.error = "unverified", "no fresh frame after input"
         await self.report_updates()
