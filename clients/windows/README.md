@@ -19,13 +19,6 @@ session binds none. When a usable name is available, the Background planner
 gets the bound app's file name as an untrusted hint, even when another window
 is in front. The run log omits this hint.
 
-The MSI checks for a missing planner API key before sharing a task with the
-local brain it launched. When the key is missing, the installed Python checks
-the first request locally for an instant command such as `scroll down` or
-`向下滚动`. A shortcut still goes through normal consent and safety checks.
-Older brains, other running services, account sign-ins, and `--stay` keep
-their usual behavior. A configured key is not a guarantee of service access.
-
 The client prints what it shares before the first
 frame, and Windows draws its yellow capture border around it while the run
 lasts. `--private WindowsTerminal` is refused: its tabs can hold other
@@ -170,9 +163,9 @@ and `stardive-windows` both work by name in a new terminal (public #1105).
   (public #1213: it used to stop at "connection refused"). It finds the brain
   one folder above its own `bin\` (`brain\python\python.exe`), runs it the
   way `stardive-brain.cmd` does on the `--brain` port, waits up to a minute
-  for it to listen, prints its notes (a missing model key, for one), and
-  stops it when the run ends; the brain also exits when the client's pipe to
-  it closes. If the brain exits before it listens, never listens, or dies
+  for it to listen, prints its notes and stops it when the run ends.
+  The brain also exits when the client's pipe to it closes.
+  If the brain exits before it listens, never listens, or dies
   during the run, the error ends with the brain's own output, one `brain:`
   line each. `--fake` never starts one (it is the Start menu entry's check),
   and a client outside an install adds how to start a brain to "cannot reach
@@ -202,21 +195,20 @@ and `stardive-windows` both work by name in a new terminal (public #1105).
   If the first launch's brain window was closed, `stardive-windows` starts
   its own brain with a fresh token.
 
-- **Keys and hosted services.** The brain the client or the Start menu entry
-  starts keeps the keys set in the shell (that is where the planner's key
-  lives on Windows), but runs with `serve --only-named-hosted`: the safety
-  check and speech-to-text use a hosted model only when you named one
-  (`decider` / `stt` in the brain's config file, `FREEFALL_DECIDER` /
-  `FREEFALL_STT`, or `--decider` / `--stt` to `stardive-brain.cmd`).
-  Otherwise the safety check is the offline `local` checker and push to talk
-  is off, even with `OPENAI_API_KEY` set, and the brain prints a `note:`
-  saying so (public #1250). Every run then prints which hosted services the
-  brain sends the screen, text or audio to, from its `session.created`, for
-  example `hosted services the brain sends screen, text or audio to:
-  Anthropic (planner)`. A self-hosted server is named when its
-  `FREEFALL_<VENDOR>_BASE_URL` in this shell is not loopback; an
-  OpenAI-compatible server without one is named as "set in the brain's
-  config". `stardive-brain.cmd` run by hand does not add the flag.
+- **Sign in with the MSI.** The MSI puts only the Windows client and the
+  brain launcher on PATH. `stardive-brain.cmd` always runs `serve`. To sign
+  in to Raixis, open Command Prompt in the installation folder shown by the
+  installer and run this command. Then start StarDive again.
+
+  ```cmd
+  .\brain\python\python.exe -I -B -m freefall.cli login
+  ```
+
+  The client and Start menu entry start the brain with `--only-named-hosted`.
+  With the default settings, the safety checker runs locally and push to
+  talk stays off. Review the listed services before sharing your screen,
+  text or audio.
+  Running `stardive-brain.cmd` by hand does not add this flag.
 
 - **What a user sees.** The installer shows the license, its progress and a
   last page that says where StarDive was installed and that it is in the

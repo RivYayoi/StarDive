@@ -32,8 +32,6 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
-    /// An owned MSI client with the installed first-turn grammar can ask for a hint.
-    pub check_planner_key: bool,
     /// The token the launcher started the brain with. Set: `start` sends
     /// the owner proof and fails unless the brain proves the same token, so
     /// nothing is captured for a program that only holds the port.
@@ -49,7 +47,6 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
-            check_planner_key: false,
             owner_token: None,
         }
     }
@@ -227,9 +224,6 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
-        }
-        if self.cfg.check_planner_key {
-            capabilities.push(CAPABILITIES[2].to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -531,7 +525,8 @@ impl<T: Transport> Client<T> {
             if self.poll_user()? != Decision::Ignore {
                 break;
             }
-            if let Ok(Line::Wait { ms }) = lines::parse(&c.line)
+            if c.single_window.is_none()
+                && let Ok(Line::Wait { ms }) = lines::parse(&c.line)
                 && !self.stopped
             {
                 let now = Instant::now();
@@ -557,8 +552,14 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
+        #[cfg(windows)]
+        let trace = crate::timing::begin(&c.cmd_id);
         let outcome = self.run(c);
         let at = self.now();
+        #[cfg(windows)]
+        if let Some(start) = trace {
+            crate::timing::finish(&c.cmd_id, start, outcome.is_ok());
+        }
         match outcome {
             Ok(observed) => CommandResult {
                 cmd_id: c.cmd_id.clone(),
@@ -578,6 +579,11 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
+        if c.open_folder.is_some() || c.single_window.is_some() {
+            // Neither Rust client can verify the macOS directory row or
+            // the unique window and its keyboard focus.
+            return Err("stale_target".into());
+        }
         if c.after_click.is_some() {
             // This backend cannot prove which AX field received the click.
             return Err("focus_unverified".into());
@@ -705,9 +711,8 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// that app in dry-run. A native activation must not escape a private binding.
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -716,6 +721,16 @@ impl<T: Transport> Client<T> {
         }
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+        }
+        if self.cfg.mode == Mode::Drive
+            && self.cfg.drive_consent
+            && self.cfg.platform.as_deref() == Some("windows")
+            && self.cfg.owner_token.is_some()
+            && matches!(self.cfg.scope, CaptureScope::FullScreen { .. })
+            && self.b.input.held().is_empty()
+        {
+            self.b.input.open_app(name)?;
+            return Ok(json!({"via":"windows-app","open":"app","opened_app":name}));
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }

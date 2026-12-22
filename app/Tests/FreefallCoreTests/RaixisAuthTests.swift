@@ -19,42 +19,50 @@ import Testing
         #expect(AppEdition.official.allows(providerName: RaixisAccount.providerName))
     }
 
-    @Test func unifiedVisibleAndOpenSourceProviderLists() {
-        #expect(RaixisAccount.officialRaixisOnly == false)
+    @Test func officialEditionShowsOnlyRaixisWhileOpenSourceRetainsAllProviders() {
+        #expect(RaixisAccount.officialRaixisOnly == true)
+        #expect(RaixisAccount.isRaixisOnly(edition: .official) == true)
+        #expect(RaixisAccount.isRaixisOnly(edition: .openSource) == false)
 
-        for edition in [AppEdition.openSource, AppEdition.official] {
-            let visible = RaixisAccount.visibleProviders(edition: edition)
-            #expect(visible.first?.name == RaixisAccount.providerName)
-            let names = Set(visible.map(\.name))
-            #expect(names.contains("Doubao"))
-            #expect(names.contains("OpenRouter"))
-            #expect(names.contains("OpenAI"))
-            #expect(names.contains(ChatGPTPlan.providerName))
-            #expect(names.contains("Local"))
-            #expect(names.contains("Demo"))
-            #expect(visible.count == BrainLaunch.providers.count)
+        let officialVisible = RaixisAccount.visibleProviders(edition: .official)
+        #expect(officialVisible.map(\.name) == [RaixisAccount.providerName])
+        #expect(RaixisAccount.openSourceProviders(edition: .official).isEmpty)
 
-            let openSource = RaixisAccount.openSourceProviders(edition: edition)
-            #expect(!openSource.contains { $0.name == RaixisAccount.providerName })
-            #expect(openSource.count == BrainLaunch.providers.count - 1)
-            #expect(openSource.contains { $0.name == "OpenAI" })
-            #expect(openSource.contains { $0.name == ChatGPTPlan.providerName })
-            #expect(openSource.contains { $0.name == "Doubao" })
-        }
+        let visible = RaixisAccount.visibleProviders(edition: .openSource)
+        #expect(visible.first?.name == RaixisAccount.providerName)
+        let names = Set(visible.map(\.name))
+        #expect(names.contains("Doubao"))
+        #expect(names.contains("OpenRouter"))
+        #expect(names.contains("OpenAI"))
+        #expect(names.contains(ChatGPTPlan.providerName))
+        #expect(names.contains("Local"))
+        #expect(names.contains("Demo"))
+        #expect(visible.count == BrainLaunch.providers.count)
+
+        let openSource = RaixisAccount.openSourceProviders(edition: .openSource)
+        #expect(!openSource.contains { $0.name == RaixisAccount.providerName })
+        #expect(openSource.count == BrainLaunch.providers.count - 1)
+        #expect(openSource.contains { $0.name == "OpenAI" })
+        #expect(openSource.contains { $0.name == ChatGPTPlan.providerName })
+        #expect(openSource.contains { $0.name == "Doubao" })
     }
 
     @Test func disclosureNamesRaixisRecipient() {
-        #expect(Disclosure.company(vendor: "raixis") == "Raixis (Doubao Seed)")
-        #expect(Disclosure.company(vendor: "RAIXIS") == "Raixis (Doubao Seed)")
-        #expect(Disclosure.recipient(spec: "raixis:doubao-seed-2-2-turbo") == "Raixis (Doubao Seed)")
-        #expect(Disclosure.recipient(spec: "structured:raixis:doubao-seed-2-2-turbo") == "Raixis (Doubao Seed)")
+        #expect(Disclosure.company(vendor: "raixis") == "Raixis")
+        #expect(Disclosure.company(vendor: "RAIXIS") == "Raixis")
+        #expect(Disclosure.recipient(spec: "raixis:doubao-seed-2-2-turbo") == "Raixis")
+        #expect(Disclosure.recipient(spec: "structured:raixis:doubao-seed-2-2-turbo") == "Raixis")
         let recipients = Disclosure.recipients(
             provider: RaixisAccount.providerName,
             model: RaixisAccount.defaultModel,
             liveProvider: "raixis:doubao-seed-2-2-turbo",
             openAIKey: false
         )
-        #expect(recipients == ["Raixis (Doubao Seed)"])
+        #expect(recipients == ["Raixis"])
+
+        // Existing installs that accepted the previous recipient name stay accepted.
+        let migrated = Disclosure.Consent.load(stored: ["Raixis (Doubao Seed)"], legacyAccepted: false, legacyRecipients: { [] })
+        #expect(migrated.covers(["Raixis"]))
     }
 
     @Test func raixisHandsNoAPIKeysAndStripsChildEnvironment() {

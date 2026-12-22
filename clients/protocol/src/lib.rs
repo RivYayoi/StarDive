@@ -97,7 +97,7 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
 ];
 
 /// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 3] = ["ax.query", "ax.elements", "planner.key"];
+pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -349,8 +349,6 @@ pub struct SessionCreated {
     /// Speech-to-text runs on this computer. Absent from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_local: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub planner_key_error: Option<String>,
     /// The brain's answer to the owner proof: HMAC-SHA256(token,
     /// "freefall owner brain\n" + nonce). Absent when no proof was asked or
     /// the brain holds no token.
@@ -379,12 +377,22 @@ pub struct ElementRef {
     pub n: u32,
 }
 
+// A plain Option would turn an explicit null into an absent guard. Preserve
+// every supplied value so unsupported clients can refuse that command.
+fn present_guard<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct WireCommand {
     pub cmd_id: String,
     pub line: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_click: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_folder: Option<ElementRef>,
+    #[serde(default, deserialize_with = "present_guard", skip_serializing_if = "Option::is_none")]
+    pub single_window: Option<Value>,
     #[serde(default)]
     pub seq: Option<u32>,
     #[serde(default)]

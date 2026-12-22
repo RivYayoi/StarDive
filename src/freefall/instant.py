@@ -74,7 +74,7 @@ _PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
 _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$", re.I)
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
 # Natural Mandarin dictation mapped onto the same platform and browser checks.
-_ZH_POLITE_PREFIX = re.compile(r"^(?:(?:星潜|豆包|star ?dive|seed ?dive)[，,\s]*|(?:请|麻烦)?(?:帮我)?)+", re.I)
+_ZH_POLITE_PREFIX = re.compile(r"^(?:(?:豆包|star ?dive|seed ?dive)[，,\s]*|(?:请|麻烦)?(?:帮我)?)+", re.I)
 _ZH_COMMANDS = {
     # Scroll
     "向下滚动": "scroll down",
@@ -646,12 +646,3 @@ def pointer_in_frame(gx: float, gy: float, frame, displays: dict) -> tuple[int, 
     if not (0 <= lx < w_pt and 0 <= ly < h_pt):
         return None
     return int(lx * frame.width / w_pt), int(ly * frame.height / h_pt)
-
-
-if __name__ == "__main__":
-    # Only classify the first Windows request. No frame, frontmost report or prior action.
-    import sys
-
-    target, request = sys.stdin.buffer.read().decode("utf-8").split("\0", 1)
-    if match(request, platform="windows", app=target or None) is not None:
-        sys.stdout.buffer.write(b"instant")

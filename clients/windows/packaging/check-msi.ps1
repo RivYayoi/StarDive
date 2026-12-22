@@ -17,7 +17,7 @@
   Both msiexec logs are written next to the MSI.
 
 .EXAMPLE
-  pwsh clients/windows/packaging/check-msi.ps1 -Msi clients/windows/packaging/out/StarDive-0.0.12-x64.msi
+  pwsh clients/windows/packaging/check-msi.ps1 -Msi clients/windows/packaging/out/StarDive-0.0.14-x64.msi
 #>
 param(
   [Parameter(Mandatory = $true)] [string] $Msi,
@@ -114,28 +114,6 @@ Write-Host "Start menu: StarDive -> $($Link.TargetPath)"
 $Python = Join-Path $InstallDir "brain\python\python.exe"
 & $Python -I -B -c "import freefall.cli, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('installed brain imports')"
 if ($LASTEXITCODE -ne 0) { throw "the installed brain does not import" }
-
-# Exercise the installed module and its exact byte protocol without a service or a screen.
-$CheckInstant = @'
-import os, subprocess, sys
-cmd = [sys.executable, '-I', '-B', '-m', 'freefall.instant']
-env = {k: os.environ[k] for k in ('SystemRoot',) if k in os.environ}
-for target, text, expected in [
-    ('', '\u5411\u4e0b\u6eda\u52a8', b'instant'),
-    ('MSEdge.EXE', 'new tab', b'instant'),
-    ('', 'new tab', b''),
-    ('', 'Describe this table', b''),
-]:
-    data = (target + '\0' + text).encode('utf-8')
-    try:
-        result = subprocess.run(cmd, input=data, capture_output=True, env=env, timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
-        raise SystemExit('installed instant check could not run or timed out') from None
-    if result.returncode != 0 or result.stderr or result.stdout != expected:
-        raise SystemExit('unexpected installed instant result')
-'@
-& $Python -I -B -c $CheckInstant
-if ($LASTEXITCODE -ne 0) { throw "the installed instant command check failed" }
 
 Write-Host "uninstall"
 Invoke-Msiexec @("/x", "`"$Msi`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $Logs 'uninstall.log')`"")
