@@ -280,7 +280,8 @@ struct PillContent: View {
     var body: some View {
         Group {
             if let c = model.confirm {
-                DecisionBar(summary: c.summary, remaining: c.remaining(at: time), total: c.total, hovering: c.hoverStart != nil, availableWidth: room,
+                let timer = c.countdown(at: time)
+                DecisionBar(summary: c.summary, remaining: timer.remaining, total: c.total, hovering: timer.paused, availableWidth: room,
                             onApprove: { model.answerConfirm(true, source: $0) }, onCancel: { model.answerConfirm(false) })
                     .onHover { model.hoverConfirm($0) }
             } else if model.state != .idle && !model.labelText.isEmpty {
