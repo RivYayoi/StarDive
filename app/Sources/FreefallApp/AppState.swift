@@ -1708,6 +1708,10 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.cancelCaptureInput()
         }
+        s.acceptsLiveCaption = { [weak self, weak s] in
+            guard let self, let s else { return false }
+            return self.session === s && self.live
+        }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
             let matched = l.on && self.live && (!self.usesDoubaoLive || l.provider == self.selectedLiveProvider)
@@ -2468,6 +2472,7 @@ final class AppState: ObservableObject {
 
     func endLive(notify: Bool) {
         guard live else { return }
+        overlay.model.clearLiveCaption()
         live = false
         liveDetail = nil
         mic.stop()
@@ -2519,6 +2524,7 @@ final class AppState: ObservableObject {
         guard listening, !live else { return }
         mic.stop()
         endAudioCapture()
+        overlay.model.setMicLevel(0)
         listening = false
         session?.discardAudio()
     }
@@ -2527,6 +2533,7 @@ final class AppState: ObservableObject {
         guard listening, !live else { return }
         mic.stop()
         endAudioCapture()
+        overlay.model.setMicLevel(0)
         listening = false
         if session?.endAudio(references: references) == false {
             showProblem(Self.pointingExpired)
