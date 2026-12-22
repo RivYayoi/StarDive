@@ -5,6 +5,20 @@ import FreefallCore
 @MainActor @Suite struct InitialTextTests {
     let state = ClientState(held: [], frontmostApp: "Fixture", pointerX: 0, pointerY: 0, axFocus: ("AXButton", "Find"))
 
+    @Test func previewFocusMustStillBelongToTheReportedFrameAndProcess() {
+        let app = ProcessIdentity(pid: 42, startSec: 3, startUsec: 1)
+        let reused = ProcessIdentity(pid: 42, startSec: 4, startUsec: 1)
+        let now = ClientSession.InitialTextFocus(frame: 7, app: app)
+        #expect(now.matches(now, pid: 42, invalidThrough: 6))
+        #expect(!now.matches(nil, pid: 42, invalidThrough: nil))
+        #expect(!now.matches(now, pid: 43, invalidThrough: nil))
+        #expect(!now.matches(now, pid: 42, invalidThrough: 7))
+        let earlier = ClientSession.InitialTextFocus(frame: 6, app: app)
+        let restarted = ClientSession.InitialTextFocus(frame: 7, app: reused)
+        #expect(!now.matches(earlier, pid: 42, invalidThrough: nil))
+        #expect(!now.matches(restarted, pid: 42, invalidThrough: nil))
+    }
+
     @Test func previewWaitsForTheScreenAndFocusThenSubmitsOnce() {
         var config = SessionConfig()
         config.mode = .dryRun

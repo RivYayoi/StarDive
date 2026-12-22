@@ -295,14 +295,13 @@ impl Stream {
             if let Some(f) = newest {
                 // A failed read consumes the update. An empty poll afterwards
                 // must not present the previous pixels as current.
-                let previous = self.last.take();
+                self.last = None;
                 let content = f.ContentSize().map_err(err("content size"))?;
                 if !frame::has_pixels(content.Width, content.Height) {
-                    // A minimized or mid-resize window sends an empty frame:
-                    // skip it (Recreate would fail with E_INVALIDARG) and keep
-                    // the last frame, as for an unchanged screen.
+                    // An explicit empty frame is different from an empty pool:
+                    // never pass pre-minimize pixels off as a new observation.
                     let _ = f.Close();
-                    self.last = previous;
+                    return Err("capture: target minimized or resizing".into());
                 } else {
                     let surface = f.Surface().map_err(err("surface"))?;
                     let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
@@ -390,7 +389,23 @@ fn check_display(display: u32, planned: &[Monitor], current: &[Monitor]) -> Resu
     }
 }
 
+fn same_extent([x, y, r, b]: [i32; 4], width: u32, height: u32) -> bool {
+    r > x && b > y && r.abs_diff(x) == width && b.abs_diff(y) == height
+}
+
+fn pin_display(monitors: &[Monitor], spec: &str) -> Result<(u32, Monitor), String> {
+    monitors
+        .iter()
+        .enumerate()
+        .find_map(|(i, m)| {
+            let [l, t, r, b] = m.rect;
+            (format!("{},{l},{t},{r},{b}", m.handle.0 as isize) == spec).then_some((i as u32 + 1, *m))
+        })
+        .ok_or_else(|| "capture: selected display disconnected or changed".to_owned())
+}
+
 pub struct WinCapture {
+    pinned: Option<(u32, Monitor)>,
     d3d: D3d,
     jpeg: Jpeg,
     monitors: Vec<Monitor>,
@@ -419,7 +434,16 @@ impl WinCapture {
         if monitors.is_empty() {
             return Err("capture: no monitor".into());
         }
+        let pinned = if target.is_none() && std::env::var("STARDIVE_DESKTOP_UI").as_deref() == Ok("1") {
+            std::env::var("STARDIVE_DISPLAY")
+                .ok()
+                .map(|s| pin_display(&monitors, &s))
+                .transpose()?
+        } else {
+            None
+        };
         Ok(WinCapture {
+            pinned,
             d3d: D3d::new()?,
             jpeg: Jpeg::new()?,
             monitors,
@@ -462,6 +486,9 @@ impl WinCapture {
         }
         let d3d = &self.d3d;
         let img = self.streams.get_mut(&key).unwrap().latest(d3d)?;
+        if !same_extent(m.rect, img.width, img.height) {
+            return Err("capture: monitor frame and desktop bounds disagree".into());
+        }
         Ok((img, m.rect))
     }
 
@@ -506,6 +533,18 @@ impl Capture for WinCapture {
         self.refresh_layout();
     }
 
+    fn selected_display(&self) -> Option<u32> {
+        self.pinned.map(|(id, _)| id)
+    }
+    fn verify_display(&self) -> Result<(), String> {
+        if let Some((id, monitor)) = self.pinned {
+            if self.monitors.get(id as usize - 1) != Some(&monitor) {
+                return Err("capture: selected display changed".into());
+            }
+            check_display(id, &self.monitors, &monitors())?;
+        }
+        Ok(())
+    }
     fn displays(&self) -> Vec<DisplayInfo> {
         // Per-monitor DPI aware: points are physical pixels on Windows.
         self.monitors
@@ -608,6 +647,14 @@ impl WinCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_or_scaled_monitor_buffers_are_rejected_before_cropping() {
+        let bounds = [-1920, -80, 0, 1000];
+        assert!(same_extent(bounds, 1920, 1080));
+        assert!(!same_extent(bounds, 1536, 864));
+        assert!(!same_extent([0, 0, -1920, 1080], 1920, 1080));
+    }
 
     #[test]
     fn a_frame_needs_the_same_monitor_and_bounds_after_capture() {

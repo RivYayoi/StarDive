@@ -3,6 +3,7 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
+import os
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
@@ -94,6 +95,7 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
+        desktop_deepseek = self.vendor == "deepseek" and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
         self.timing = StreamTiming()
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
@@ -102,8 +104,11 @@ class OpenAICompatibleProvider:
             timing=self.timing,
             base_url=self.base_url,
             model_spec=self.name,
+            map_http_error=_deepseek_error if desktop_deepseek else None,
         ):
             if "error" in ev:
+                if desktop_deepseek:
+                    raise ProviderError("DeepSeek stream failed")
                 err = ev["error"]
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
                 raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
@@ -119,6 +124,11 @@ class OpenAICompatibleProvider:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
         self.timing.mark_done()
+
+
+def _deepseek_error(response) -> ProviderError:
+    # Upstream errors can quote the user's key, task or image.
+    return ProviderError(f"HTTP {response.status_code} from api.deepseek.com", status=response.status_code)
 
 
 def is_ollama(vendor: str, base_url: str) -> bool:
