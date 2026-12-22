@@ -1840,8 +1840,8 @@ def serve_notes(cfg: Config) -> list[str]:
             notes.append(f"safety checker {cfg.decider} has no key, using the offline 'local' checker")
         cfg.decider = "local"
     if (
-        not _vendor_has_key(cfg, cfg.stt)
-        and _key_vendor(cfg.provider) == "deepseek"
+        _key_vendor(cfg.provider) == "deepseek"
+        and not _vendor_has_key(cfg, cfg.stt)
         and _vendor_has_key(cfg, cfg.provider)
     ):
         # Only when DeepSeek is the planner: it already gets the screen, so
@@ -1850,9 +1850,10 @@ def serve_notes(cfg: Config) -> list[str]:
         cfg.stt = "deepseek:asr"
     if (
         is_ark_live_spec(cfg.provider)
-        and _vendor_has_key(cfg, cfg.provider)
         and "stt" not in cfg.named
+        and cfg.stt != cfg.provider
         and cfg.stt == Config().stt
+        and _vendor_has_key(cfg, cfg.provider)
         and not _vendor_has_key(cfg, cfg.stt)
     ):
         # Doubao Seed models and Ark endpoints share the configured Ark key for audio input.
