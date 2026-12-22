@@ -227,20 +227,22 @@ def test_a_stop_during_startup_still_removes_the_control_socket(home, monkeypatc
     """A stop that lands after the control socket is bound, before
     start_unix_server returns, still removes the file."""
     from freefall.config import Config
-    from freefall.server import serve, socket_path
+    from freefall.server import serve
 
     monkeypatch.setenv("HOME", str(home))
+    bound = []
 
     async def bound_then_stopped(handler, path, **kwargs):
         s = socket.socket(socket.AF_UNIX)
         s.bind(str(path))
         s.close()
+        bound.append(path)
         raise asyncio.CancelledError
 
     monkeypatch.setattr(asyncio, "start_unix_server", bound_then_stopped)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(serve("127.0.0.1", 0, Config(provider="fake", decider="fake")))
-    assert not socket_path(0).exists()
+    assert len(bound) == 1 and not bound[0].exists()
 
 
 def test_a_brain_whose_app_went_away_arms_the_hard_stop_first(monkeypatch):

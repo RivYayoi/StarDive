@@ -1910,7 +1910,16 @@ def interpreter_line(executable: str | None = None, prefix: str | None = None, b
     prefix = prefix or sys.prefix
     base_prefix = base_prefix or sys.base_prefix
     p = Path(prefix)
-    if p.name == "python" and p.parent.name == "brain" and (p.parent / "manifest.json").exists():
+    # The Windows desktop installer extends the MSI stage. Both ship
+    # the same launcher next to brain/, even if a manifest is present.
+    if (
+        prefix == base_prefix
+        and p.name == "python"
+        and p.parent.name == "brain"
+        and (p.parent.parent / "stardive-brain.cmd").is_file()
+    ):
+        origin = "bundled in StarDive for Windows"
+    elif p.name == "python" and p.parent.name == "brain" and (p.parent / "manifest.json").exists():
         origin = "bundled in StarDive.app"
     elif prefix != base_prefix:
         origin = f"venv {prefix}"
@@ -2061,12 +2070,17 @@ def cmd_serve(args):
     if not 0 <= args.port <= 65535:
         print(f"error: port must be 0-65535, got {args.port}", file=sys.stderr)
         return 2
-    print(
-        f"brain listening on ws://{args.host}:{args.port}/v1/session (provider={cfg.provider} decider={cfg.decider})",
-        flush=True,
-    )
+
+    def announce(host: str, port: int) -> None:
+        # An IPv6 literal needs brackets in the client's URL, but not in the bind address.
+        url_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        print(
+            f"brain listening on ws://{url_host}:{port}/v1/session (provider={cfg.provider} decider={cfg.decider})",
+            flush=True,
+        )
+
     try:
-        asyncio.run(until_terminated(serve(args.host, args.port, cfg)))
+        asyncio.run(until_terminated(serve(args.host, args.port, cfg, on_ready=announce)))
     except OSError as exc:
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
         if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", 10048)):
@@ -2080,7 +2094,7 @@ def cmd_serve(args):
         if exc.errno is None and "AF_UNIX" in str(exc):
             print("error: unable to bind the local control socket. Check the home directory path.", file=sys.stderr)
             return 2
-        if isinstance(exc, socket.gaierror):
+        if isinstance(exc, socket.gaierror) or exc.errno == errno.EADDRNOTAVAIL:
             print(f"error: cannot listen on {args.host}:{args.port}: {exc.strerror or exc}", file=sys.stderr)
             return 2
         raise

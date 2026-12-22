@@ -2968,8 +2968,9 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(monkeypatch, tmp
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: False)
     seen_cfgs: list[Config] = []
 
-    async def fake_serve(_host, _port, cfg):
+    async def fake_serve(_host, _port, cfg, *, on_ready):
         seen_cfgs.append(cfg)
+        on_ready(_host, _port or 48137)
 
     monkeypatch.setattr(server, "serve", fake_serve)
     assert cli.main(

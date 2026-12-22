@@ -1,0 +1,108 @@
+"""Observe the CLI and the server together, with in-memory listeners."""
+
+import asyncio
+import errno
+import socket
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+
+import pytest
+
+from freefall import cli, raixis_auth, server
+from freefall.config import Config
+
+
+@pytest.fixture
+def start(monkeypatch, capsys):
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [])
+    monkeypatch.setattr(cli, "_config_from_args", lambda args: Config(decider="local", stt="off"))
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
+    monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
+    monkeypatch.setattr(server, "take_owner_token", lambda: None)
+    monkeypatch.setattr(server, "socket_path", lambda port: port)
+    monkeypatch.setattr(server, "_socket_stat", lambda path: None)
+
+    def run(host, requested, addresses, failure=None):
+        calls = []
+
+        @asynccontextmanager
+        async def listen(handler, bind_host, port, **kwargs):
+            assert (bind_host, port) == (host, requested)
+            assert "brain listening" not in capsys.readouterr().out
+            yield SimpleNamespace(sockets=[SimpleNamespace(getsockname=lambda a=a: a) for a in addresses])
+
+        @asynccontextmanager
+        async def control():
+            calls.append("enter")
+            asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+            try:
+                yield
+            finally:
+                calls.append("exit")
+
+        async def start_control(handler, path):
+            calls.append(("control", path))
+            if failure == "control":
+                raise OSError(errno.EADDRINUSE, "busy")
+            return control()
+
+        def publish(port, **kwargs):
+            assert "brain listening" not in capsys.readouterr().out
+            calls.append(("publish", port))
+            if failure == "publish":
+                raise RuntimeError("publish")
+            # The optional active record may be unavailable even on a usable server.
+            return None
+
+        async def cancel_control(hub):
+            calls.append("cancel")
+
+        monkeypatch.setattr(server, "listen", listen)
+        monkeypatch.setattr(server, "_start_windows_control", start_control)
+        monkeypatch.setattr(asyncio, "start_unix_server", start_control, raising=False)
+        monkeypatch.setattr(server, "_write_active_control", publish)
+        monkeypatch.setattr(server, "_remove_active_control", lambda meta, port: calls.append(("remove", port)))
+        monkeypatch.setattr(server.Hub, "cancel_control", cancel_control)
+        argv = ["serve", "--host", host, "--port", str(requested)]
+        if failure == "publish":
+            with pytest.raises(RuntimeError, match="publish"):
+                cli.main(argv)
+        elif failure:
+            assert cli.main(argv) == 2
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                cli.main(argv)
+        return capsys.readouterr().out, calls
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("host", "requested", "addresses", "expected"),
+    [
+        ("127.0.0.1", 8799, [("127.0.0.1", 8799)], "127.0.0.1"),
+        ("::1", 0, [("::1", 48137, 0, 0)], "::1"),
+        ("0:0:0:0:0:0:0:1", 0, [("::1", 48137, 0, 0)], "0:0:0:0:0:0:0:1"),
+        ("localhost", 0, [("::1", 48137, 0, 0), ("127.0.0.1", 48137)], "localhost"),
+        ("localhost", 0, [("::1", 48137, 0, 0), ("127.0.0.1", 48138)], "::1"),
+        ("localhost", 0, [("127.0.0.1", 48137), ("::1", 48138, 0, 0)], "127.0.0.1"),
+    ],
+)
+def test_only_announce_a_bound_pair_after_control_is_ready(start, host, requested, addresses, expected):
+    out, calls = start(host, requested, addresses)
+    port = addresses[0][1]
+    assert out.count("brain listening on ") == 1
+    url = urlsplit(out.split("brain listening on ")[1].split()[0])
+    assert (url.scheme, url.hostname, url.port, url.path) == ("ws", expected, port, "/v1/session")
+    assert calls == [("control", port), "enter", ("publish", port), "cancel", "exit", ("remove", port)]
+
+
+@pytest.mark.parametrize("failure", ["empty", "control", "publish"])
+def test_failed_startup_never_announces_readiness(start, failure):
+    out, calls = start("127.0.0.1", 0, [] if failure == "empty" else [("127.0.0.1", 48137)], failure)
+    assert "brain listening" not in out
+    if failure == "empty":
+        assert not calls
+    elif failure == "publish":
+        assert calls[-3:] == ["cancel", "exit", ("remove", 48137)]
