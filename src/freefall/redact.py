@@ -19,6 +19,7 @@ MARK = "[redacted]"
 _extra_envs: set[str] = set()
 _SECRET_SUFFIXES = ("_API_KEY", "_KEY", "_TOKEN", "_SECRET")
 _MIN_SECRET_LEN = 8  # shorter values are not keys and would scrub ordinary words
+_PASTE_EDGES = " \t\r\n\v\f\u00a0\u200b\u200c\u200d\u2060\ufeff\"'`\u201c\u201d\u201e\u2018\u2019"
 
 # Auth schemes beyond Bearer/Basic (compat gateways echo these back): after
 # `Authorization:` the token is the word AFTER the scheme, not the scheme itself.
@@ -107,6 +108,23 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), MARK),
     # JWTs: three base64url segments, the first carrying the {"alg"... header (eyJ...)
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), MARK),
+    # Match distinctive service credentials in one pass over each message.
+    (
+        re.compile(
+            r"\b(?:"
+            r"gh[pousr]_[A-Za-z0-9]{36}\b"  # GitHub classic
+            r"|github_pat_[A-Za-z0-9]{20,40}_[A-Za-z0-9]{40,90}\b"  # GitHub fine-grained
+            r"|glpat-[A-Za-z0-9_-]{20,}"  # GitLab
+            r"|(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b"  # AWS access key IDs
+            r"|hf_[A-Za-z0-9]{34}\b"  # Hugging Face
+            r"|npm_[A-Za-z0-9]{36}\b"  # npm
+            r"|[sr]k_(?:live|test)_[A-Za-z0-9]{24,}\b"  # Stripe
+            r"|SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b"  # SendGrid
+            r"|SK[0-9a-f]{32}\b"  # Twilio
+            r")"
+        ),
+        MARK,
+    ),
 ]
 
 
@@ -127,6 +145,9 @@ def _secret_env_names() -> set[str]:
 def configured_secrets() -> list[str]:
     """Values of every key env var that is set, longest first."""
     values = {os.environ.get(n, "") for n in _secret_env_names()}
+    # Some callers trim whitespace. A service may echo only the text inside pasted quotes.
+    values |= {value.strip() for value in values}
+    values |= {value.strip(_PASTE_EDGES) for value in values}
     return sorted((v for v in values if len(v) >= _MIN_SECRET_LEN), key=len, reverse=True)
 
 
