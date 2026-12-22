@@ -280,6 +280,16 @@ def _tls_context() -> ssl.SSLContext:
         return ssl.create_default_context()
 
 
+def _close_response(conn: http.client.HTTPConnection, resp: http.client.HTTPResponse) -> None:
+    # HTTPConnection keeps persistent responses, but getresponse() hands
+    # ownership to the caller for HTTP/1.0 and Connection: close.
+    try:
+        conn.close()
+    finally:
+        if not resp.closed:
+            resp.close()
+
+
 def _open(
     feed: Feed,
     url: str,
@@ -316,14 +326,14 @@ def _open(
             raise UpdateError(_network_words(exc, source=source, timeout=timeout), recoverable=True) from None
         if resp.status in (301, 302, 303, 307, 308):
             location = resp.getheader("Location")
-            conn.close()
+            _close_response(conn, resp)
             if not location:
                 raise UpdateError(f"{source} sent a redirect without a destination.", recoverable=True)
             url = urljoin(url, location)
             continue
         if resp.status not in accept_statuses:
             status = resp.status
-            conn.close()
+            _close_response(conn, resp)
             if status == 404:
                 raise UpdateError(
                     f"The release or one of its files was not found on {source} (HTTP 404).",
@@ -414,7 +424,7 @@ def fetch(feed: Feed, url: str, cap: int, accept: str = "application/octet-strea
             if len(out) > cap:
                 raise UpdateError(f"A file from {source} was larger than allowed, so it was refused.")
     finally:
-        conn.close()
+        _close_response(conn, resp)
 
 
 # ---------------------------------------------------------------- versions
@@ -781,7 +791,7 @@ def _download_from_feed(
                 continue
 
             if resp.status == 416:
-                conn.close()
+                _close_response(conn, resp)
                 part.unlink(missing_ok=True)
                 stalled_failures += 1
                 if stalled_failures >= MAX_DOWNLOAD_RETRIES:
@@ -798,7 +808,7 @@ def _download_from_feed(
             if offset > 0 and resp.status == 206:
                 cr = _parse_content_range(resp.getheader("Content-Range"))
                 if cr is None or cr[0] != offset or (cr[2] is not None and cr[2] != a.size):
-                    conn.close()
+                    _close_response(conn, resp)
                     part.unlink(missing_ok=True)
                     stalled_failures += 1
                     if stalled_failures >= MAX_DOWNLOAD_RETRIES:
@@ -813,7 +823,7 @@ def _download_from_feed(
             else:
                 decl = resp.getheader("Content-Length")
                 if decl and decl.isdigit() and int(decl) > a.size:
-                    conn.close()
+                    _close_response(conn, resp)
                     part.unlink(missing_ok=True)
                     raise UpdateError(
                         "The download was larger than the signed manifest says, so it was refused and deleted."
@@ -855,7 +865,7 @@ def _download_from_feed(
                 part.unlink(missing_ok=True)
                 raise
             finally:
-                conn.close()
+                _close_response(conn, resp)
 
             if got == 0:
                 part.unlink(missing_ok=True)
