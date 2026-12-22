@@ -136,3 +136,53 @@ def test_outside_inspect_does_not_report_an_unrelated_edge_control():
     call = brain.provider.calls[1]
     assert call["images"] == 1
     assert "outside the screenshot" in call["messages"][1].content
+
+
+def test_identical_zoom_encodes_once_per_turn_but_repeats_accessibility_reads(monkeypatch):
+    from PIL import Image
+
+    a, b = "inspect 4 5 10 8", "inspect 40 20 30 22"
+    brain, recorder = guide_brain([f"{a}\n{b}\n{a}\n", f"{a}\n", 'say "OK"\n'])
+    brain.ring.newest().display = DisplayGeometry(1, 0, 0, 128, 96)
+    opened, reads = [], []
+    original = Image.open
+
+    def track(*args, **kwargs):
+        opened.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", track)
+    brain.ax_chain = lambda x, y: reads.append((x, y)) or []
+    try:
+        assert asyncio.run(brain.run("Explain these fields")).status == "done"
+        assert recorder.seen[:4] == [a, b, a, a]
+        assert reads == [(9, 9), (55, 31), (9, 9), (9, 9)]
+        assert len(opened) == 3
+        assert [call["images"] for call in brain.provider.calls] == [1, 3, 2]
+    finally:
+        brain.tasks.close()
+
+
+def test_inspect_rechecks_changed_jpeg_with_the_same_bounds():
+    from io import BytesIO
+
+    from PIL import Image
+
+    a = "inspect 4 5 10 8"
+    brain, recorder = guide_brain([f"{a}\n{a}\n", 'say "OK"\n'])
+    send = recorder.execute
+
+    async def replace_pixels(cmd, frame):
+        result = await send(cmd, frame)
+        if len(recorder.seen) == 1:
+            out = BytesIO()
+            Image.new("RGB", (frame.width, frame.height), "black").save(out, "JPEG")
+            frame.jpeg = out.getvalue()
+        return result
+
+    recorder.execute = replace_pixels
+    try:
+        assert asyncio.run(brain.run("Explain these fields")).status == "done"
+        assert brain.provider.calls[1]["images"] == 3
+    finally:
+        brain.tasks.close()

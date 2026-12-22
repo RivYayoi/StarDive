@@ -219,6 +219,8 @@ pub struct FrameMeta {
     /// showing it, even when the frame arrives before the acknowledgement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub captured: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapping_floor: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -381,6 +383,8 @@ pub struct WireCommand {
     pub line: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_click: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_folder: Option<ElementRef>,
     #[serde(default)]
     pub seq: Option<u32>,
     #[serde(default)]

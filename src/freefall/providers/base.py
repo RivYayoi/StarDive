@@ -110,6 +110,10 @@ class ProviderError(RuntimeError):
         self.vendor = vendor
 
 
+class UpstreamAuthError(ProviderError):
+    """The gateway's own provider login failed, not the desktop user's session."""
+
+
 # A model blip: the server was busy or failed, or the connection did. Planning
 # the same turn once more usually works (fix for "a single network error ends
 # the task"). Anything else (a refused key, a bad request, a missing model) is
@@ -168,6 +172,8 @@ def blip_delay(exc: BaseException) -> float | None:
     """Seconds to wait before planning the turn once more, or None when the
     failure is not a blip. Retry-After is honoured up to BLIP_MAX_WAIT_S."""
     for e in _chain(exc):
+        if isinstance(e, UpstreamAuthError):
+            return None
         if _status(e) in BLIP_STATUS:
             wait = getattr(e, "retry_after", None)
             return min(BLIP_MAX_WAIT_S, wait) if wait is not None else BLIP_WAIT_S
@@ -179,6 +185,8 @@ def blip_delay(exc: BaseException) -> float | None:
 def next_step(exc: BaseException) -> str | None:
     """What the user can do about a failed model call, in one sentence."""
     for e in _chain(exc):
+        if isinstance(e, UpstreamAuthError):
+            return None
         status = _status(e)
         if status in (401, 403):
             if (

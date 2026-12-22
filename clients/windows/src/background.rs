@@ -166,6 +166,13 @@ pub fn point_lparam(x: i32, y: i32) -> isize {
     (((y as u16 as u32) << 16) | (x as u16 as u32)) as i32 as isize
 }
 
+pub fn checked_point(x: i32, y: i32) -> Result<isize, String> {
+    if i16::try_from(x).is_err() || i16::try_from(y).is_err() {
+        return Err("off_target_window: coordinate outside Win32 message range".into());
+    }
+    Ok(point_lparam(x, y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,6 +285,9 @@ mod tests {
 
     #[test]
     fn lparams_pack_like_win32() {
+        assert_eq!(checked_point(-32768, 32767), Ok(0x7fff8000));
+        assert!(checked_point(32768, 0).is_err());
+        assert!(checked_point(0, -32769).is_err());
         assert_eq!(point_lparam(10, 20), 0x0014_000A);
         assert_eq!(point_lparam(-1, 0), 0x0000_FFFF);
         assert_eq!(key_lparam(WM_KEYDOWN, 0x1C, false), 0x001C_0001);
