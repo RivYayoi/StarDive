@@ -1106,7 +1106,15 @@ public final class ClientSession {
 
     // Direct Seed commands use pixels. A delegated planner still needs numbered
     // controls, and the safety gate can check pixel hits in both acting modes.
-    private var activeTaskID: String?
+    private var activeTaskID: String? {
+        didSet {
+            guard activeTaskID != oldValue else { return }
+            // Queue this with opens. A completed or stopped task cannot choose
+            // a browser for a later direct command or for a resumed task.
+            let opens = activeTaskID == nil ? nil : Executor.TaskOpens()
+            work.async { [executor] in executor.taskOpens = opens }
+        }
+    }
     private var skipsElementTables: Bool {
         seedLive && activeTaskID == nil && (config.mode == .dryRun || config.mode == .guide)
     }

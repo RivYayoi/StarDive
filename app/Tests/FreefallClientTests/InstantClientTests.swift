@@ -105,6 +105,9 @@ import Testing
     @Test func privateLinksRequireTheBoundBrowser() throws {
         let opens = Opens()
         let e = executor(.drive, target: "Test Browser", opens: opens)
+        // A remembered browser cannot replace an explicit binding, even if the binding is unavailable.
+        e.taskOpens = .init(lastApp: URL(fileURLWithPath: "/Fixture/Other.app", isDirectory: false))
+        e.isBrowser = { _, _ in true }
         let url = try #require(URL(string: "https://example.com"))
         let command = Command.open(target: url.absoluteString)
         #expect(e.execute(command, mapping: nil).error == "off_target_app")
@@ -114,6 +117,89 @@ import Testing
         #expect(opens.calls.isEmpty)
         #expect(e.execute(command, mapping: nil).ok)
         #expect(opens.calls.first?.0 == .link(url: url, browser: browser))
+    }
+
+    @Test func webLinksOpenInTheBrowserTheTaskOpened() throws {
+        let opens = Opens()
+        let e = executor(.drive, opens: opens)
+        let safari = URL(fileURLWithPath: "/Applications/Safari.app", isDirectory: false)
+        e.taskOpens = .init()
+        e.runningPID = { _ in nil }
+        e.isBrowser = { app, _ in app.lastPathComponent == "Safari.app" }
+        let page = try #require(URL(string: "https://example.com/guide"))
+        // No browser opened in this task: the default browser.
+        #expect(e.execute(.open(target: page.absoluteString), mapping: nil).ok)
+        #expect(opens.calls.last?.0 == .link(url: page, browser: nil))
+        // open "Safari", then the page: Safari.
+        #expect(e.execute(.open(target: "Safari"), mapping: nil).ok)
+        #expect(e.execute(.open(target: page.absoluteString), mapping: nil).ok)
+        #expect(opens.calls.last?.0 == .link(url: page, browser: safari))
+        // Mail links keep their handler.
+        let mail = try #require(URL(string: "mailto:a@example.com"))
+        #expect(e.execute(.open(target: mail.absoluteString), mapping: nil).ok)
+        #expect(opens.calls.last?.0 == .link(url: mail, browser: nil))
+        // Opening a non-browser or leaving the task restores the default.
+        #expect(e.execute(.open(target: "FixtureApp"), mapping: nil).ok)
+        #expect(e.execute(.open(target: page.absoluteString), mapping: nil).ok)
+        #expect(opens.calls.last?.0 == .link(url: page, browser: nil))
+        #expect(e.execute(.open(target: "Safari"), mapping: nil).ok)
+        e.taskOpens = nil
+        #expect(e.execute(.open(target: page.absoluteString), mapping: nil).ok)
+        #expect(opens.calls.last?.0 == .link(url: page, browser: nil))
+    }
+
+    @MainActor @Test(arguments: ["done", "stopped", "queued"])
+    func webLinksFollowOnlyTheActiveTask(end: String) throws {
+        var config = SessionConfig()
+        config.mode = .drive
+        config.captureEnabled = false
+        config.inputTap = false
+        config.sendsMicrophone = false
+        let session = ClientSession(config: config)
+        let browser = URL(fileURLWithPath: "/Fixture/Browser.app", isDirectory: false)
+        let page = try #require(URL(string: "https://example.com/page"))
+        let opens = Opens()
+        let executor = session.executor
+        executor.resolveOpen = { $0 == "Browser" ? .app(path: browser.path) : nil }
+        executor.isBrowser = { app, _ in app == browser }
+        executor.runningPID = { _ in nil }
+        executor.performOpen = { target, activate in
+            opens.calls.append((target, activate))
+            return nil
+        }
+
+        func update(_ id: JSONValue, _ state: JSONValue = "active") {
+            session.handle(Envelope(type: EventType.taskUpdated, ts: session.clock.now(),
+                                    data: ["task_id": id, "state": state, "title": "Open the page"]))
+        }
+        func open(_ name: String) throws {
+            // Run behind the session's queued reset, without sleeping or opening a connection.
+            let ok = session.work.sync { executor.execute(.open(target: name), mapping: nil).ok }
+            try #require(ok)
+        }
+
+        update(7)
+        try open("Browser")
+        update("7")  // Same task, even if the server switched ID representation.
+        update(8, "done")  // Another task ending cannot clear this one.
+        try open(page.absoluteString)
+        #expect(opens.calls.last?.0 == .link(url: page, browser: browser))
+
+        update(7, .string(end))
+        try open(page.absoluteString)
+        #expect(opens.calls.last?.0 == .link(url: page, browser: nil))
+        try open("Browser")  // Direct commands need not have a task.
+        try open(page.absoluteString)
+        #expect(opens.calls.last?.0 == .link(url: page, browser: nil))
+
+        update("7")  // Reactivating the same ID starts a fresh run.
+        try open(page.absoluteString)
+        #expect(opens.calls.last?.0 == .link(url: page, browser: nil))
+        try open("Browser")
+        update(8)  // Same title, different task.
+        try open(page.absoluteString)
+        #expect(opens.calls.last?.0 == .link(url: page, browser: nil))
+        #expect(opens.calls.count == 8 && executor.postedCount == 0)
     }
 
     @Test func invalidLinksNeverReachTheWorkspace() {
