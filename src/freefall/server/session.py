@@ -28,19 +28,19 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.completion import FolderGoal, explorer_target, result_only_navigation, unresolved_folder
+from ..brain.completion import FolderGoal, explorer_target, navigation_target, result_only_navigation, unresolved_folder
 from ..open_links import SCHEME
 from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
 from ..commands import PIXELS
 from ..config import RAIXIS_REALTIME, REALTIME_SPECS, is_ark_live_spec, split_spec
-from ..live.local_wake import VoiceContext
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..live.ark import ArkConversation
+from ..live.local_wake import VoiceContext
 from ..live.seed_agent import SeedRealtimeAgent, current_action
 from ..providers import ProviderError, get_provider
 from ..providers.openrouter import OpenRouterProvider, ReasoningHint
@@ -1736,15 +1736,27 @@ class Session:
         if (
             intent is None
             or intent.kind != "open"
-            or not self.private_capture
             or not (
                 resolve_platform(self.platform) == "macos"
-                or (resolve_platform(self.platform) == "windows" and explorer_target(self.target_app))
+                or (
+                    self.private_capture
+                    and resolve_platform(self.platform) == "windows"
+                    and explorer_target(self.target_app)
+                )
             )
             or SCHEME.match(intent.text)
             or not result_only_navigation(text)
         ):
             return False
+        if not self.private_capture:
+            # Keep the whole spoken name before instant.open strips an app
+            # suffix. Only a task-scoped directory query can resolve it.
+            return (
+                self.capture_mode == "screen"
+                and not self.target_app
+                and {"ax.query", "ax.directory"}.issubset(self.capabilities)
+                and navigation_target(text) != intent.text
+            )
         frame = self.ring.newest()
         if frame is None or not self._frame_ready(frame, self._fresh_cutoff):
             return False
@@ -1890,6 +1902,7 @@ class Session:
         self.idle()
         if self._closed or before != (self.job, self._fresh_cutoff, self._frame_generation, self.target_app, self.mode):
             raise ValueError("session changed while checking provider")
+        validate_voice()
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
         if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):

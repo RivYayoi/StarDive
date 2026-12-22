@@ -39,6 +39,7 @@ from ..act.keys import normalize_key
 from ..safety.gate import AX_FOCUS_FAILED, MODIFIER_KEYS, SafetyGate, _unside, plain_line
 from ..tasks.routines import Recording
 from .display_stream import AnswerView
+from .screen_directory import ScreenDirectory, names_for
 from .windows_outcome import activation_goal, literal
 
 
@@ -639,6 +640,7 @@ class WireSink(Executor):
         self.locate_open = False
         self.open_receipt = None
         self.trace_receipt = None
+        self.screen_directory = None
         self.folder_context = lambda: (None, None)
         self._selected_folder = None
         self.clipboard_said = False
@@ -750,6 +752,11 @@ class WireSink(Executor):
             frame_seq=frame.seq,
             mode=s.mode,
         )
+        directory = self.screen_directory
+        if directory and directory.token and cmd.verb in MUTATING | {"point_at"}:
+            if self.live_action or not directory.valid():
+                return ExecResult(cmd, error="stale_target")
+            item["open_folder"] = {"table": directory.token, "n": 1}
         if point := target(cmd, frame):
             item["target"] = point
         copy_mapping = None
@@ -802,7 +809,7 @@ class WireSink(Executor):
                 or held_job is None
                 or s.job is not held_job
                 or held_job.cancelling()
-                or s.live is not live
+                or (s.live is not live and not (getattr(live, "hosted", None) and s.live is None))
                 or getattr(live, "job", held_job) is not held_job
             ):
                 timeline_mark("speech_hold_aborted", cmd_id=item["cmd_id"], verb=cmd.verb)
@@ -824,11 +831,11 @@ class WireSink(Executor):
             outdated = not check_approval and await self._stale_target(cmd, frame)
         if action and cmd.verb == "type" and action.after_click:
             item["after_click"] = action.after_click
-        if action and "target" in item and action.verified_through is not None:
-            # After confirmation, the Mac checks its own 1.5 s dispatch
-            # deadline from the last verified mapping. Coordinates and the
-            # model's source VIEW never move to an unchecked newer frame.
-            item["seq"] = item["frame_seq"] = action.verified_through.seq
+        if action and "target" in item:
+            verified = action.dispatch_frame(cmd, frame)
+            if verified is None:
+                return ExecResult(cmd, error="stale_target")
+            item["seq"] = item["frame_seq"] = verified.seq
         if self.stopping():
             # A stop or interrupt landed while the label went out: post nothing.
             return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
@@ -869,7 +876,9 @@ class WireSink(Executor):
         # planner's row and the latest list before sending anything. A key
         # depends on the preceding client-verified selection in this turn.
         selected, self._selected_folder = self._selected_folder, None
-        task, source = self.folder_context()
+        # A scoped row has its own single-use selection proof in the Mac
+        # executor. Do not replace its token with an unrelated AX table id.
+        task, source = (None, None) if directory and directory.token else self.folder_context()
         selecting = cmd.verb == "el_press" or (
             cmd.verb == "click" and cmd.args.get("button") == "left" and cmd.args.get("count") == 1
         )
@@ -1851,8 +1860,41 @@ class SessionBrain(Brain):
                 await self.report(t)
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
+    async def _folder_result(self, result):
+        route = getattr(self.executor, "screen_directory", None)
+        if route and route.token and self._observing:
+            opened = await route.opened()
+            if opened is None and self._named_folder and not self._verify_only:
+                return await super()._folder_result(result)
+            if opened:
+                result.status, result.summary = "done", "已打开目标文件夹"
+            else:
+                result.status, result.error = "unverified", "已执行打开操作，未能确认目标目录，请核对当前窗口。"
+            return True
+        return await super()._folder_result(result)
+
     async def _turn(self, turn):
         self._bound_field = None
+        if turn == 1 and isinstance(self.executor, WireSink):
+            s = self.executor.s
+            self.executor.screen_directory = None
+            self._directory_lines = []
+            if (
+                self._folder_request
+                and not s.local
+                and ((s.capture_mode == "screen" and not s.target_app) or s.private_capture)
+                and "ax.directory" in s.capabilities
+                and "ax.query" in s.capabilities
+                and not self.guide_selection
+                and (names := names_for(self.task))
+                and (source := s.ring.newest())
+            ):
+                route = ScreenDirectory(self)
+                await route.prepare(source, names)
+                self._directory_lines = route.lines
+                if route.token:
+                    self._navigation = not self.cfg.guide and not self.cfg.dry_run
+                    self.executor.screen_directory = route
         marker = self._observe_seq
         if marker is not None:
             # One observation plus one correction for a non-compliant response.

@@ -411,11 +411,11 @@ final class IslandSession: ObservableObject {
             editing = false
             finishEditing()
             invitation = false
-            presented = false
+            presented = state.live
             wasBusy = false
             latestTask = nil
             completion = ""
-            set(.hidden)
+            set(state.live ? .listening : .hidden)
             return
         case .dismiss:
             state.cancelLiveStart()
@@ -434,7 +434,7 @@ final class IslandSession: ObservableObject {
 
     func toggleLive() {
         if state.live {
-            state.setLive(false)
+            state.pauseListening()
         } else if state.needsRaixisSignIn {
             invitation = false
             presented = true

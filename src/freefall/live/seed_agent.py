@@ -345,6 +345,38 @@ class SeedAction:
         )
         return False
 
+    def dispatch_frame(self, cmd: Command, planned: Frame) -> Frame | None:
+        """After check_target, use a fresh capture only for an uninterrupted identical scene.
+
+        Never advance the model VIEW or the confirmation watcher. The client
+        still checks its own capture clock, current mapping and input guards.
+        """
+        if self.verified_through is not None:
+            return self.verified_through
+        if cmd.verb not in {"click", "double"} or self.agent._age(planned) <= DISPATCH_FRESH_S:
+            return planned
+        if self.sent.focus != _focus(self.agent.s):
+            return None
+        frames = self.agent._evidence()
+        if not frames or not 0 <= self.agent._age(frames[-1]) <= DISPATCH_FRESH_S:
+            return None
+        anchor = self.sent.identical_through or self.sent.frame
+        expected = _capture_seq(frames[-1])
+        newer = frames[-1]
+        for frame in reversed(frames):
+            if (
+                _capture_seq(frame) != expected
+                or not 0 <= newer.t - frame.t <= DISPATCH_FRESH_S
+                or not frame.meta.get("meta_received")
+                or not self.sent.view.matches(frame)
+            ):
+                return None
+            if frame is anchor:
+                return frames[-1]
+            newer = frame
+            expected -= 1
+        return None
+
     async def check_target(self, cmd: Command) -> bool:
         if not await self._valid_for_dispatch():
             return False

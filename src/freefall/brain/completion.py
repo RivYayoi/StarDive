@@ -13,7 +13,9 @@ from ..elements import MAX_ELEMENTS, ElementTable
 def navigation_target(task: str) -> str | None:
     # Opt in only for simple requests. A delay, condition or second step is
     # part of the user's instructions, never an optional observation wait.
-    m = re.fullmatch(r"(?:请|帮我)?(?:打开|双击|进入|open\s+|double[- ]click\s+)(.+?)。?", task.strip(), re.I)
+    m = re.fullmatch(
+        r"(?:请帮我|请|帮我)?(?:再)?(?:打开|双击|进入|open\s+|double[- ]click\s+)(.+?)。?", task.strip(), re.I
+    )
     if not m:
         m = re.fullmatch(
             r"(?:选中|选择|select\s+)(.+?)(?:[，, ]*然后按|,? then press)\s*(?:command|cmd|⌘)\s*\+?\s*o[。.]?",
@@ -36,7 +38,7 @@ def navigation_target(task: str) -> str | None:
 def result_only_navigation(task: str) -> bool:
     """Only plain open/enter requests allow a native equivalent gesture."""
     return navigation_target(task) is not None and bool(
-        re.match(r"(?:请|帮我)?(?:打开|进入|open\s+)", task.strip(), re.I)
+        re.match(r"(?:请帮我|请|帮我)?(?:再)?(?:打开|进入|open\s+)", task.strip(), re.I)
     )
 
 
@@ -156,6 +158,10 @@ class FolderGoal(ListRow):
         )
 
 
+def _explicit_folder(raw: str) -> bool:
+    return raw.endswith("文件夹") or bool(re.match(r"folder\s+", raw.removeprefix("名为"), re.I))
+
+
 def explorer_target(app: str | None) -> bool:
     return (app or "").casefold() in {"explorer", "explorer.exe"}
 
@@ -227,6 +233,18 @@ def _requested_name(raw: str) -> tuple[str, bool]:
 
 def _requested_rows(raw: str, elements: list[dict]) -> tuple[str, list[dict], bool]:
     name, quoted = _requested_name(raw)
+    if _explicit_folder(raw) and not quoted and name.startswith(("那个", "这个")) and len(name) > 2:
+        # A demonstrative can be part of the actual name. Keep both spellings
+        # for the uniqueness and truncated-list checks.
+        candidates = {_spoken_name(name), _spoken_name(name[2:])}
+        matches = [
+            el
+            for el in elements
+            if element_role(el) == "textfield"
+            and isinstance(el.get("value"), str)
+            and _spoken_name(el["value"]) in candidates
+        ]
+        return name, matches, False
     rows = _row(elements, name)
     exact = bool(rows)
     if not rows and not quoted:
@@ -276,6 +294,7 @@ def selection_target(task: str, table: ElementTable | None, *, allow_file: bool)
     if bar := _explorer_header(table):
         return _explorer_goal(table, bar, *_requested_name(raw))
     folder_required = raw.endswith("文件夹") or bool(re.match(r"folder\s+", raw.removeprefix("名为"), re.I))
+    folder_required = _explicit_folder(raw)
     elements, issue = _listing(table)
     if issue:
         return None, issue

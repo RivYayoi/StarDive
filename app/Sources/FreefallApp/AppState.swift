@@ -357,6 +357,9 @@ final class AppState: ObservableObject {
         if name == "Raixis" || name == "Raixis (Doubao Seed)" {
             return SeedLanguage.chinese ? "星图锐识" : "Raixis"
         }
+        if name == Disclosure.raixisRealtimeRecipient {
+            return SeedLanguage.chinese ? "星图锐识（实时音视频）" : "Raixis (Live A/V)"
+        }
         guard SeedLanguage.chinese else { return name }
         if name == "Raixis (Jev)" { return "锐识网关（Jev）" }
         if name == Disclosure.seedRealtimeRecipient { return "豆包语音（Seed-Realtime）" }
@@ -546,6 +549,14 @@ final class AppState: ObservableObject {
         didSet { session?.confirmCountdown = confirmationWait }
     }
     @Published var liveDetail: String?
+    @Published private(set) var listeningPaused = false
+
+    func pauseListening() {
+        guard live else { return }
+        listeningPaused = true
+        setLive(false)
+    }
+
     // Ephemeral feedback for Live actions without a task in Recent. Never retain the prompt text.
     private enum LiveConfirmation: Equatable { case pending(String), unconfirmed }
     @Published private var liveConfirmation: LiveConfirmation?
@@ -588,7 +599,12 @@ final class AppState: ObservableObject {
         willSet { if newValue != seedRealtime { endDoubaoLive() } }
         didSet { defaults.set(seedRealtime, forKey: "seedRealtime") }
     }
-    var usesSeedRealtime: Bool { usesArk && usesDoubaoLive && seedRealtime }
+    var hostedVoice: Bool {
+        guard usesRaixis, usesDoubaoLive, case .signedIn(let profile) = raixisStatus else { return false }
+        return profile.realtimeAvailable
+    }
+    var usesSeedRealtime: Bool { hostedVoice || (usesArk && usesDoubaoLive && seedRealtime) }
+    var directRealtimeActions: Bool { usesSeedRealtime && !hostedVoice }
     var usesDoubaoLive: Bool { (usesRaixis || doubaoLive) && LiveProviders.isDoubao(providerSpec) }
     /// A pasted Live name in the desktop field disables Ark speech. Keep
     /// custom endpoints intact and require an explicit switch to streaming.
@@ -604,7 +620,7 @@ final class AppState: ObservableObject {
     var missingSeedVoiceKey: Bool {
         // An external service owns its credentials. A local service may
         // still be waiting on the Keychain lock while it starts.
-        usesSeedRealtime && autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil
+        usesArk && usesSeedRealtime && autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil
             && !startingLocalService && !keyIsSaved(Doubao.realtimeKey)
     }
 
@@ -623,6 +639,7 @@ final class AppState: ObservableObject {
 
     var selectedLiveProvider: String {
         if provider == Bailian.name { return Bailian.live }
+        if hostedVoice { return LiveProviders.raixisRealtime }
         if usesRaixis { return providerSpec }
         if usesSeedRealtime { return LiveProviders.seedRealtime }
         return usesDoubaoLive ? providerSpec : LiveProviders.forApp(liveProvider, edition: edition)
@@ -695,6 +712,7 @@ final class AppState: ObservableObject {
     }
 
     func takeBackControl() {
+        if live { endLive(notify: true) }
         stop()
         mode = .guide
     }
@@ -780,13 +798,13 @@ final class AppState: ObservableObject {
         arkCaptureIssue = "等待画面超时，指令未发送。请检查共享窗口后重试。"
     }
 
-    func cancelCaptureInput() {
+    func cancelCaptureInput(keepingLive: Bool = false) {
         progress(.idle)
         cancelLiveStart()
         if let decision = pendingDecision { decline(decision) }
         pendingText.removeAll()
         wantsLive = false
-        if live { endLive(notify: usesSeedRealtime) }
+        if live && !keepingLive { endLive(notify: usesSeedRealtime) }
         if listening {
             listening = false
             mic.stop()
@@ -799,7 +817,14 @@ final class AppState: ObservableObject {
     /// "Use my ChatGPT plan": is the user's Codex CLI there and signed in (category only).
     @Published var chatgptSignIn: ChatGPTPlan.SignIn = .unchecked
     /// Raixis account status (`stardive whoami --json` / `login --json` / `logout --json`).
-    @Published var raixisStatus: RaixisAccount.Status = .unchecked
+    @Published var raixisStatus: RaixisAccount.Status = .unchecked {
+        willSet {
+            guard usesRaixis else { return }
+            let next: Bool
+            if case .signedIn(let profile) = newValue { next = profile.realtimeAvailable } else { next = false }
+            if next != hostedVoice { endDoubaoLive() }
+        }
+    }
     @Published var raixisSigningOut = false
     private var raixisSignInCancel: (() -> Void)?
     private var raixisRefreshCancel: (() -> Void)?
@@ -907,6 +932,11 @@ final class AppState: ObservableObject {
     private let audioWatchLock = NSLock()
     private var stopAudioWatch: (() -> Void)?
     private var audioGeneration = 0
+    private var streamGeneration = 0
+    private var voiceRetry: DispatchWorkItem?
+    private var voiceRetryCount = 0
+    private var connectedSince: TimeInterval?
+    var reconnectingVoice: Bool { live && !liveReady && voiceRetryCount > 0 }
     /// Set only by a fresh Live acknowledgement for the current capture.
     /// The mic callback reads it under audioWatchLock.
     private weak var doubaoAudioSession: ClientSession?
@@ -1160,6 +1190,10 @@ final class AppState: ObservableObject {
     }
 
     var disclosureText: String {
+        if hostedVoice && !voiceStaysLocal && shownRecipients.contains(Disclosure.raixisRealtimeRecipient) {
+            return seedRealtimeNote + tr("任务所需的控件文字、指令和操作结果也会经锐识转发。", " Raixis also relays control text, instructions and action results.")
+                + (companion.memoryEnabled ? tr("近期任务和偏好摘要会随规划请求发送。", " Planning includes recent tasks and preferences.") : "")
+        }
         if usesSeedRealtime && !voiceStaysLocal && shownRecipients.contains(Disclosure.seedRealtimeRecipient) {
             let tasks = tr("火山方舟接收桌面任务所需的画面、控件文字和指令。豆包语音按需接收控件名称、位置和操作结果。",
                            "Ark receives screen content, control text and task instructions. Doubao Voice can request control names, positions and action results.")
@@ -1309,7 +1343,7 @@ final class AppState: ObservableObject {
         usesSeedRealtime && autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil
             && defaults.bool(forKey: RaixisAccount.jevPreference)
     }
-    var usesJev: Bool { usesHostedJev || (!RaixisAccount.testGateway && usesSeedRealtime && keyIsSaved(BrainLaunch.jevKey)) }
+    var usesJev: Bool { usesHostedJev || (!usesRaixis && !RaixisAccount.testGateway && usesSeedRealtime && keyIsSaved(BrainLaunch.jevKey)) }
     private var jevRecipients: [String] {
         usesHostedJev ? ["raixis-jev:jev-latest", "jev:jev-latest"] : ["jev:jev-latest"]
     }
@@ -1604,7 +1638,7 @@ final class AppState: ObservableObject {
         cfg.linkedDisplays = captureMode == .screen ? linkedDisplays : nil
         cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
         cfg.confirmations = confirmRisky
-        cfg.seedDirect = true
+        cfg.seedDirect = !usesRaixis
         cfg.seedJev = usesJev
         cfg.confirmCountdown = confirmationWait
         cfg.captureEnabled = disclosureAccepted
@@ -1750,6 +1784,10 @@ final class AppState: ObservableObject {
                                     "Screen \(n) is read-only. Change the input screen in Privacy to act there.")
             }
         }
+        s.events.stopTaskRequested = { [weak self, weak s] in
+            guard let self, let s, self.session === s else { return }
+            self.stop()
+        }
         s.events.stoppedInput = { [weak self, weak s] in
             guard let self, let s, self.session === s else { return }
             self.cancelCaptureInput()
@@ -1763,13 +1801,21 @@ final class AppState: ObservableObject {
             let wasReady = self.liveReady
             let matched = l.on && self.live && (!self.usesDoubaoLive || l.provider == self.selectedLiveProvider)
             self.liveReady = matched
+            if matched {
+                self.voiceRetry?.cancel()
+                self.voiceRetry = nil
+                self.connectedSince = self.audioClock()
+            }
             if self.live && self.usesDoubaoLive {
                 self.audioWatchLock.lock()
+                self.streamGeneration &+= 1
                 self.doubaoAudioSession = matched ? s : nil
                 self.audioWatchLock.unlock()
             }
             if matched && self.usesSeedRealtime {
-                self.liveDetail = tr("豆包实时音视频传输中", "Streaming screen and audio to Doubao Voice")
+                self.liveDetail = self.hostedVoice
+                    ? tr("本地监听中，说话时自动连接锐识", "Listening locally. Speech connects to Raixis.")
+                    : tr("豆包实时音视频传输中", "Streaming screen and audio to Doubao Voice")
             } else if l.on && LiveProviders.isDoubao(l.provider) {
                 self.liveDetail = self.usesRaixis
                     ? tr("星图锐识正在按句听写", "Raixis: speak, then pause")
@@ -1778,6 +1824,7 @@ final class AppState: ObservableObject {
                 self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "")，\(Int((l.fps ?? 1).rounded())) fps" }
             }
             if !l.on && self.live {
+                if self.retrySeedStream(l, client: s, wasReady: wasReady) { return }
                 let startup = !wasReady && !self.usesDoubaoLive && l.provider == self.selectedLiveProvider
                 self.endLive(notify: false, startupError: startup ? l.error : nil)
                 // Doubao clips and Seed streaming have their own voice settings.
@@ -1813,7 +1860,16 @@ final class AppState: ObservableObject {
         var partialReply: String?
         s.events.liveTranscript = { [weak self, weak s] line in
             guard let self, let s, self.session === s, self.live, self.liveReady, self.usesSeedRealtime,
-                  line.role == "agent", !self.answerIsProblem else { return }
+                  !self.answerIsProblem else { return }
+            // Hosted ASR does not guarantee a separate user activity event.
+            // Retire the visible answer without deleting conversation history.
+            if self.hostedVoice, line.role == "user", line.final == true {
+                partialReply = nil
+                self.clearTaskFeedback()
+                self.answer = nil
+                return
+            }
+            guard line.role == "agent" else { return }
             self.showAnswer(line.text)
             partialReply = line.final == true ? nil : self.answer
         }
@@ -1911,7 +1967,33 @@ final class AppState: ObservableObject {
         return CompanionNotice(short: short, full: full)
     }
 
+    private var taskFeedbackText: String?
+    private func clearTaskFeedback() {
+        guard let text = taskFeedbackText else { return }
+        taskFeedbackID = nil
+        taskFeedbackText = nil
+        if barDetail == text { barDetail = "" }
+        if overlay.model.confirm == nil, overlay.model.state == .error, overlay.model.labelText == text {
+            overlay.model.set(state: live ? .listening : .idle)
+        }
+    }
+
+    private var taskFeedbackID: UUID?
     private func onSessionError(_ e: ErrorEvent) {
+        taskFeedbackID = nil
+        if let text = CompanionNotice.taskFeedback(code: e.code, message: e.message) {
+            guard overlay.model.confirm == nil, !waitingForDecision, !answerIsProblem else { return }
+            let ticket = UUID()
+            taskFeedbackID = ticket
+            taskFeedbackText = text
+            if usesSeedModel { barDetail = text }
+            overlay.model.showError(text)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                guard let self, self.taskFeedbackID == ticket else { return }
+                self.clearTaskFeedback()
+            }
+            return
+        }
         if e.code == "insert" || e.code == "bad_event" { self.insertFinished(ok: false, dryRun: false) }
         let pane: SettingsView.Pane? = Self.voiceErrorCodes.contains(e.code) ? .voice : nil
         if let notice = voiceErrorNotice(for: e) {
@@ -2131,9 +2213,13 @@ final class AppState: ObservableObject {
         userInitiatedStop = true
         clearAwaitingTarget()
         lastFailedRequest = nil
-        cancelCaptureInput()
-        pendingText.removeAll()  // a request still waiting for the brain is dropped too
-        session?.userStop()
+        cancelCaptureInput(keepingLive: true)
+        if live {
+            session?.stopLiveTask()
+            if !answerIsProblem { answer = nil }
+        } else {
+            session?.userStop()
+        }
         cancelFirstLook("Stopped before it finished.")
     }
 
@@ -2172,6 +2258,7 @@ final class AppState: ObservableObject {
             self.audioWatchLock.lock()
             let current = self.audioGeneration
             let accepted = self.doubaoAudioSession
+            let stream = self.streamGeneration
             self.audioWatchLock.unlock()
             guard current == gen else { return }
             if waitForDoubao {
@@ -2182,7 +2269,7 @@ final class AppState: ObservableObject {
                 guard let accepted else { return }
                 DispatchQueue.main.async { [weak self, weak accepted] in
                     guard let self, let accepted, self.live, self.audioGeneration == gen,
-                          self.session === accepted, self.doubaoAudioSession === accepted else { return }
+                          self.streamGeneration == stream, self.session === accepted, self.doubaoAudioSession === accepted else { return }
                     self.audioSeq &+= 1
                     accepted.sendLiveMicrophone(c, seq: self.audioSeq, capturedAt: capturedAt)
                 }
@@ -2292,8 +2379,12 @@ final class AppState: ObservableObject {
     var seedRealtimeNote: String {
         let extra = usesJev ? tr("TypeSafe Jev 会按需接收插话转写、目标描述、控件或所选画面，用于判断插话、定位和核对结果。", "TypeSafe Jev may receive interruption transcripts, target descriptions, controls or the shared view to identify requests, locate targets and verify results. ") : ""
         let relay = usesHostedJev ? tr("锐识网关转发以下判断请求。", "Raixis relays Jev requests. ") : ""
-        return relay + extra + tr("唤起小岛后，即使不说话，也会持续向豆包语音发送所选画面和麦克风声音。点「停止」或连按两次 Esc 结束传输。",
-           "Summoning the island streams your selected screen and microphone audio to Doubao Voice even while silent. Click Stop or press Esc twice to end streaming.")
+        if hostedVoice {
+            return relay + extra + tr("本机检测到说话后，锐识会向豆包转发声音和所选画面，包括开口前最多半秒的声音。通话按时长计费，语音回复结束后静默约 5 秒自动断开语音连接，进行中的任务继续执行。点雪花键「冻结监听」或连按两次 Esc 可关麦并停止新增监听费用。停止任务仍会监听。",
+                                      "Speech detected locally starts a timed call via Raixis to Doubao with your shared view and up to half a second of preceding audio. Voice calls end after about 5 quiet seconds following a reply. Running tasks continue. Freeze listening or press Esc twice to turn off the microphone and stop further listening charges. Stopping a task keeps listening on.")
+        }
+        return relay + extra + tr("唤起小岛后，即使不说话，也会持续向豆包语音发送所选画面和麦克风声音。点「停止监听」或连按两次 Esc 结束传输。停止任务后仍会监听。",
+           "Summoning the island streams your selected screen and microphone audio to Doubao Voice even while silent. Use Stop Listening or press Esc twice to end streaming. Stopping a task keeps the microphone on.")
     }
 
     var liveAudioNote: String {
@@ -2410,7 +2501,7 @@ final class AppState: ObservableObject {
     }
 
     var canInvokeLive: Bool {
-        onboarded && !firstLook && automaticIslandVoice && !canStop && !waitingForDecision && !needsRaixisSignIn
+        onboarded && !firstLook && automaticIslandVoice && !listeningPaused && !canStop && !waitingForDecision && !needsRaixisSignIn
     }
 
     /// Returns false when automatic voice wake could not start because no
@@ -2520,6 +2611,7 @@ final class AppState: ObservableObject {
             overlay.model.showError(microphoneFailureMessage(error))
             return .failed
         }
+        listeningPaused = false
         live = true
         liveDetail = "Starting"
         if let session, status == .connected { session.startLive(provider: selectedLiveProvider) } else if status != .connecting { connect() }
@@ -2527,8 +2619,51 @@ final class AppState: ObservableObject {
         return .started
     }
 
+    /// Recover only transport failures of an already authorized Seed call.
+    /// A new live.start uses the existing desktop session and a fresh view.
+    private func retrySeedStream(_ state: LiveState, client: ClientSession, wasReady: Bool) -> Bool {
+        guard usesSeedRealtime, state.provider == selectedLiveProvider,
+              let reason = state.error, wasReady || voiceRetryCount > 0 else { return false }
+        switch reason {
+        case "live session closed", "ProviderError: Seed-Realtime connection timed out",
+             "ProviderError: Could not connect to Seed-Realtime":
+            break
+        default:
+            guard [500, 502, 503, 504].contains(where: {
+                reason == "ProviderError: Seed-Realtime connection refused (HTTP \($0))"
+            }) else { return false }
+        }
+        if let connectedSince, audioClock() - connectedSince >= 30 { voiceRetryCount = 0 }
+        connectedSince = nil
+        voiceRetry?.cancel()
+        voiceRetryCount = min(voiceRetryCount + 1, 6)
+        let delay = Double(1 << (voiceRetryCount - 1))
+        liveDetail = tr("语音连接中断，正在重连", "Reconnecting voice")
+        overlay.model.set(state: .idle)
+        let ticket = streamGeneration
+        let work = DispatchWorkItem { [weak self, weak client] in
+            guard let self, let client, self.session === client, self.live,
+                  !self.liveReady, self.streamGeneration == ticket else { return }
+            self.voiceRetry = nil
+            guard self.status == .connected, self.usesSeedRealtime, self.disclosureAccepted,
+                  self.doubaoLiveRefusal == nil, !self.needsTarget,
+                  self.readPermissions().microphone == .allowed else {
+                self.endLive(notify: false)
+                return
+            }
+            client.startLive(provider: self.selectedLiveProvider)
+        }
+        voiceRetry = work
+        scheduleReconnect(delay, work)
+        return true
+    }
+
     func endLive(notify: Bool, startupError: String? = nil) {
         guard live else { return }
+        voiceRetry?.cancel()
+        voiceRetry = nil
+        voiceRetryCount = 0
+        connectedSince = nil
         overlay.model.clearLiveCaption()
         live = false
         liveDetail = nil
@@ -2761,6 +2896,8 @@ final class AppState: ObservableObject {
         let key = TaskBook.run(session: brainSession, task: t.task_id)
         let wasCurrent = current?.run == key
         if t.state == "active" && !wasCurrent {
+            clearTaskFeedback()
+            if hostedVoice && t.startedByUser && !answerIsProblem { answer = nil }
             userInitiatedStop = false
             if turnProgress != .working { progress(.thinking) }
         } else if t.state == "done" && wasCurrent {

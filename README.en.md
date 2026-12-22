@@ -60,11 +60,13 @@ The build creates `app/build/StarDive.app`. The ad hoc signature can require new
 
 Choose System, 简体中文 or English in Settings → General → Interface language. The choice applies at next launch. Speech recognition has a separate language setting.
 
-With Raixis hands-free voice enabled, press Shift + Command + Space to open Agent Island and wait for **Listening**. Clips are sent to Raixis after a pause. You can ask follow-up questions or interrupt a reply without pressing Send. For an accepted task it uses a fresh frame and app text. To keep audio on-device, enable a local speech model (SenseVoice / Qwen3-ASR) or local Whisper server in Settings → Voice (this keeps hands-free voice off). Spoken replies use the system voice. For a single question, hold Control + Space and release to send.
+With Raixis hands-free voice enabled, press Shift + Command + Space to open Agent Island and wait for **Listening**. In clip mode, audio goes to Raixis after a pause. You can ask follow-up questions or interrupt a reply without pressing Send. For an accepted task it uses a fresh frame and app text. To keep audio on-device, enable a local speech model (SenseVoice / Qwen3-ASR) or local Whisper server in Settings → Voice (this keeps hands-free voice off). Spoken replies use the system voice. For a single question, hold Control + Space and release to send.
 
-Voice recognition does not identify the speaker. Saying “stop” can interrupt a task while leaving hands-free voice available.
+Voice recognition does not identify the speaker. On macOS, Stop cancels the current task and keeps hands-free voice on. Use Stop Listening or Freeze Listening to turn off the mic. Press Esc twice to stop both.
 
 **Linked displays on macOS.** Open Settings → Privacy → Linked displays. Choose one input display and optional read-only views. Mirrors share a single capture. Try “Compare the totals on screen 1 and screen 2.” Review the selection after a layout change. [Sharing and verification](docs/linked-displays.md)
+
+**Raixis real-time voice and video on macOS.** For eligible accounts, after you confirm sharing, local speech detection connects to Raixis. Raixis forwards the selected view and audio to Doubao, including up to half a second of preceding audio. Calls are billed by duration. After work and replies finish, StarDive tries to disconnect after about five quiet seconds while keeping the desktop session open. Click the snowflake to freeze listening and stop streaming immediately.
 
 ## Playing 2048 on a Mac
 
