@@ -1330,7 +1330,7 @@ class Session:
             return None
         from ..point import get_pointer
 
-        return get_pointer(self.cfg.pointer, self.cfg)
+        return get_pointer(self.cfg.pointer, self.cfg, platform=resolve_platform(self.platform))
 
     def brain(self, provider=None, decider=None, planning=False, model=None, *, direct=False):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
