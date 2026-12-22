@@ -23,6 +23,10 @@ struct SeedKeycap: View {
 }
 
 extension InputMode {
+    static var lockedDriveAction: String {
+        tr("打开“安全”设置，不会切换模式", "Opens Safety settings without switching modes")
+    }
+
     var title: String {
         switch self {
         case .dryRun: return tr("预演", "Dry run")
@@ -57,6 +61,10 @@ struct ModeRail: View {
     var compact = false
     @ViewState private var hovered: InputMode?
 
+    private var lockedDriveHelp: String {
+        lockedAction == nil ? tr("请先在安全设置中允许前台控制", "Enable Drive in Safety settings first") : InputMode.lockedDriveAction
+    }
+
     var body: some View {
         HStack(spacing: 3) {
             ForEach(InputMode.allCases, id: \.self) { m in
@@ -88,9 +96,9 @@ struct ModeRail: View {
                 .buttonStyle(.plain)
                 .disabled(locked && lockedAction == nil)
                 .onHover { hovered = $0 ? m : nil }
-                .help(locked ? tr("请先在安全设置中允许前台控制", "Enable Drive in Safety settings first") : m.note)
+                .help(locked ? lockedDriveHelp : m.note)
                 .accessibilityLabel(locked ? tr("前台已锁定", "Drive is locked") : m.title)
-                .accessibilityHint(m.note)
+                .accessibilityHint(locked ? lockedDriveHelp : m.note)
                 .accessibilityAddTraits(active ? .isSelected : [])
             }
         }
