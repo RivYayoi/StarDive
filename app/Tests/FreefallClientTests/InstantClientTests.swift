@@ -362,6 +362,22 @@ import Testing
         #expect(!refused.ok && refused.error == "no_target_app" && never.postedCount == 0)
     }
 
+    @Test(arguments: [pid_t(-1), pid_t(0)])
+    func anInvalidLaunchPIDIsNotAKeyboardTarget(_ invalid: pid_t) throws {
+        let e = Executor(mode: .background, poster: RecordingPoster())
+        e.resolveOpen = { _ in .app(path: "/Fixture/Notes.app") }
+        e.performOpen = { _, _ in nil }
+        e.launchWait = 0
+        for first in [invalid, nil] {
+            var pid = first
+            e.runningPID = { _ in pid }
+            try #require(e.execute(.open(target: "Notes"), mapping: nil).ok)
+            pid = invalid
+            #expect(e.targetPID(at: nil) == nil)
+            #expect(e.postedCount == 0)
+        }
+    }
+
     /// Demo parity: "take a screenshot of just the board, now paste that under
     /// the poem". `copy X Y W H` puts the picture the brain cut from the frame
     /// on the clipboard; nothing else is posted.
