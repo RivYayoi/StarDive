@@ -235,6 +235,35 @@ def timed_out(text: str) -> bool:
     return "Timeout" in text or "timed out" in text or "time limit" in text
 
 
+# The client may append private details to a code. Only fixed hints reach
+# the task note and the Mac's 40-character overlay.
+_COMMAND_STOP_HINTS = {
+    "open_not_found": "check app or folder name",
+    "off_target_app": "use the shared app",
+    "off_target_window": "check the target window",
+    "no_target_app": "no target app",
+    "background_focus": "cannot focus in Background",
+}
+
+
+def _stopped_summary(result) -> str:
+    if result.summary != "command failed or denied" or not result.timings:
+        return result.summary
+    # Never guess from an earlier failure or the cleanup after Stop (turn 0).
+    last = result.timings[-1]
+    step = last.extra
+    if last.turn != result.turns or last.turn <= 0 or not step.get("cmd_id"):
+        return result.summary
+    if step.get("skipped") or step.get("repeat_skipped"):
+        return result.summary
+    if step.get("verdict") == "deny":
+        return "step not approved"
+    error = step.get("error")
+    if isinstance(error, str):
+        return _COMMAND_STOP_HINTS.get(error.partition(":")[0].strip(), result.summary)
+    return result.summary
+
+
 def failure_message(result) -> str:
     """What the user sees when a planned task ends without `done`: the
     status in plain words, plus the error when there is one (keys scrubbed,
@@ -277,7 +306,8 @@ def failure_message(result) -> str:
         # text the model typed: never echoed to the overlay, History or log.
         text = "Stopped: the same actions kept repeating without progress"
     elif result.status == "stopped":
-        text = "Task stopped" + (f": {result.summary}" if result.summary and result.summary != "stopped" else "")
+        summary = _stopped_summary(result)
+        text = "Task stopped" + (f": {summary}" if summary and summary != "stopped" else "")
     else:
         text = "Task ended without verification" + (f": {reason}" if reason else "")
     return text[:300]
