@@ -527,7 +527,7 @@ struct StopShortcutHint: View {
             SeedKeycap(text: "Esc")
             if !SeedLanguage.chinese { Text("twice within 1 second") }
             if showsAction {
-                Text(tr("即可停止任务", "to stop the task")).foregroundStyle(P.danger)
+                Text(tr("即可停止任务并关麦", "to stop and mute")).foregroundStyle(P.danger)
             }
         }
         .font(T.label)
