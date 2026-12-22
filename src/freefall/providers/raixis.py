@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import re
 import uuid
 from collections.abc import AsyncIterator
+from functools import partial
 from typing import Any, NoReturn
+
+import httpx
 
 from .. import raixis_auth
 from ..config import Config
 from ._http import sse_json
 from .ark import ArkProvider, _UpstreamProviderError
-from .base import ProviderError, StreamTiming
+from .base import ProviderError, StreamTiming, UpstreamAuthError
 
 _LOGIN_REQUIRED_MSG = "尚未登录锐识账号，请先执行 stardive login 登录。"
 _AUTH_EXPIRED_MSG = "锐识登录已失效，请重新登录（stardive login）。"
@@ -35,6 +40,25 @@ def _raise_auth_error(exc: raixis_auth.RaixisAuthError) -> NoReturn:
     raise ProviderError(_AUTH_EXPIRED_MSG, status=401, vendor="raixis") from None
 
 
+def _gateway_error(response: httpx.Response) -> UpstreamAuthError | None:
+    """Only classify the gateway's own error code. Never display a raw response."""
+    if response.status_code != 502:
+        return None
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    err = data.get("error", data) if isinstance(data, dict) else None
+    if not isinstance(err, dict) or err.get("code") != "upstream_model_error":
+        return None
+    message = err.get("message")
+    if not isinstance(message, str) or not re.search(r"\bHTTP\s+401\b", message):
+        return None
+    trace = response.headers.get("x-trace-id", "")
+    suffix = f" trace={trace}" if re.fullmatch(r"[a-fA-F0-9]{32}", trace) else ""
+    return UpstreamAuthError(f"Raixis HTTP 502 (upstream HTTP 401){suffix}", status=502, vendor="raixis")
+
+
 class RaixisProvider(ArkProvider):
     """First-class Raixis Responses adapter sharing Ark's wire format and integrity checks."""
 
@@ -54,8 +78,25 @@ class RaixisProvider(ArkProvider):
         # Pure local check (no network refresh) so synchronous readiness probes stay fast.
         return not raixis_auth.is_logged_in()
 
+    async def select_strategy(self, request: str, candidates: list[str]) -> str | None:
+        """Ask once, with no frame. Older gateways see only a request to decline."""
+        fallback = [{"role": "user", "content": 'Return only JSON: {"strategy":"none"}'}]
+        route = {"request": request, "candidates": candidates}
+        chunks = [part async for part in self.responses(fallback, 64, json_object=True, strategy=route)]
+        try:
+            result = json.loads("".join(chunks), object_pairs_hook=list)
+        except (ValueError, RecursionError):
+            return None
+        return next((name for name in candidates if result == [("strategy", name)]), None)
+
     async def responses(
-        self, items: list[dict], max_tokens: int, *, transcript: bool = False, json_object: bool = False
+        self,
+        items: list[dict],
+        max_tokens: int,
+        *,
+        transcript: bool = False,
+        json_object: bool = False,
+        strategy: dict | None = None,
     ) -> AsyncIterator[str]:
         raw_env = os.environ.get("RAIXIS_ACCESS_TOKEN", "")
         if raw_env.strip():
@@ -81,6 +122,8 @@ class RaixisProvider(ArkProvider):
         }
         if json_object:
             payload["text"] = {"format": {"type": "json_object"}}
+        if strategy is not None:
+            payload["stardive_strategy"] = strategy
 
         for attempt in range(2):
             # The structured decider can have several risk checks in flight.
@@ -102,7 +145,7 @@ class RaixisProvider(ArkProvider):
                 error_prefix="Raixis",
                 transcript=transcript,
                 vendor="raixis",
-                sse=sse_json,
+                sse=partial(sse_json, map_http_error=_gateway_error),
             )
             retry_with_refresh = False
             try:
@@ -112,6 +155,10 @@ class RaixisProvider(ArkProvider):
                 return
             except _UpstreamProviderError as wrapped:
                 exc = wrapped.error
+                # A gateway 502 can wrap a rejected provider credential. Never
+                # forward the actual error body or refresh the user's session.
+                if isinstance(exc, UpstreamAuthError):
+                    raise exc from None
                 if exc.status == 401:
                     if attempt == 0 and can_retry and not yielded:
                         retry_with_refresh = True

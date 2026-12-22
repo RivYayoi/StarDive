@@ -14,8 +14,8 @@
 #   FREEFALL_NOTARY_PROFILE   notarytool keychain profile (xcrun notarytool store-credentials NAME)
 #     or FREEFALL_NOTARY_KEY + FREEFALL_NOTARY_KEY_ID + FREEFALL_NOTARY_ISSUER (App Store Connect API key)
 #
-# All builds are unified (supporting both Raixis accounts and all open-source
-# providers). Without FREEFALL_SIGN_ID the app and DMG are ad-hoc signed and
+# All packaged builds use Raixis account sign-in and Raixis credits only.
+# Without FREEFALL_SIGN_ID the app and DMG are ad-hoc signed and
 # notarization is skipped (said clearly at the end). With FREEFALL_SIGN_ID and
 # only part of the notary key set, the build stops. Output: dist/StarDive.dmg,
 # dist/SHA256SUMS.
@@ -64,7 +64,8 @@ step "Release plan: $MODE ($WHY)"
 # ---------------------------------------------------------------- app
 step "StarDive.app (release build)"
 # Never a local identity in a DMG for other Macs: ad hoc, or FREEFALL_SIGN_ID.
-FREEFALL_CONFIG=release FREEFALL_SIGNING=adhoc FREEFALL_LOCAL_SIGN=0 "$ROOT/app/scripts/bundle.sh"
+# DMG ships only StarDive.app (skip FixtureApp and stardive-client compilation).
+FREEFALL_BUNDLE_APP_ONLY="${FREEFALL_BUNDLE_APP_ONLY:-1}" FREEFALL_CONFIG=release FREEFALL_SIGNING=adhoc FREEFALL_LOCAL_SIGN=0 "$ROOT/app/scripts/bundle.sh"
 mkdir -p "$WORK" "$DIST"
 : > "$WORK/.metadata_never_index"
 STAGE="$WORK/stage"
@@ -97,7 +98,8 @@ notarize() (  # file
   xcrun notarytool submit "$1" $NOTARY_ARGS --wait --timeout 30m
 )
 
-if [ "$MODE" = notarize ]; then
+DOUBLE_NOTARIZE="${FREEFALL_DOUBLE_NOTARIZE:-0}"
+if [ "$MODE" = notarize ] && [ "$DOUBLE_NOTARIZE" = 1 ]; then
   step "Notarize and staple the app"
   ZIP="$WORK/StarDive-notarize.zip"
   rm -f "$ZIP"
@@ -108,19 +110,21 @@ if [ "$MODE" = notarize ]; then
 fi
 
 # ---------------------------------------------------------------- dmg
-step "StarDive.dmg"
+# UDZO (zlib) cuts DMG packing from ~3 min (ULMO/LZMA over 228 MiB ONNX) to ~20 s.
+DMG_FORMAT="${FREEFALL_DMG_FORMAT:-UDZO}"
+step "StarDive.dmg ($DMG_FORMAT)"
 ROOTDIR="$WORK/dmgroot"
 rm -rf "$ROOTDIR" "$DMG"
 mkdir -p "$ROOTDIR"
 ditto "$APP" "$ROOTDIR/StarDive.app"
 ln -s /Applications "$ROOTDIR/Applications"
-hdiutil create -quiet -volname StarDive -srcfolder "$ROOTDIR" -fs APFS -format ULMO -ov "$DMG"
+hdiutil create -quiet -volname StarDive -srcfolder "$ROOTDIR" -fs APFS -format "$DMG_FORMAT" -ov "$DMG"
 rm -rf "$ROOTDIR" "$STAGE"
 if [ -n "$IDENTITY" ]; then
   codesign --force --timestamp --sign "$IDENTITY" "$DMG"
 fi
 if [ "$MODE" = notarize ]; then
-  step "Notarize and staple the DMG"
+  step "Notarize and staple the DMG (covers StarDive.app inside)"
   notarize "$DMG"
   xcrun stapler staple "$DMG"
   xcrun stapler validate "$DMG"

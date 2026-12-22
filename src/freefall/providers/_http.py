@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, AsyncIterator
@@ -254,15 +255,38 @@ async def sse_json(
     timing: StreamTiming | None = None,
     base_url: str = "",
     model_spec: str = "",
+    map_http_error: Callable[[httpx.Response], ProviderError | None] | None = None,
+    journal_request: tuple[str, int] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
     `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
     c = client(base_url or _origin(url))
-    async with c.stream("POST", url, headers=headers, json=payload) as resp:
+    extra = {}
+    if journal_request:
+        from ..windows_timing import mark
+
+        route, number = journal_request
+        posting = False
+
+        async def progress(name, info):
+            nonlocal posting
+            # A proxy tunnel has its own CONNECT body. Only time the actual POST.
+            if name.endswith("send_request_body.started"):
+                posting = getattr(info.get("request"), "method", None) == b"POST"
+            elif posting and name.endswith("send_request_body.complete"):
+                posting = False
+                mark(route + "_upload_complete", request=number)
+
+        extra["extensions"] = {"trace": progress}
+    async with c.stream("POST", url, headers=headers, json=payload, **extra) as resp:
+        if journal_request:
+            mark(route + "_headers", request=number)
         if timing:
             timing.mark_headers()
         if resp.status_code >= 400:
             body = await resp.aread()
+            if map_http_error and (mapped := map_http_error(resp)) is not None:
+                raise mapped
             text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}"
             if resp.status_code == 404 and model_spec:
                 text += model_not_found_hint(model_spec)

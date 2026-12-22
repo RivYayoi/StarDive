@@ -896,12 +896,12 @@ def test_native_cua_distinguishes_reference_interleaving_from_a_missing_foregrou
                 "linked",
                 "cua_run_code",
                 view=2 if change == "reference_target" else 1,
-                code="cua.click(60,250);",
+                code="cua.click(172,302);",
                 **options,
             )
             result = await d.result("linked")
             if change == "jev":
-                locate.assert_awaited_once_with("blue icon", d.s.ring.latest(2)[0])
+                locate.assert_awaited_once_with("blue icon", d.s.ring.latest(2)[0], hint=(22, 28))
             elif change == "jev_ref":
                 locate.assert_not_awaited()
             if change in ("between", "jev"):
@@ -984,7 +984,7 @@ def test_numbered_screen_captions_stay_next_to_their_images_across_planners():
     assert label_views([fake_label, fake_label], [{}, {}]) == [{}, {}]
 
 
-def test_live_footer_uses_selected_order_and_keeps_private_capture_unlabelled(monkeypatch):
+def test_only_reference_views_are_labelled_in_selected_order(monkeypatch):
     from PIL import ImageDraw
     from freefall.live.seed_view import encode_view
 
@@ -1000,20 +1000,34 @@ def test_live_footer_uses_selected_order_and_keeps_private_capture_unlabelled(mo
         return text(self, xy, line, *args, **kw)
 
     monkeypatch.setattr(ImageDraw.ImageDraw, "text", record)
-    view = encode_view(primary, inbox.displays, private=False)
-    assert any("SCREEN 1" in line and xy[1] >= view.height for xy, line in calls)
-    assert any("CLICK AREA" in line for _, line in calls)
+    encode_view(primary, inbox.displays, private=False)
+    assert not calls
     calls.clear()
     other = encode_view(reference, inbox.displays, private=False, context_only=True)
     assert any("SCREEN 2" in line and xy[1] >= other.height for xy, line in calls)
     assert any("READ ONLY" in line for _, line in calls)
+    assert other.grid_line("click 500 500") is None
     calls.clear()
     encode_view(primary, inbox.displays, private=True)
     assert not any("SCREEN" in line for _, line in calls)
 
 
 @pytest.mark.parametrize(
-    "change", ["rounding", "small_but_clear", "whole", "size", "missing", "write", "stop", "lost_during_compare"]
+    "change",
+    [
+        "rounding",
+        "small_but_clear",
+        "whole",
+        "size",
+        "missing",
+        "write",
+        "stop",
+        "lost_during_compare",
+        "hold_queued",
+        "stop_queued",
+        "identical_hold_queued",
+        "identical_stop_queued",
+    ],
 )
 def test_small_codec_variation_can_never_reauthorize_a_command(monkeypatch, change):
     from freefall.commands import parse_line
@@ -1044,9 +1058,10 @@ def test_small_codec_variation_can_never_reauthorize_a_command(monkeypatch, chan
         versions = sink.display_versions.copy()
         s.note_frames_held("privacy")
         s.note_frames_held(None)
-        for packet in capture(3, 7, "rounding") + capture(4, 3, change):
+        identical = change.startswith("identical_")
+        for packet in capture(3, 7, "base" if identical else "rounding") + capture(4, 3, change):
             s.media(packet)
-        assert before.jpeg != s.ring.newest().jpeg
+        assert (before.jpeg == s.ring.newest().jpeg) == identical
         if change == "missing":
             references.clear()
         if change == "stop":
@@ -1059,10 +1074,28 @@ def test_small_codec_variation_can_never_reauthorize_a_command(monkeypatch, chan
                 return True
 
             monkeypatch.setattr("freefall.server.display_stream._same_for_reading", interrupted)
+        if change in ("hold_queued", "stop_queued"):
+            # A worker may have completed before the event loop awaits it.
+            # Model that order directly, without depending on thread timing.
+            async def already_done(check, pairs):
+                loop = asyncio.get_running_loop()
+                if change == "hold_queued":
+                    loop.call_soon(s.note_frames_held, "privacy")
+                else:
+                    loop.call_soon(setattr, s, "fresh_after", s.clock.now())
+                return check(pairs)
+
+            monkeypatch.setattr(asyncio, "to_thread", already_done)
         monkeypatch.setattr(s, "request", AsyncMock(return_value={"ok": True}))
         monkeypatch.setattr(s, "label", AsyncMock())
         s.cmd_id = "c_1"
         line = 'type "test"' if change == "write" else 'say "test"'
+        if identical:
+            loop = asyncio.get_running_loop()
+            if change == "identical_hold_queued":
+                loop.call_soon(s.note_frames_held, "privacy")
+            else:
+                loop.call_soon(setattr, s, "fresh_after", s.clock.now())
         out = await sink.execute(parse_line(line), before)
         assert (out.error is None) == (change == "rounding")
         assert s.request.await_count == int(change == "rounding")

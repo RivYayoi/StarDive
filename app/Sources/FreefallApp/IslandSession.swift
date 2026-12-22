@@ -52,7 +52,7 @@ struct IslandRevision<Document> {
     }
 }
 
-enum IslandPhase: Equatable {
+enum IslandPhase: String {
     case hidden, invitation, ready, typing, listening, processing, working, approval, reply, finished, problem
 
     var size: CGSize {
@@ -202,6 +202,7 @@ final class IslandSession: ObservableObject {
 
     private var observations = Set<AnyCancellable>()
     private var timeoutSuppressed = false
+    var isTimeoutSuppressed: Bool { timeoutSuppressed }
     private var panelSize: CGSize = .zero
     private var adapter: IslandInputSource?
     private var generation = UUID()
@@ -509,9 +510,13 @@ final class IslandSession: ObservableObject {
         if inside { timer?.cancel() } else { armTimeout() }
     }
 
+    private var shouldSuppressTimeout: Bool {
+        state.canStop || (phase == .reply && state.turnProgress == .question)
+    }
+
     private func armTimeout() {
         timer?.cancel()
-        timeoutSuppressed = state.canStop
+        timeoutSuppressed = shouldSuppressTimeout
         guard !hovering, !dragging, let delay = phase.timeout, !timeoutSuppressed else { return }
         let timeout = DispatchWorkItem { [weak self] in self?.send(.dismiss) }
         timer = timeout
@@ -532,7 +537,7 @@ final class IslandSession: ObservableObject {
         let replaced = content != payload
         guard changed || replaced else {
             if next == .ready && panelSize != size { panelSize = size; didChange(next) }
-            if timeoutSuppressed != state.canStop { armTimeout() }
+            if timeoutSuppressed != shouldSuppressTimeout { armTimeout() }
             return
         }
         let oldSize = size
@@ -611,7 +616,7 @@ final class IslandSession: ObservableObject {
             case .failed(let why):
                 prompt = why
             case .signedOut, .unchecked, .signedIn:
-                prompt = tr("请先登录锐识账号后再使用豆包 Seed。", "Sign in with your Raixis account to use Doubao Seed.")
+                prompt = tr("请先登录锐识账号后再使用 StarDive。", "Sign in with your Raixis account to use StarDive.")
             }
             set(.problem, .text(prompt))
             return
