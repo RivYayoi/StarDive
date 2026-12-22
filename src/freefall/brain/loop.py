@@ -518,6 +518,7 @@ class Brain:
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
         self._last_mutating_cmd: Command | None = None
+        self._last_mutation_was_link = False
         self._copied_this_turn = False
         self._changes_at_mutation: int | None = None  # the ring's change count before that command
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
@@ -1592,6 +1593,11 @@ class Brain:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
+                self._last_mutation_was_link = (
+                    cmd.verb == "open"
+                    and res.opened_kind == "url"
+                    and cmd.args["text"].strip().lower().startswith(("http://", "https://"))
+                )
                 if uncertain:
                     self._verify_only = True
                     timing.extra["verify_only"] = True
@@ -1614,7 +1620,7 @@ class Brain:
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
-            if self.cfg.background and res.opened_kind == "app":
+            if self.cfg.background and res.opened_kind == "app" and self._opened is not None:
                 # Background never brings an app forward, so the next
                 # screenshot still shows the old app in front. Without this a
                 # model opened the app again and again ("switch to safari"
@@ -2504,7 +2510,14 @@ class Brain:
                 )
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
-                if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
+                if self._last_mutation_was_link and not self._refused_turn:
+                    # Accepting a link says nothing about which page the shared view shows.
+                    self.feedback.append(
+                        "The client accepted the link request. The page may still be loading or on another display. "
+                        "Avoid reopening it just because it is missing from the screenshot. If the task needs "
+                        "the page and you still cannot see it, use say to ask the user to show it in the shared view."
+                    )
+                elif cmd.verb == "press" and "return" in cmd.args.get("keys", []):
                     no_change = True
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "
