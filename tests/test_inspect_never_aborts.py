@@ -15,15 +15,17 @@ interrupting the turn (like a drawing the client could not show).
 
 import asyncio
 from io import BytesIO
+from unittest.mock import AsyncMock
 
 from PIL import Image
 
 from freefall.commands import parse_line
 from freefall.providers.fake import FakeProvider
-from freefall.server.dispatch import stale
+from freefall.server.dispatch import WireSink, stale
 from freefall.types import Frame
 
 from test_server import ack, client, send, until
+from test_task_updates import session
 
 
 def jpeg(color: str) -> bytes:
@@ -39,6 +41,59 @@ def test_a_changed_screen_does_not_make_inspect_stale():
     # The same frames make a click stale: the setup is the #938 case.
     assert stale(parse_line("click 250 120"), old, new, now)
     assert not stale(parse_line("inspect 250 120 88 60"), old, new, now)
+
+
+def test_a_changed_screen_does_not_make_copy_stale():
+    old = Frame(jpeg("white"), 400, 300, 3.312, seq=5)
+    new = Frame(jpeg("black"), 400, 300, 5.531, seq=6)
+    cmd = parse_line("copy 250 120 88 60", width=400, height=300)
+    assert not stale(cmd, old, new, 6.015)
+    assert stale(cmd, old, None, 6.015)
+    for meta in ({"display": 2}, {"scale": 2}, {"region": [1, 0, 400, 300]}):
+        new.meta = meta
+        assert stale(cmd, old, new, 6.015)
+
+
+def test_a_copy_checks_the_display_again_after_the_label():
+    async def run(switch):
+        async with session() as s:
+            old = s.ring.push(Frame(jpeg("white"), 400, 300, s.clock.now(), meta={"display": 1}))
+
+            async def label(_):
+                if switch:
+                    s.ring.push(Frame(old.jpeg, 400, 300, s.clock.now(), meta={"display": 2}))
+                else:
+                    old.meta.update(scale=2, meta_received=True)
+
+            s.label = label
+            s.request = AsyncMock(return_value={"ok": True, "at": 1})
+            s.cmd_id = "c_000000000001"
+            cmd = parse_line("copy 250 120 88 60", width=400, height=300)
+            result = await WireSink(s).execute(cmd, old)
+            if switch:
+                assert result.error == "stale_target"
+                s.request.assert_not_awaited()
+            else:
+                assert result.error is None
+                s.request.assert_awaited_once()
+
+    asyncio.run(run(False))
+    asyncio.run(run(True))
+
+
+def test_a_failed_copy_stops_the_following_paste_and_done():
+    async def run():
+        async with session() as s:
+            s.ring.push(Frame(jpeg("white"), 400, 300, s.clock.now()))
+            s.request = AsyncMock(return_value={"ok": False, "error": "clipboard unavailable"})
+            script = 'copy 250 120 88 60\npress cmd+v\ndone "copied"\n'
+            brain = s.brain(model=FakeProvider(script=script))
+            result = await brain.run("copy the board")
+            assert result.status == "stopped"
+            s.request.assert_awaited_once()
+            assert s.request.await_args.kwargs["cmds"][0]["line"] == "copy 250 120 88 60"
+
+    asyncio.run(run())
 
 
 def test_a_failed_inspect_is_feedback_and_the_turn_goes_on(monkeypatch):
