@@ -80,6 +80,21 @@ def test_a_run_file_change_shows_on_the_page(report, tmp_path):
     assert "1999-01-01" in page and "| search | " in page and "1234 / 1234" in page
 
 
+@pytest.mark.parametrize(
+    "field,value",
+    [("ok", 2), ("ok", 1), ("ok", 0), ("ok", 1.0), ("ok", None), ("run", True), ("run", 1.0), ("run", [1])],
+)
+def test_model_picks_rejects_invalid_result_and_run_types(report, tmp_path, field, value):
+    rows = report.load("models/partial", report.RUNS)
+    row = next(r for r in rows if r["run"] == 1 and r["ok"])
+    row[field] = value
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models/partial.json").write_text(json.dumps(rows), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=rf"\b{field}\b"):
+        report.model_picks(tmp_path)
+
+
 def test_picks_match_fixture_and_provider_routes(report):
     data = json.loads(report.PICKS.read_text())
     assert data == report.model_picks(report.RUNS)
