@@ -63,7 +63,7 @@ make open
 | 某个页面的深色外观 | `app/scripts/ui-shots.sh check privacy dark`。可选 `island`、`popover`、`settings`、`privacy`、`history` 和 `light`、`dark`。 |
 | 浮窗何时出现或消失 | 先在另一个终端运行 `make ui-log`，复现后按 Ctrl+C。只看浮窗创建和切换状态的 macOS 调试事件，不包含对话正文。 |
 | 界面布局或文案 | `app/scripts/render-stardive.sh` 从模拟数据渲染中英文界面，无需录屏权限。 |
-| 实时语音执行到了哪一步 | `make seed-trace` 在本机查看最近一次语音记录，`make test-seed-trace` 跑[离线场景](DOUBAO.zh-CN.md#复盘实时语音操作)。 |
+| 查看 Seed-Realtime 诊断记录 | `make seed-trace` 读取本机最近一次 Seed-Realtime 记录，按句语音不生成此记录，`make test-seed-trace` 跑[离线场景](DOUBAO.zh-CN.md#复盘实时语音操作)。 |
 
 交接给同事或 AI 时，附上预期与实际差异、命令打印的 `.scratch/ui-check-*/report.json` 和同目录的模拟截图。报告里的 `rerun` 可以复跑，`dirty` 为真时还要提供对应代码改动。失败先查 `failure_stage`。如果卡在 `capture`，检查终端的录屏权限和窗口共享属性，脚本不会退回全屏截图。布局要看图确认，模拟窗口不验证真实模型或键鼠操作。
 

@@ -6,14 +6,14 @@ StarDive 0.0.14 is a source revision for macOS, Windows and Linux. The graphical
 
 - [Current source and Chinese guide](https://github.com/starixs/StarDive)
 - [English introduction](https://github.com/starixs/StarDive/blob/main/README.en.md)
-- [Setup for Doubao on macOS](https://github.com/starixs/StarDive/blob/main/DOUBAO.zh-CN.md)
+- [macOS setup and Raixis sign-in](https://github.com/starixs/StarDive/blob/main/DOUBAO.zh-CN.md)
 - [Windows client](https://github.com/starixs/StarDive/blob/main/clients/windows/README.md)
 - [Linux and shared client options](https://github.com/starixs/StarDive/blob/main/clients/README.md)
 - [MCP setup](https://github.com/starixs/StarDive/blob/main/MCP-CLIENTS.md)
 
-The macOS application is StarDive.app. Its bundle identifier and Keychain service are com.starixs.StarDive. First-run disclosures precede screen sharing. New users can choose a synthetic local example. Select Raixis Dive with coze-2-2-turbo-261215 and an authorized Volcengine Ark Beijing API key for the Seed profile. Other providers are optional. The interface uses the system language by default. Settings can select English or Simplified Chinese from the next launch. STARDIVE_LANGUAGE can override this for previews. Voice transcription and response language are separate settings.
+The macOS application is StarDive.app. Its bundle identifier and Keychain service are com.starixs.StarDive. First-run disclosures precede screen sharing. Sign in with a Raixis account. StarDive uses Raixis credits. The CLI defaults to raixis:doubao-seed-2-2-turbo. The legacy Ark profile for coze-2-2-turbo-261215 is unsupported in the official build. Third-party API keys cannot replace Raixis sign-in. The interface uses the system language by default. Settings can select English or Simplified Chinese from the next launch. STARDIVE_LANGUAGE can override this for previews. Voice transcription and response language are separate settings.
 
-Guide explains, Dry run previews, Background uses app controls and Drive uses the device's real input. Stop or double Escape cancels work and closes the microphone. A timeout declines an unapproved operation. Doubao Live sends an audio clip after a pause and uses a current frame when a request is accepted. It can be interrupted. Guide and Dry run can still send real screen data to a chosen service.
+Guide explains, Dry run previews, Background uses app controls and Drive uses the device's real input. Press Esc twice to stop the task and close the microphone. A timeout declines an unapproved operation. Check the voice options for your account and review data recipients before sharing. Guide and Dry run can still send real screen data to a chosen service.
 
 The MCP server exposes 11 tools. Their identifiers retain the freefall_ prefix for compatibility. freefall_status reports service state without a screenshot. freefall_wait_task waits for one submitted task. A timeout alone is not a reason to execute an action twice.
 

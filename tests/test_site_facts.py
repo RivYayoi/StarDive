@@ -4,6 +4,8 @@ import re
 import tomllib
 from pathlib import Path
 
+from freefall.config import RAIXIS_SEED
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -32,6 +34,16 @@ def test_bilingual_guides_identify_the_source_product_and_document_the_profile()
             assert "Raixis" in page, name
         else:
             assert "coze-2-2-turbo-261215" in page, name
+
+
+def test_setup_and_public_index_use_the_official_account_profile():
+    guide = read("DOUBAO.zh-CN.md")
+    index = read("docs/llms.txt")
+    assert "锐识账号" in guide and ".venv/bin/stardive login" in guide
+    assert "Raixis account" in index
+    assert RAIXIS_SEED in guide and RAIXIS_SEED in index
+    assert "ark.volcengine.com/region:cn-beijing/apiKey" not in guide
+    assert "使用离线演示模型" not in guide and "synthetic local example" not in index
 
 
 def test_published_source_links_resolve():

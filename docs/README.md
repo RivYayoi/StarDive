@@ -2,7 +2,7 @@
 
 ## 0.7.0 桌面版
 
-- [中文说明](../README.md) · [English](../README.en.md) · [安装与豆包配置](../DOUBAO.zh-CN.md) · [安全和隐私](../SECURITY.md)
+- [中文说明](../README.md) · [English](../README.en.md) · [安装与锐识登录](../DOUBAO.zh-CN.md) · [安全和隐私](../SECURITY.md)
 - [Windows 预览](../clients/windows/README.md) · [Linux 与共用命令行](../clients/README.md) · [MCP 工具](../MCP-CLIENTS.md)
 - [设计规范](design/README.md) · [界面清单](design/inventory.md) · [替换与验证](design/implementation.md)
 - [项目事实索引](llms.txt) · [许可与上游署名](../NOTICE.md)
