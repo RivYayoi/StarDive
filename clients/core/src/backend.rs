@@ -22,6 +22,13 @@ pub trait Capture {
     /// coordinates (X11) or cannot change (portal snapshots). The session
     /// calls this at the top of every capture cycle.
     fn refresh(&mut self) {}
+    /// A desktop app can pin a specific monitor for the duration of the run.
+    fn selected_display(&self) -> Option<u32> {
+        None
+    }
+    fn verify_display(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn displays(&self) -> Vec<DisplayInfo>;
     /// `[x, y, w, h]` of a display in global points.
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;
@@ -51,6 +58,11 @@ pub trait Accessibility {
 }
 
 pub trait Input {
+    /// Resolve a screen point to a single process for a background batch.
+    /// Backends without this capability require an explicit private binding.
+    fn screen_background(&self) -> bool {
+        false
+    }
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
     /// Post events. Background mode delivers to `target` only (no pointer

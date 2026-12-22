@@ -144,7 +144,7 @@ def test_voice_requires_an_explicit_matching_seed_route(session, monkeypatch, ca
     if case == "other_model":
         spec = s.cfg.provider = s.cfg.live_provider = "ark:doubao-pro-32k"
     if case.startswith("local"):
-        s.cfg.stt = "whisper-local" if case == "local" else "parakeet:v3"
+        s.cfg.stt = "whisper-local" if case == "local" else "sensevoice:small"
     reason = "matching Doubao Seed model"
     if case == "missing":
         reason = "ARK_API_KEY"
@@ -155,7 +155,7 @@ def test_voice_requires_an_explicit_matching_seed_route(session, monkeypatch, ca
     assert not s.live and events(s, "live.state")[-1]["on"] is False
 
 
-@pytest.mark.parametrize("stt", ["whisper-local", "parakeet:v3"])
+@pytest.mark.parametrize("stt", ["whisper-local", "sensevoice:small"])
 def test_local_speech_explains_clips_once_on_a_doubao_live_request(session, stt):
     session.cfg.stt = stt
     # No provider override. The brain must describe the selected Live route.
@@ -879,6 +879,85 @@ def test_live_start_retry_and_stop_over_the_v1_wire(monkeypatch):
                 await send(ws, "live.stop")
                 await until(ws, "live.state", on=False)
                 assert not s.live and not s.job and not s.audio
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("matched", [True, False])
+def test_windows_preview_cannot_act_or_overwrite_final(session, monkeypatch, matched):
+    async def run():
+        s = session
+        await s.live_start(ARK_SEED)
+        live = s.live
+        stages = []
+        s.desktop = SimpleNamespace(send=lambda event, **m: stages.append(m.get("stage")))
+        waiting, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def draft(pcm, rate):
+            waiting.set()
+            await release.wait()
+            return "草稿不要执行"
+
+        async def recognize(*_):
+            calls.append(True)
+            return ""
+
+        monkeypatch.setattr(ark, "recognize", recognize)
+        live.captioner = SimpleNamespace(transcribe=draft)
+        live.microphone = SimpleNamespace(process=lambda pcm: pcm if matched else b"")
+        try:
+            microphone(s, WORD + SILENCE[: 960 * 2 * 8])
+            assert stages == ["onset"]
+            if matched:
+                await asyncio.wait_for(waiting.wait(), 2)
+            else:
+                await asyncio.wait_for(live._preview, 2)
+                assert not waiting.is_set()
+            microphone(s, SILENCE)
+            await asyncio.wait_for(live._listening.wait(), 3)
+            release.set()
+            await asyncio.wait_for(live._preview, 2)
+            assert len(calls) == int(matched)
+            assert stages[-1] == "ignored" and "preview" not in stages
+            assert not events(s, "live.transcript") and not events(s, "computer.commands")
+        finally:
+            s.desktop = None
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("heard", ["", "嗯。", "打开日历", "停止"])
+def test_windows_candidate_pauses_before_cancelling(session, monkeypatch, heard):
+    async def run():
+        s = session
+        await s.live_start(ARK_SEED)
+        live = s.live
+        live.microphone = SimpleNamespace(process=lambda pcm: pcm)
+        s.job = live.job = asyncio.create_task(asyncio.sleep(30))
+        job = s.job
+        transcribing, resume = asyncio.Event(), asyncio.Event()
+
+        async def recognize(*_):
+            transcribing.set()
+            await resume.wait()
+            return heard
+
+        monkeypatch.setattr(ark, "recognize", recognize)
+        try:
+            microphone(s, WORD)
+            assert not live._listening.is_set() and not job.cancelling()
+            barrier = asyncio.create_task(live.wait_for_speech())
+            microphone(s, SILENCE)
+            await asyncio.wait_for(transcribing.wait(), 3)
+            assert not barrier.done() and not job.cancelling()
+            resume.set()
+            await asyncio.wait_for(barrier, 3)
+            assert bool(job.cancelling()) == (heard in {"打开日历", "停止"})
+        finally:
+            job.cancel()
+            await s.close()
 
     asyncio.run(run())
 

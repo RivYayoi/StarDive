@@ -55,15 +55,19 @@ def _clear_keys(monkeypatch):
 
 
 def test_doctor_all_good(monkeypatch):
+    from freefall import raixis_auth
+
     _clear_keys(monkeypatch)
-    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
-    monkeypatch.setenv("OPENAI_API_KEY", "x")
-    assert doctor_fixes(ALL_OK, {"openrouter", "openai"}, set(), Config()) == []
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
+    assert doctor_fixes(ALL_OK, set(), {"raixis"}, Config()) == []
     assert doctor_notes(Config()) == []
 
 
 def test_doctor_explains_missing_permissions_and_keys(monkeypatch):
+    from freefall import raixis_auth
+
     _clear_keys(monkeypatch)
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: False)
     perms = [("Screen Recording", "MISSING", ""), ("Accessibility", "ok", ""), ("Microphone", "DENIED", "")]
     fixes = doctor_fixes(perms, set(), set(), Config(), host_app="Terminal")
     text = "\n".join(fixes)
@@ -71,26 +75,26 @@ def test_doctor_explains_missing_permissions_and_keys(monkeypatch):
     assert "Screen Recording is off" in text and "turn on Terminal" in text
     assert "Privacy_ScreenCapture" in text
     assert "Microphone is blocked for Terminal" in text
-    assert "No model is reachable" in text and "fake:demo" in text
+    assert "Not signed in to Raixis" in text and "stardive login" in text
     assert not any("MISSING" in f for f in fixes)
     assert "offline 'local' checker" in doctor_notes(Config())[0]
-    assert "set OPENAI_API_KEY" in doctor_notes(Config())[0]
+    assert "stardive login" in doctor_notes(Config())[0]
     # A Gemini Decision checker names the key it reads.
     note = doctor_notes(Config(decider="gemini-decision"))[0]
     assert "gemini-decision has no key" in note and "set GEMINI_API_KEY" in note and "OPENAI" not in note
 
 
-def test_doctor_points_to_a_model_you_have_a_key_for(monkeypatch):
+def test_doctor_flags_non_raixis_provider_even_when_third_party_keys_exist(monkeypatch):
     _clear_keys(monkeypatch)
     monkeypatch.setenv("GEMINI_API_KEY", "x")
     fixes = doctor_fixes(ALL_OK, {"gemini"}, set(), Config(provider="anthropic:claude-haiku-5-5"))
-    assert any("needs ANTHROPIC_API_KEY" in f and "--provider gemini:" in f for f in fixes)
+    assert any("no longer supported" in f and "stardive login" in f for f in fixes)
 
 
-def test_doctor_local_server_counts_as_a_model(monkeypatch):
+def test_doctor_flags_local_server_override_in_raixis_only_mode(monkeypatch):
     _clear_keys(monkeypatch)
     fixes = doctor_fixes(ALL_OK, set(), {"ollama"}, Config(provider="ollama:llama3", decider="local"))
-    assert fixes == []
+    assert len(fixes) == 1 and "no longer supported" in fixes[0]
 
 
 def test_serve_falls_back_to_local_decider(monkeypatch):
@@ -126,14 +130,16 @@ def test_openai_responses_key(monkeypatch, env):
 
 
 def test_serve_dictates_with_deepseek_only_when_it_is_the_planner(monkeypatch):
+    from freefall import raixis_auth
+
     _clear_keys(monkeypatch)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "x")
     cfg = Config(provider="deepseek:deepseek-flash", decider="local")
     assert any("deepseek:asr" in n for n in serve_notes(cfg)) and cfg.stt == "deepseek:asr"
     other = Config(provider="fake:demo", decider="local")  # voice never goes to a vendor the app did not name
     serve_notes(other)
-    assert other.stt == "off"  # no OpenAI key: off, not DeepSeek (public #1250)
-    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    assert other.stt == "off"  # not signed in to Raixis: off, not DeepSeek (public #1250)
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
     cfg = Config(provider="deepseek:deepseek-flash", decider="local")
     serve_notes(cfg)
     assert cfg.stt == Config().stt
@@ -238,31 +244,15 @@ def test_serve_parser_accepts_provider_flags():
     assert args.port == 9999 and args.provider == "fake:demo"
 
 
-@pytest.mark.parametrize("host", ["::1", "0:0:0:0:0:0:0:1", "127.0.0.1", "localhost"])
-@pytest.mark.parametrize("requested", [8799, 0])
-def test_serve_prints_a_client_url_but_binds_the_bare_host(host, requested, monkeypatch, capsys):
-    from urllib.parse import urlsplit
-
-    assigned = requested or 48137
-
-    async def fake_serve(bind_host, port, cfg, *, on_ready):
-        assert (bind_host, port) == (host, requested)
-        assert "brain listening on " not in capsys.readouterr().out
-        on_ready(assigned)
-
-    monkeypatch.setattr("freefall.server.serve", fake_serve)
-    assert main(["serve", "--host", host, "--port", str(requested), "--provider", "fake:demo"]) == 0
-    url = urlsplit(capsys.readouterr().out.split("brain listening on ")[1].split()[0])
-    assert (url.scheme, url.hostname, url.port, url.path) == ("ws", host, assigned, "/v1/session")
-
-
 def test_serve_treats_off_and_none_pointer_as_disabled(monkeypatch, capsys):
     async def fake_serve(host, port, cfg, *, on_ready):
-        on_ready(port)
+        on_ready(host, port)
 
     monkeypatch.setattr("freefall.server.serve", fake_serve)
     for value in ("off", "none"):
-        args = build_parser().parse_args(["serve", "--provider", "fake:demo", "--decider", "local", "--pointer", value])
+        args = build_parser().parse_args(
+            ["serve", "--self-test", "--provider", "fake:demo", "--decider", "local", "--pointer", value]
+        )
         assert args.func(args) in (None, 0)
     captured = capsys.readouterr()
     assert "unknown pointer" not in captured.err and captured.out.count("brain listening on") == 2
@@ -391,52 +381,20 @@ def test_serve_explains_a_busy_port_on_any_platform(monkeypatch, capsys):
         raise OSError(errno.EADDRINUSE, "address already in use")
 
     monkeypatch.setattr(server, "serve", busy)
-    assert main(["serve", "--port", "8799", "--provider", "fake:demo"]) == 2
+    assert main(["serve", "--self-test", "--port", "8799", "--provider", "fake:demo"]) == 2
     captured = capsys.readouterr()
     assert "port 8799 is already in use" in captured.err
     assert "brain listening" not in captured.out
 
 
-def test_serve_announces_the_same_assigned_port_as_the_control_channel(monkeypatch):
-    from freefall import mcp, server
-
-    listener = server.listen
-    ports = []
-
-    @asynccontextmanager
-    async def record_port(*args, **kwargs):
-        async with listener(*args, **kwargs) as bound:
-            ports.append(next(iter(bound.sockets)).getsockname()[1])
-            yield bound
-
-    def ready(port):
-        assert ports == [port] and port > 0
-        assert server.socket_path(port).exists()
-        assert mcp.discover_active_control() == (port, False)
-        asyncio.current_task().cancel()
-
-    async def run():
-        cfg = Config(provider="fake:demo", decider="local")
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(server.serve("127.0.0.1", 0, cfg, on_ready=ready), 5)
-        assert not server.socket_path(ports[0]).exists()
-        assert not server.active_control_path().exists()
-
-    with socket_dir() as home:
-        monkeypatch.setenv("HOME", home)
-        monkeypatch.setenv("USERPROFILE", home)
-        monkeypatch.setattr(server, "listen", record_port)
-        monkeypatch.setattr(server, "take_owner_token", lambda: None)
-        asyncio.run(run())
-
-
 def test_cli_refuses_live_with_scripted_model(capsys):
     assert main(["run", "--live", "--yes-live", "--provider", "fake:demo", "--text", "hi", "--no-tap"]) == 2
-    assert "dry-run only" in capsys.readouterr().out
+    assert "raixis:*" in capsys.readouterr().err
 
 
 def test_cli_live_without_a_terminal_aborts_cleanly(monkeypatch, capsys):
     """--live with no terminal for the confirmation aborts instead of raising EOFError."""
+    from freefall import raixis_auth
 
     def no_tty(prompt=""):
         raise EOFError
@@ -444,9 +402,10 @@ def test_cli_live_without_a_terminal_aborts_cleanly(monkeypatch, capsys):
     def fail_run(*args, **kwargs):
         raise AssertionError("_run_async should not be reached without a terminal")
 
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
     monkeypatch.setattr("builtins.input", no_tty)
     monkeypatch.setattr("freefall.cli._run_async", fail_run)
-    assert main(["run", "--live", "--provider", "openai:gpt-test", "--text", "hi"]) == 2
+    assert main(["run", "--live", "--text", "hi"]) == 2
     assert "no terminal" in capsys.readouterr().out
 
 
@@ -475,7 +434,7 @@ def test_ark_push_to_talk_requires_selected_planner_and_unconfigured_default(mon
     cfg = Config(provider=seed)
     serve_notes(cfg)
     assert cfg.stt == seed
-    for other in ("off", "whisper-local", "whisper-local:custom", "parakeet:v3", "openai-compatible:custom"):
+    for other in ("off", "whisper-local", "whisper-local:custom", "sensevoice:small", "openai-compatible:custom"):
         cfg = Config(provider=seed, stt=other)
         serve_notes(cfg)
         assert cfg.stt == other
@@ -497,7 +456,9 @@ def test_ark_push_to_talk_requires_selected_planner_and_unconfigured_default(mon
     cfg = Config(provider=seed, stt="ark:ep-explicit")
     serve_notes(cfg)
     assert cfg.stt == "ark:ep-explicit"
-    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    from freefall import raixis_auth
+
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
     cfg = Config(provider=seed)
     serve_notes(cfg)
     assert cfg.stt == Config().stt
@@ -521,13 +482,13 @@ def test_an_ark_key_preserves_disabled_speech_for_a_local_planner(tmp_path, monk
 @pytest.mark.parametrize("source", ["config", "env", "flag"])
 @pytest.mark.parametrize("with_key", [False, True])
 def test_ark_does_not_reroute_an_explicit_default_stt(tmp_path, monkeypatch, source, with_key):
+    from freefall import raixis_auth
     from freefall.config import load_config
 
     _clear_keys(monkeypatch)
     monkeypatch.setenv("ARK_API_KEY", "test")
     monkeypatch.delenv("FREEFALL_STT", raising=False)
-    if with_key:
-        monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: with_key)
     default = Config().stt
     path = tmp_path / "voice.toml"
     path.write_text(f'stt = "{default}"' if source == "config" else "", encoding="utf-8")

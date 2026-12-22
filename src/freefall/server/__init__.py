@@ -7,6 +7,7 @@ user profile's ACLs, and every request must carry that token.
 """
 
 import asyncio
+import errno
 import functools
 import hashlib
 import hmac
@@ -379,14 +380,19 @@ def _remove_if_ours(path: Path, ours: os.stat_result) -> None:
         path.unlink(missing_ok=True)
 
 
-async def serve(host, port, cfg, *, on_ready: Callable[[int], None] | None = None):
+async def serve(host, port, cfg, *, on_ready: Callable[[str, int], None] | None = None):
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port) if port else None
     async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()) as listener:
+        if not listener.sockets:
+            raise OSError(errno.EADDRNOTAVAIL, "no listening socket")
         if path is None:
-            # With --port 0 the URL, control endpoint and active-control.json
-            # must all use the port assigned by the OS.
-            port = next(iter(listener.sockets)).getsockname()[1]
+            # A name can bind IPv4 and IPv6 on different ephemeral ports.
+            # Keep the advertised address and control record on one bound pair.
+            addresses = [sock.getsockname()[:2] for sock in listener.sockets]
+            address, port = addresses[0]
+            if any(other != port for _, other in addresses):
+                host = address
             path = socket_path(port)
         ours = None
         try:
@@ -401,11 +407,11 @@ async def serve(host, port, cfg, *, on_ready: Callable[[int], None] | None = Non
                     ours = _socket_stat(path)
                     raise
                 ours = _socket_stat(path)
-            active_meta = _write_active_control(port, owner_only=hub.owner_only)
             async with control:
                 try:
+                    active_meta = _write_active_control(port, owner_only=hub.owner_only)
                     if on_ready is not None:
-                        on_ready(port)
+                        on_ready(host, port)
                     await asyncio.Future()
                 finally:
                     # Before the control server closes: it would wait for them.

@@ -46,7 +46,7 @@ pub const CLIENT_NAME: &str = concat!(
 pub fn disclosure(a: &Args) -> String {
     let what = match &a.private {
         Some(name) => format!("only the windows of {name} (Private mode)"),
-        None => "your full screen (display 1)".into(),
+        None => "your full screen (selected display)".into(),
     };
     format!(
         "StarDive is sharing {what} with the brain at {} until this run ends. \
@@ -61,8 +61,16 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let request_drive = args.first().is_some_and(|arg| arg == "--desktop-drive");
-    if request_drive {
+    let island = args.first().is_some_and(|arg| arg == "--island-task");
+    let request_background = args.first().is_some_and(|arg| arg == "--desktop-background");
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--desktop-drive" || arg == "--desktop-compose")
+    {
+        eprintln!("未授权命令行前台操作，请从小岛输入指令。");
+        return 2;
+    }
+    if island || request_background {
         args.remove(0);
     }
     if runner::local_help(&args, "stardive-windows", "Windows", None) {
@@ -75,14 +83,34 @@ pub fn main() -> i32 {
             return 2;
         }
     };
-    if request_drive {
-        if !drive_allowed(&a) {
-            eprintln!("未授权本次前台操作。");
+    let structured = desktop_launch(&a)
+        && !a.fake
+        && (a.text.is_some() || island)
+        && std::env::var("STARDIVE_RESULT").as_deref() == Ok("1");
+    if island {
+        let pin = if a.private.is_some() {
+            "STARDIVE_BOUND_INSTANCE"
+        } else {
+            "STARDIVE_DISPLAY"
+        };
+        let bound = std::env::var(pin).is_ok_and(|v| !v.trim().is_empty());
+        let stream = std::io::stdin();
+        if !island_task(&mut a, structured, bound, stream.lock()) {
+            eprintln!("小岛任务无效或已停止。");
             return 2;
         }
-        a.mode = freefall_client_core::protocol::Mode::Drive;
+    } else if request_background {
+        if !desktop_candidate(&a, desktop_launch(&a)) || a.private.is_some() {
+            eprintln!("未授权本次全屏后台操作。");
+            return 2;
+        }
+        a.mode = freefall_client_core::protocol::Mode::Background;
     }
-    let print = |line: String| println!("{line}");
+    let print = |line: String| {
+        if !structured {
+            println!("{line}");
+        }
+    };
     let result = if a.fake {
         // --fake never starts a brain: it is the Start menu entry's check
         // for one that already answers.
@@ -91,46 +119,56 @@ pub fn main() -> i32 {
     } else {
         run_real(&a, print)
     };
+    if structured && let Err(e) = &result {
+        let reason = if e.starts_with("monitor:") {
+            "monitor"
+        } else if e == "selected application changed" || e.contains("no visible window") {
+            "target"
+        } else if e.starts_with("capture:") || e.contains("(initial capture,") || e == "desktop capture refused" {
+            "capture"
+        } else {
+            "connection"
+        };
+        println!("SD error {reason}");
+    }
     runner::exit_code(result)
 }
 
-#[cfg(any(windows, test))]
-fn drive_candidate(a: &Args, owned: bool) -> bool {
+fn desktop_candidate(a: &Args, owned: bool) -> bool {
+    a.text.is_some() && desktop_ready(a, owned)
+}
+
+fn desktop_ready(a: &Args, owned: bool) -> bool {
     owned
         && !a.fake
         && a.yes
-        && a.text.is_some()
+        && a.stay == 0
         && a.mode == freefall_client_core::protocol::Mode::DryRun
-        && a.private.as_ref().is_some_and(|app| !app.trim().is_empty())
+        && a.private.as_ref().is_none_or(|app| !app.trim().is_empty())
 }
 
-/// A system modal consent separate from the model and the sharing prompt.
-/// Neither --yes nor the ordinary headless command can enable Drive.
-#[cfg(windows)]
-fn drive_allowed(a: &Args) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::*;
-    use windows::core::HSTRING;
-    let Some(app) = &a.private else { return false };
-    if !drive_candidate(a, desktop_launch(a)) {
+/// Read a single submission from the launcher's private pipe. Leave it open
+/// for emergency stop. No task text or mode upgrade via command-line flags.
+fn island_task(a: &mut Args, owned: bool, bound: bool, input: impl std::io::BufRead) -> bool {
+    use freefall_client_core::protocol::Mode;
+    use std::io::BufRead;
+    if !desktop_ready(a, owned) || a.text.is_some() || !bound || a.seconds != 150 {
         return false;
     }
-    let note = HSTRING::from(format!(
-        "是否仅允许这一次任务使用真实鼠标和键盘？\n目标应用：{app}\n请保持目标窗口在前。移动鼠标可接管，连按两次 Esc 可停止。\n已经执行的操作不会自动撤销。"
-    ));
-    // SAFETY: strings live for the synchronous dialog. Default is No.
-    unsafe {
-        MessageBoxW(
-            None,
-            &note,
-            &HSTRING::from("StarDive · 单次前台授权"),
-            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
-        ) == IDYES
+    let mut line = String::new();
+    if input.take(8192).read_line(&mut line).is_err() {
+        return false;
     }
-}
-
-#[cfg(not(windows))]
-fn drive_allowed(_: &Args) -> bool {
-    false
+    let Some((mode, text)) = line.strip_suffix('\n').and_then(|s| s.split_once('\t')) else {
+        return false;
+    };
+    let Some(mode) = Mode::parse(mode) else { return false };
+    if text.trim().is_empty() || text.chars().count() > 2000 || text.chars().any(char::is_control) {
+        return false;
+    }
+    a.mode = mode;
+    a.text = Some(text.trim().to_owned());
+    true
 }
 
 fn desktop_launch(a: &Args) -> bool {
@@ -143,7 +181,7 @@ fn desktop_launch(a: &Args) -> bool {
 fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
     if desktop_launch(a) {
         // A vanished service must never fall back to a different provider.
-        return real(a, freefall_client_core::owner::from_env(&a.brain), print);
+        return run_owned(a, freefall_client_core::owner::from_env(&a.brain), print);
     }
     let exe = std::env::current_exe().unwrap_or_default();
     let ensured = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
@@ -158,12 +196,22 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         brain: ensured.url,
         ..a.clone()
     };
-    let owner_token = ensured.owner_token;
+    let result = run_owned(a, ensured.owner_token, print);
+    match &mut started {
+        Some(b) => result.map_err(|e| match b.exited() {
+            Some(why) => format!("{e}\n{why}"),
+            None => e,
+        }),
+        None => result.map_err(explain),
+    }
+}
+
+fn run_owned(a: &Args, owner_token: Option<String>, print: impl FnMut(String)) -> Result<(), String> {
     // A run without --text or --stay only checks the connection: no capture
     // backend, no input hooks; the fake ones stand in and no frame is sent.
     // It still proves the token of the brain this run started. --stay needs
     // the real ones: a driver reads this client's captures.
-    let result = if a.connection_check() {
+    if a.connection_check() {
         let backends = fakes::backends(None).0;
         let hooks = RunHooks {
             owner_token,
@@ -172,14 +220,6 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         runner::run_with_output(CLIENT_NAME, a, backends, hooks, print)
     } else {
         real(a, owner_token, print)
-    };
-    match &mut started {
-        // The brain this run started: if it died, its own output says why.
-        Some(b) => result.map_err(|e| match b.exited() {
-            Some(why) => format!("{e}\n{why}"),
-            None => e,
-        }),
-        None => result.map_err(explain),
     }
 }
 
@@ -197,6 +237,15 @@ pub fn explain(error: String) -> String {
 fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
     let _com_apartment = win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
+    // A second instance with the same executable name may have appeared
+    // while the user was reviewing the sharing prompt.
+    if let Some(binding) = target
+        && desktop_launch(a)
+        && let Some(expected) = std::env::var_os("STARDIVE_BOUND_INSTANCE")
+        && expected != format!("{},{}", binding.pid, binding.start_time).as_str()
+    {
+        return Err("selected application changed".into());
+    }
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
     let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -205,16 +254,24 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         std::thread::spawn(move || {
             let mut line = String::new();
             let _ = std::io::stdin().read_line(&mut line);
+            win::monitor::pipe_closed();
             let _ = tx.send(());
         });
     }
+    let structured = desktop_launch(a) && std::env::var("STARDIVE_RESULT").as_deref() == Ok("1");
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
         user_events: Box::new(move || {
-            let mut events = monitor.drain();
+            let (mut events, lost) = monitor.drain_with_status();
+            if structured && lost {
+                println!("SD stop monitor");
+            }
             if rx.try_recv().is_ok() {
+                if structured {
+                    println!("SD stop pipe");
+                }
                 events.extend(hooks::hooks_lost(0.0));
             }
             events
@@ -242,33 +299,94 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desktop_drive_requires_an_owned_private_task_before_prompting() {
+    #[cfg(windows)]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn initialize_screen_backend_without_requesting_a_frame() {
+        let _apartment = win::init().unwrap();
+        let b = win::backends(None, true).unwrap();
+        assert!(b.input.screen_background());
+        assert!(!b.capture.displays().is_empty());
+    }
+
+    #[test]
+    fn island_only_accepts_one_bound_submission_from_an_owned_pipe() {
+        let args = ["--yes", "--private", "Sample", "--seconds", "150"].map(str::to_string);
+        let a = runner::parse_args(&args).unwrap();
+        let input = "drive\t查看样例\n".as_bytes();
+        assert!(!island_task(&mut a.clone(), false, true, input));
+        assert!(!island_task(&mut a.clone(), true, false, input));
+        for mut invalid in [
+            Args {
+                text: Some("prefilled".into()),
+                ..a.clone()
+            },
+            Args { stay: 1, ..a.clone() },
+            Args {
+                fake: true,
+                ..a.clone()
+            },
+            Args {
+                yes: false,
+                ..a.clone()
+            },
+            Args {
+                seconds: 300,
+                ..a.clone()
+            },
+        ] {
+            assert!(!island_task(&mut invalid, true, true, input));
+        }
+        for bad in [
+            "",
+            "drive\t\n",
+            "drive\tincomplete",
+            "other\tcommand\n",
+            "drive\tx\0y\n",
+        ] {
+            assert!(!island_task(&mut a.clone(), true, true, bad.as_bytes()));
+        }
+        for app in [None, a.private.clone()] {
+            for mode in ["drive", "background", "dry-run", "guide"] {
+                let mut task = Args {
+                    private: app.clone(),
+                    ..a.clone()
+                };
+                let line = format!("{mode}\t查看样例\n");
+                assert!(island_task(&mut task, true, true, line.as_bytes()));
+                assert_eq!(task.mode.as_str(), mode);
+                assert_eq!(task.text.as_deref(), Some("查看样例"));
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_actions_require_an_owned_task_for_either_scope() {
         let args = ["--yes", "--private", "notepad", "--text", "edit"].map(str::to_string);
         let a = runner::parse_args(&args).unwrap();
-        assert!(drive_candidate(&a, true));
-        assert!(!drive_candidate(&a, false));
-        assert!(!drive_candidate(
+        assert!(desktop_candidate(&a, true));
+        assert!(!desktop_candidate(&a, false));
+        assert!(desktop_candidate(
             &Args {
                 private: None,
                 ..a.clone()
             },
             true
         ));
-        assert!(!drive_candidate(
+        assert!(!desktop_candidate(
             &Args {
                 yes: false,
                 ..a.clone()
             },
             true
         ));
-        assert!(!drive_candidate(
+        assert!(!desktop_candidate(
             &Args {
                 text: None,
                 ..a.clone()
             },
             true
         ));
-        assert!(!drive_candidate(&Args { fake: true, ..a }, true));
+        assert!(!desktop_candidate(&Args { fake: true, ..a }, true));
         assert!(runner::parse_args(&["--mode".into(), "drive".into()]).is_err());
     }
 

@@ -2,88 +2,81 @@ import FreefallCore
 import Testing
 
 @Suite struct AppEditionTests {
-    @Test func editionDefaultsToOpenSourceAndParsesOfficialMarker() {
-        #expect(AppEdition.from(infoDictionary: nil) == .openSource)
-        #expect(AppEdition.from(infoDictionary: [:]) == .openSource)
-        #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: "opensource"]) == .openSource)
-        #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: "unknown"]) == .openSource)
+    @Test func editionMarkerParsingDefaultsToOfficialRaixisOnly() {
+        #expect(AppEdition.from(infoDictionary: nil) == .official)
+        #expect(AppEdition.from(infoDictionary: [:]) == .official)
+        #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: "unknown"]) == .official)
         #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: "official"]) == .official)
         #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: " OFFICIAL "]) == .official)
         #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: "starixs"]) == .official)
         #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: "packaged"]) == .official)
-        // Source builds and swift test processes default to open-source mode.
-        #expect(AppEdition.current == .openSource)
+        #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: "opensource"]) == .openSource)
+        #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: "open-source"]) == .openSource)
+        #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: "oss"]) == .openSource)
+        #expect(AppEdition.current == .official)
     }
 
-    @Test func openSourceEditionKeepsChatGPTAndOpenAI() {
-        let providers = BrainLaunch.providers(for: .openSource).map(\.name)
-        let keys = BrainLaunch.keyAccounts(for: .openSource)
-        #expect(AppEdition.openSource.supportsChatGPTPlan)
-        #expect(AppEdition.openSource.supportsOpenAI)
-        #expect(AppEdition.openSource.supportsLocalAgentAccounts)
-        #expect(providers.contains("OpenAI"))
-        #expect(providers.contains(ChatGPTPlan.providerName))
-        #expect(keys.contains("OPENAI_API_KEY"))
-        #expect(LiveProviders.forApp("openai-realtime:gpt-realtime-2.1", edition: .openSource)
-                == "openai-realtime:gpt-realtime-2.1")
-    }
-
-    @Test func officialEditionExcludesChatGPTAndOpenAIWhileKeepingOtherProviders() {
-        let providers = BrainLaunch.providers(for: .official).map(\.name)
-        let keys = BrainLaunch.keyAccounts(for: .official)
+    @Test func officialEditionIsRaixisOnlyWhileOpenSourceRetainsAllProviders() {
+        let officialProviders = BrainLaunch.providers(for: .official).map(\.name)
         #expect(!AppEdition.official.supportsChatGPTPlan)
         #expect(!AppEdition.official.supportsOpenAI)
         #expect(!AppEdition.official.supportsLocalAgentAccounts)
-        #expect(!providers.contains("OpenAI"))
-        #expect(!providers.contains(ChatGPTPlan.providerName))
-        #expect(!keys.contains("OPENAI_API_KEY"))
+        #expect(officialProviders == [RaixisAccount.providerName])
+        #expect(BrainLaunch.keyAccounts(for: .official).isEmpty)
+        #expect(LiveProviders.forApp("openai-realtime:gpt-realtime-2.1", edition: .official) == "raixis:\(RaixisAccount.defaultModel)")
+        #expect(LiveProviders.forApp("raixis:doubao-seed-2-2-turbo", edition: .official) == "raixis:doubao-seed-2-2-turbo")
+        #expect(BrainLaunch.provider(named: "OpenAI", edition: .official).name == RaixisAccount.providerName)
+        #expect(BrainLaunch.provider(named: ChatGPTPlan.providerName, edition: .official).name == RaixisAccount.providerName)
+        #expect(AppEdition.official.fallbackProvider == RaixisAccount.providerName)
 
+        let openProviders = BrainLaunch.providers(for: .openSource).map(\.name)
+        let openKeys = BrainLaunch.keyAccounts(for: .openSource)
+        #expect(AppEdition.openSource.supportsChatGPTPlan)
+        #expect(AppEdition.openSource.supportsOpenAI)
+        #expect(AppEdition.openSource.supportsLocalAgentAccounts)
+        #expect(openProviders.contains(RaixisAccount.providerName))
+        #expect(openProviders.contains("OpenAI"))
+        #expect(openProviders.contains(ChatGPTPlan.providerName))
         for kept in ["Doubao", Bailian.name, "DeepSeek", "OpenRouter", "Anthropic", "Gemini", "Local", "Demo"] {
-            #expect(providers.contains(kept), "official edition should keep \(kept)")
+            #expect(openProviders.contains(kept), "openSource edition should retain \(kept)")
         }
-        #expect(keys.contains(Doubao.key))
+        #expect(openKeys.contains("OPENAI_API_KEY"))
+        #expect(openKeys.contains(Doubao.key))
+        #expect(LiveProviders.forApp("openai-realtime:gpt-realtime-2.1", edition: .openSource)
+                == "openai-realtime:gpt-realtime-2.1")
+        #expect(BrainLaunch.provider(named: "OpenAI", edition: .openSource).name == "OpenAI")
+        #expect(BrainLaunch.provider(named: ChatGPTPlan.providerName, edition: .openSource).name == ChatGPTPlan.providerName)
+        #expect(AppEdition.openSource.fallbackProvider == ModelChoice.defaultProvider)
     }
 
-    @Test func officialEditionFallsBackDisallowedProvidersAndSpecsToDoubao() {
-        #expect(BrainLaunch.provider(named: "OpenAI", edition: .official).name == Doubao.name)
-        #expect(BrainLaunch.provider(named: ChatGPTPlan.providerName, edition: .official).name == Doubao.name)
-        #expect(BrainLaunch.spec(provider: "OpenAI", model: "gpt-6-luna", edition: .official) == "ark:\(Doubao.model)")
-        #expect(BrainLaunch.spec(provider: ChatGPTPlan.providerName, model: "default", edition: .official)
-                == "ark:\(Doubao.model)")
-        #expect(LiveProviders.forApp("openai-realtime:gpt-realtime-2.1", edition: .official) == LiveProviders.appDefault)
-        #expect(LiveProviders.forApp("gemini-live:gemini-live-1", edition: .official) == "gemini-live:gemini-live-1")
-    }
-
-    @Test func officialEditionNeverRequestsOpenAIKeyForBrain() {
-        let keys = BrainLaunch.brainKeyAccounts(provider: "Anthropic", liveProvider: "openai-realtime:gpt-realtime-2.1",
-                                                edition: .official)
-        #expect(keys == ["ANTHROPIC_API_KEY"])
-        let demoKeys = BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: LiveProviders.appDefault,
-                                                    edition: .official)
-        #expect(demoKeys == ["GEMINI_API_KEY"])
-    }
-
-    @Test func officialEditionSkipsChatGPTAndOpenAIInFirstWorkingAndOffers() {
+    @Test func officialFirstWorkingAlwaysPicksRaixisWhileOpenSourceRetainsAutoPick() {
         let picks = ModelPicks(providers: [
             "openai": .init(bestOverall: .init(provider: "openai", model: "gpt-6-luna", successPct: 90, safetyPct: 100, costUSDPerTask: 0.001)),
             "openrouter": .init(bestOverall: .init(provider: "openrouter", model: "anthropic/claude-haiku-5.5", successPct: 87, safetyPct: 100, costUSDPerTask: 0.002)),
         ])
 
-        // OpenAI key + ChatGPT sign-in are ignored in official packages.
-        let none = ModelChoice.firstWorking(keySaved: { $0 == "OPENAI_API_KEY" }, chatgpt: .chatgpt,
-                                            ollamaModels: [], picks: picks, edition: .official)
-        #expect(none.provider == "Demo")
+        let officialPick = ModelChoice.firstWorking(keySaved: { $0 == "OPENAI_API_KEY" }, chatgpt: .chatgpt,
+                                                    ollamaModels: ["qwen3-vl:4b"], picks: picks, edition: .official)
+        #expect(officialPick.provider == RaixisAccount.providerName)
+        #expect(officialPick.model == RaixisAccount.defaultModel)
+        #expect(!ModelChoice.mayImprove(provider: RaixisAccount.providerName, picks: picks, edition: .official))
+        #expect(ModelChoice.offer(provider: "Demo", chatgpt: .chatgpt,
+                                  keySaved: { $0 == "OPENAI_API_KEY" }, edition: .official) == nil)
+        #expect(ModelChoice.providerAfterSavingKey(current: "Demo", account: "OPENAI_API_KEY", edition: .official) == nil)
 
-        let ark = ModelChoice.firstWorking(keySaved: { $0 == "OPENAI_API_KEY" || $0 == Doubao.key }, chatgpt: .chatgpt,
-                                           ollamaModels: [], picks: picks, edition: .official)
-        #expect(ark.provider == Doubao.name)
+        let openAI = ModelChoice.firstWorking(keySaved: { $0 == "OPENAI_API_KEY" }, chatgpt: .chatgpt,
+                                              ollamaModels: [], picks: picks, edition: .openSource)
+        #expect(openAI.provider == "OpenAI")
+
+        let chatgpt = ModelChoice.firstWorking(keySaved: { _ in false }, chatgpt: .chatgpt,
+                                               ollamaModels: [], picks: picks, edition: .openSource)
+        #expect(chatgpt.provider == ChatGPTPlan.providerName)
 
         let offer = ModelChoice.offer(provider: "Demo", chatgpt: .chatgpt,
-                                      keySaved: { $0 == "OPENAI_API_KEY" }, edition: .official)
-        #expect(offer?.provider == nil)
-        #expect(offer?.title == "Pick a real model")
+                                      keySaved: { $0 == "OPENAI_API_KEY" }, edition: .openSource)
+        #expect(offer?.provider == ChatGPTPlan.providerName)
 
-        #expect(ModelChoice.providerAfterSavingKey(current: "Demo", account: "OPENAI_API_KEY", edition: .official) == nil)
-        #expect(ModelChoice.providerAfterSavingKey(current: "Demo", account: Doubao.key, edition: .official) == Doubao.name)
+        #expect(ModelChoice.providerAfterSavingKey(current: "Demo", account: "OPENAI_API_KEY", edition: .openSource) == "OpenAI")
+        #expect(ModelChoice.providerAfterSavingKey(current: "Demo", account: Doubao.key, edition: .openSource) == Doubao.name)
     }
 }
