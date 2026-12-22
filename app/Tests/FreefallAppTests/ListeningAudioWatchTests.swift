@@ -221,6 +221,32 @@ func menuBarShowsMissingAudioWithTheCompanionHidden(live: Bool, packets: Int) {
     state.stopListening()
 }
 
+@MainActor @Test(arguments: [false, true])
+func endingPushToTalkResetsOnlyItsMeter(discard: Bool) async {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    let model = state.overlay.model
+    let client = state.session
+    state.startListening()
+    let oldLevel = mic.onLevel
+    oldLevel?(0.35)
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+    #expect(model.rawLevel == 0.35)
+
+    state.session = nil  // End without sampling the pointer for an audio commit.
+    if discard { state.discardListening() } else { state.stopListening() }
+    #expect(!state.listening && mic.stops == 1 && state.micBars == nil && model.rawLevel == 0)
+
+    state.session = client
+    state.startListening()
+    mic.onLevel?(0.6)
+    oldLevel?(0.95)
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+    #expect(state.listening && model.rawLevel == 0.6)
+    state.session = nil
+    state.discardListening()
+}
+
 @MainActor @Test func failedMicStartDoesNotLeaveTheWatchRunning() {
     let mic = FakeMic()
     mic.startError = MicFailure()

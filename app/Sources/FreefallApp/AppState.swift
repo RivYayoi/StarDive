@@ -2524,6 +2524,7 @@ final class AppState: ObservableObject {
         guard listening, !live else { return }
         mic.stop()
         endAudioCapture()
+        overlay.model.setMicLevel(0)
         listening = false
         session?.discardAudio()
     }
@@ -2532,6 +2533,7 @@ final class AppState: ObservableObject {
         guard listening, !live else { return }
         mic.stop()
         endAudioCapture()
+        overlay.model.setMicLevel(0)
         listening = false
         if session?.endAudio(references: references) == false {
             showProblem(Self.pointingExpired)
