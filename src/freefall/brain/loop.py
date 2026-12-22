@@ -501,6 +501,7 @@ class Brain:
         self.private_hints: list[str] = []
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
+        self._turn_zooms: dict[tuple, Frame] | None = None
         self.display_context: Callable[[], Awaitable[list[Frame]]] | None = None
         self.interrupted = asyncio.Event()
         # A terminal confirmation is open, and when the last one opened and
@@ -1746,7 +1747,7 @@ class Brain:
             self.feedback.append(f"task #{cmd.args['id']} {'done' if ok else 'not found'}")
 
     def _inspect(self, cmd: Command, frame: Frame) -> None:
-        """Crop the region from the newest frame for the next turn, plus AX info."""
+        """Crop the region from this turn's frame and read its AX target each time."""
         from io import BytesIO
 
         from PIL import Image
@@ -1758,6 +1759,13 @@ class Brain:
             self.feedback.append("inspect failed: region outside the screenshot")
             return
         box = (left, top, right, bottom)
+        # Only the JPEG is reusable. Every inspect still gets its own AX read and receipt.
+        cache = self._turn_zooms if type(frame.jpeg) is bytes else None
+        key = (frame.jpeg, box, frame.t, frame.seq, frame.meta.get("hold_generation", 0))
+        if cache is not None and key in cache:
+            self.extra_images.append(cache[key])
+            self._inspect_ax(frame, box)
+            return
         try:
             img = Image.open(BytesIO(frame.jpeg))
             crop = img.crop(box)
@@ -1772,7 +1780,13 @@ class Brain:
         except Exception as exc:
             self.feedback.append(f"inspect failed: {exc}")
             return
+        if cache is not None:
+            cache[key] = self.extra_images[-1]
+        self._inspect_ax(frame, box)
+
+    def _inspect_ax(self, frame: Frame, box: tuple[int, int, int, int]) -> None:
         if self.ax_chain and frame.display is not None:
+            left, top, right, bottom = box
             # The right and bottom edges are exclusive. Mapping uses pixel centers.
             gx, gy = Mapping.for_frame(frame).to_global((left + right - 1) / 2, (top + bottom - 1) / 2)
             try:
@@ -1884,6 +1898,11 @@ class Brain:
         references.sort(key=lambda f: f.meta.get("ordinal", 65))
         coordinate_image = len(frames)
         if self.extra_images:
+            if len(self.extra_images) > 1:
+                # A reply can inspect A, B, then A again. Keep each exact zoom
+                # at its last position: some adapters use the last image's size.
+                last = {(f.label, f.t, f.jpeg): i for i, f in enumerate(self.extra_images)}
+                self.extra_images = [self.extra_images[i] for i in sorted(last.values())]
             # The number of full screenshots is only known on this turn.
             zooms = ". ".join(
                 f"Image {i} shows {crop.label}"
@@ -2001,6 +2020,7 @@ class Brain:
 
         parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
         queue: asyncio.Queue = asyncio.Queue()
+        self._turn_zooms = {}
         n_cmds = 0
         held_verbs: set[str] = set()
         watchers: list[asyncio.Task] = []
@@ -2264,6 +2284,7 @@ class Brain:
             takeover.cancel()
             if replan_task:
                 replan_task.cancel()
+            self._turn_zooms = None
             aclose = getattr(stream, "aclose", None)
             if stopped and aclose:
                 try:
