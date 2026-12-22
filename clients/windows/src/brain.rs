@@ -371,7 +371,8 @@ mod tests {
     #[test]
     fn a_brain_that_exits_at_once_reports_its_own_output() {
         let cmd = sh("echo 'brain python: test'; echo 'ModuleNotFoundError: No module named freefall' >&2; exit 3");
-        let addr = free_addr();
+        // Connect to port zero. Another test could take a port released by free_addr().
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
         let err = StartedBrain::start(cmd, addr, START_WAIT).err().unwrap();
         assert!(
             err.starts_with(&format!("the brain exited (exit code 3) before it listened on {addr}.")),
@@ -387,8 +388,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_silent_brain_that_never_listens_is_stopped() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
         let start = Instant::now();
-        let err = StartedBrain::start(sh("exec sleep 30"), free_addr(), Duration::from_millis(500))
+        let err = StartedBrain::start(sh("exec sleep 30"), addr, Duration::from_millis(500))
             .err()
             .unwrap();
         assert!(err.contains("did not listen"), "{err}");
