@@ -470,6 +470,7 @@ def test_desktop_step_matches_the_dispatched_pointer(arrival):
                 s.request.assert_awaited_once()
                 (step,) = steps
                 (cmd,) = s.request.await_args.kwargs["cmds"]
+                assert step["cmd_id"] == cmd["cmd_id"] == "test"
                 assert step["point"] == cmd["target"] == {"x": 5, "y": 5, "display": 7}
                 assert step["surface"]["region"] == [300, 0, 128, 96]
                 assert step["surface"]["seq"] == cmd["frame_seq"] == 17
@@ -540,6 +541,7 @@ def test_desktop_mapping_checks_precede_the_step(monkeypatch, moved, approved, f
                 (name, step), ack = events
                 assert ack == ("ack", {"verb": "click"})
                 assert name == "step" and step["surface"]["seq"] == sent["frame_seq"] == 18
+                assert step["cmd_id"] == sent["cmd_id"] == "test"
                 assert step["point"] == sent["target"] == {"x": 5, "y": 5, "display": 7}
         finally:
             await s.close()
