@@ -90,7 +90,8 @@ public enum BrainLaunch {
 
     /// Keychain accounts exposed in Settings > Models > API keys for `edition`.
     public static func keyAccounts(for edition: AppEdition) -> [String] {
-        providers(for: edition).compactMap(\.keyAccount) + [Doubao.realtimeKey, jevKey]
+        if RaixisAccount.isRaixisOnly(edition: edition) { return [] }
+        return providers(for: edition).compactMap(\.keyAccount) + [Doubao.realtimeKey, jevKey]
     }
 
     /// The accounts handed to the brain the app starts: the selected
@@ -208,13 +209,23 @@ public enum BrainLaunch {
                 + "in \(serviceSettingsPath).")
     }
 
-    /// The brain URL's port and the next `count` are all held by other programs.
+    /// Report only the ports that fit in the fallback search.
     public static func portsTakenMessage(port: Int, count: Int) -> String {
         let command = "lsof -nP -iTCP:\(port) -sTCP:LISTEN"
+        let occupied: String
+        if port == 65535 {
+            occupied = tr("端口 65535 已被占用", "Port 65535 is in use")
+        } else if count > 65535 - port {
+            occupied = tr("端口 \(port) 至 65535 均已被占用", "Ports \(port) through 65535 are in use")
+        } else {
+            occupied = tr("端口 \(port) 和之后的 \(count) 个端口正被其他程序占用",
+                          "Port \(port) and the next \(count) are used by other programs")
+        }
+        let quit = port == 65535 ? "退出该程序" : "退出其中一个程序"
         return tr(
-            "端口 \(port) 和之后的 \(count) 个端口正被其他程序占用，StarDive 无法启动运行服务。"
-                + "请用 \(command) 查看占用情况并退出其中一个程序，或在「\(serviceSettingsPath)」更改端口。",
-            "Port \(port) and the next \(count) are used by other programs, so StarDive's desktop service could not start. "
+            "\(occupied)，StarDive 无法启动运行服务。"
+                + "请用 \(command) 查看占用情况并\(quit)，或在「\(serviceSettingsPath)」更改端口。",
+            "\(occupied), so StarDive's desktop service could not start. "
                 + "Run \(command) to see which program to quit, or set another port in \(serviceSettingsPath).")
     }
 
