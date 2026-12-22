@@ -22,6 +22,7 @@ from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
+from ..capture.ring import shows_after
 from ..clock import ActionTiming, SessionClock
 from .. import draw
 from ..commands import (
@@ -61,7 +62,8 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
-from .prompt import build_context, system_prompt
+from .completion import FolderGoal, folder_demo, folder_shortcut, navigation_target
+from .prompt import NAVIGATION_CHECK, build_context, folder_hint, system_prompt
 from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
@@ -300,6 +302,13 @@ def chord_keys(keys: list[str]) -> set[str]:
     return out - {"fn", "globe"}
 
 
+def opens_by_double_click(cmd: Command) -> bool:
+    """Both spellings produce the same two left clicks on the client."""
+    return cmd.verb == "double" or (
+        cmd.verb == "click" and cmd.args.get("button") == "left" and cmd.args.get("count") == 2
+    )
+
+
 def private_drive_shortcut(cmd: Command, platform: str | None = None) -> bool:
     """True for a `press` Private Drive refuses: a system-wide shortcut, or
     on macOS a screenshot chord."""
@@ -409,6 +418,17 @@ class Brain:
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
         frame_ready: Callable[[Frame], bool] | None = None,
     ):
+        self.completion_trace: Callable[[str], None] | None = None
+        self._trace_start = 0.0
+        self._trace_turn = 0
+        self._demo_lines: list[str] = []
+        self._planned_folder: FolderGoal | None = None
+        self._folder_request = False
+        self._navigation = False
+        self._observing = False
+        self._last_check_seq = -1
+        self._folder_goal: FolderGoal | None = None
+        self._verify_only = False
         self.provider = provider
         # (reason, brain time the hold was reported) while the client holds
         # screen frames, else None (server/session.py). No turn plans on, and
@@ -527,6 +547,7 @@ class Brain:
         # Repeated-step guard: the action lines of this turn and of the last
         # turn that acted, and how many turns in a row repeated them.
         self._turn_actions: list[str] = []
+        self._turn_arrows: list[str] = []  # successful plain arrow presses, with aliases normalized
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
         # Turns in a row that ran nothing because every line was refused, or
@@ -543,6 +564,14 @@ class Brain:
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
 
     # ------------------------------------------------------------------ utils
+    def _progress(self, **fields: str | int | float | None) -> None:
+        # Only call with internal labels and numbers. No command arguments,
+        # window text, provider output or screenshots in the desktop log.
+        if self.completion_trace is not None:
+            ms = round((self.clock.now() - self._trace_start) * 1000)
+            details = " ".join(f"{k}={v}" for k, v in fields.items())
+            self.completion_trace(f"turn={self._trace_turn} elapsed_ms={ms} {details}")
+
     def _log(self, type_: str, **fields) -> None:
         if self.telemetry:
             self.telemetry.event(type_, **fields)
@@ -594,6 +623,8 @@ class Brain:
             self.task_from_partial = False
             if text.strip() != self.task.strip():
                 self.feedback.append(f"The user finished speaking; full request: {text!r}")
+                self._planned_folder = None
+                self._folder_request = self._navigation = self._observing = False
                 self.task = text
 
     def _cursor_px(self, frame: Frame) -> tuple[int, int] | None:
@@ -1509,6 +1540,9 @@ class Brain:
             # and in dry-run nothing reaches the desktop (the app's Dry-run
             # client answers ok with no input posted).
             self._actions_run += 1
+            keys = cmd.args["keys"] if cmd.verb == "press" else []
+            if not held and len(keys) == 1 and keys[0] in {"left", "right", "up", "down"}:
+                self._turn_arrows.append(keys[0])
         if moves_focus(cmd):
             self._note_focus_moved()
         if res.error is None:
@@ -1526,10 +1560,29 @@ class Brain:
             if res.error is None:
                 self._copied_this_turn |= cmd.verb == "copy" and not self.cfg.dry_run
             # A clipboard write cannot confirm an earlier click.
-            if res.error is None and cmd.verb != "copy":
+            navigation = self._navigation and (
+                opens_by_double_click(cmd) or (cmd.verb == "press" and chord_keys(cmd.args["keys"]) == {"cmd", "o"})
+            )
+            uncertain = navigation and res.error in ("press_unverified", "no acknowledgement")
+            if (res.error is None or uncertain) and cmd.verb != "copy":
+                self._observing = navigation
+                self._folder_goal = (
+                    FolderGoal.from_table(self.task, self.table)
+                    if self._observing and self.table and self.table.frame_seq >= frame.seq
+                    else None
+                )
+                if self._observing:
+                    self._progress(folder_candidate=int(self._folder_goal is not None))
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
+                if uncertain:
+                    self._verify_only = True
+                    timing.extra["verify_only"] = True
+                    timing.extra["error"] = res.error
+                    self._progress(check="pending_navigation", baseline=seq0)
+                    self._finish_timing(timing)
+                    return
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -1759,6 +1812,10 @@ class Brain:
             or (self.frame_ready and frame is not None and not self.frame_ready(frame))
         )
 
+    async def _frame_hints(self, frame: Frame) -> list[str]:
+        """Optional local landmarks, valid only for this exact planner image."""
+        return []
+
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         frames = self.ring.latest(self.cfg.frames_per_turn)
@@ -1834,6 +1891,9 @@ class Brain:
                 "If the target is on another screen, ask the user to select it for input. "
                 "If more than one screen matches, ask which. Screens may have different capture times."
             )
+        landmarks = await self._frame_hints(frame)
+        if landmarks and (self.killswitch.stopped or (self.frame_ready and not self.frame_ready(frame))):
+            return 0, False
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         parts = dict(
@@ -1848,7 +1908,7 @@ class Brain:
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
             transcript=self.transcript,
             cursor_px=cursor_px,
-            hints=self.hints,
+            hints=[*self.hints, *landmarks],
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=table.lines(self.space) if table else None,
@@ -1857,6 +1917,26 @@ class Brain:
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )
         context = build_context(**parts, guide_points=points)
+        self._demo_lines = []
+        if self._folder_request and table and table.frame_seq >= frame.seq and not self._actions_run:
+            goal = FolderGoal.from_table(self.task, table)
+            if goal:
+                row = goal.row_id(table)
+                shortcut = folder_shortcut(self.task)
+                self._planned_folder = goal
+                point = table.center(row, self.space)
+                if self.cfg.guide or self.cfg.dry_run:
+                    self._demo_lines = folder_demo(
+                        row,
+                        point,
+                        guide=self.cfg.guide,
+                        shortcut=shortcut,
+                        chinese=self.cfg.language.startswith("zh") or bool(re.search(r"[一-鿿]", self.task)),
+                    )
+                else:
+                    hint = folder_hint(row, shortcut, point)
+                    context = build_context(**{**parts, "hints": [*self.hints, hint]}, guide_points=points)
+                self._progress(hint="shortcut" if shortcut else "folder", row=row)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
             **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
@@ -1902,6 +1982,8 @@ class Brain:
         n_cmds = 0
         held_verbs: set[str] = set()
         watchers: list[asyncio.Task] = []
+        stream_ended = asyncio.Event()
+        last_step = 0
 
         async def dispatcher() -> None:
             while True:
@@ -1911,7 +1993,37 @@ class Brain:
                 cmd, timing, assessment, plan = item
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
+                # A single identified folder has already received its open
+                # gesture. Do not act again on the old list while it changes.
+                if self._verify_only or (self._observing and self._folder_goal and cmd.verb in MUTATING):
+                    assessment.cancel()
+                    continue
+                if cmd.verb == "wait" and self._observing and not self._stopping():
+                    # Only trailing waits may be folded into _settle. A wait
+                    # before another action must keep its original ordering.
+                    await stream_ended.wait()
+                    if timing.index > last_step:
+                        assessment.cancel()
+                        self._turn_verbs.add("wait")
+                        self._progress(wait="observe", requested_ms=cmd.args["ms"])
+                        continue
                 await self._dispatch(cmd, timing, frame, assessment, plan)
+                if self.completion_trace is not None:
+                    clocks = timing.clocks()
+                    self._progress(
+                        action=cmd.verb,
+                        frame=frame.seq,
+                        transport_ms=clocks["transport"],
+                        inference_ms=clocks["inference"],
+                        dispatch_ms=clocks["dispatch"],
+                        skipped=int(
+                            bool(
+                                timing.extra.get("skipped")
+                                or (timing.extra.get("error") and not timing.extra.get("verify_only"))
+                                or timing.extra.get("verdict") == "deny"
+                            )
+                        ),
+                    )
                 if self.killswitch.stopped or timing.extra.get("skipped"):
                     continue  # the lines left in the queue are skipped as interrupted
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
@@ -1928,7 +2040,17 @@ class Brain:
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+
+        # Local demonstrations still pass the ordinary parser, gate, mode
+        # restrictions and client receipts. No simulated step may run live.
+        async def demonstration():
+            yield "\n".join(self._demo_lines) + "\n"
+
+        stream = (
+            demonstration()
+            if self._demo_lines
+            else self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+        )
         line_start: float | None = None
         stopped = False
         text_parts: list[str] = []
@@ -1943,7 +2065,7 @@ class Brain:
         skipped: list[str] = []
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued, rejected
+            nonlocal n_cmds, done_queued, rejected, last_step
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
@@ -1964,6 +2086,8 @@ class Brain:
                     rejected = True
                     continue
                 n_cmds += 1
+                if p.verb not in ("wait", "done"):
+                    last_step = n_cmds
                 self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
                 if self._hold is not None:
                     held_verbs.add(p.verb)
@@ -2049,6 +2173,7 @@ class Brain:
                             and len(held_verbs) > 1
                             and held_verbs <= {"answer", "el_answer", "say", "done"}
                         )
+            stream_ended.set()
             queue.put_nowait(None)
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:
@@ -2158,9 +2283,33 @@ class Brain:
                     return True
             return False  # a turn without actions (say, wait) neither repeats nor resets
         self._refused_streak = self._unread_streak = 0
+        latest = self.ring.newest() if len(self._turn_arrows) == len(acts) else None
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+        # A different order or number of arrows evades the exact repeat check.
+        # Report only an unchanged *whole* turn with evidence after its last
+        # press. This is planning feedback, never a reason to reject done.
+        if (
+            latest is not None
+            and changes0 is not None
+            and not moved
+            and not self._stopping()
+            and self._seq_at_mutation is not None
+            and latest.seq > self._seq_at_mutation
+            and self._last_dispatch_t is not None
+            # With a client post time, neither JPEG arrival nor the client's
+            # send time proves the pixels were captured after the key press.
+            and (self._last_dispatch_client_t is None or type(latest.meta.get("captured")) in (int, float))
+            and shows_after(latest, self._last_dispatch_t, self._last_dispatch_client_t)
+            and not self._frames_held_now()
+        ):
+            directions = ", ".join(dict.fromkeys(self._turn_arrows))
+            self.feedback.append(
+                f"No visible screen change after arrow keys ({directions}). "
+                "If you expected movement, avoid repeating those directions on this screen. "
+                "Check for a different direction that fits the request, or stop and explain the obstacle."
+            )
         if acts == self._prev_actions and not moved:
             self._repeat_streak += 1
         else:
@@ -2282,6 +2431,13 @@ class Brain:
                 self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
             )
             moved = self._moved_since_mutation(self._last_posted_client_t)
+            if self.completion_trace is not None:
+                latest = self.ring.newest()
+                newer = latest is not None and self._seq_at_mutation is not None and latest.seq > self._seq_at_mutation
+                observation = "changed" if changed is not None or moved else "no_change" if newer else "no_frame"
+                self._progress(
+                    observation=observation, frame=getattr(latest, "seq", None), baseline=self._seq_at_mutation
+                )
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
                 if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
@@ -2291,7 +2447,7 @@ class Brain:
                         "In web browsers or background mode, Return may not submit the form: "
                         "try clicking the Search or Submit button or focusing the field first."
                     )
-                elif cmd.verb in ("click", "double", "el_press"):
+                elif self._observing or cmd.verb in ("click", "double", "el_press"):
                     no_change = True
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "
@@ -2396,6 +2552,70 @@ class Brain:
             return None
         return f'"{self._opened}" is not in front (the frontmost app is "{front}")'
 
+    async def _folder_result(self, result: RunResult) -> bool:
+        """Finish only on a matching transition in the same private view."""
+        goal = self._folder_goal
+        if not (goal and self._observing and self.elements and self._seq_at_mutation is not None):
+            return False
+        if self._stopping() or self._frames_held_now() or self._refused_turn:
+            return False
+        frame = self.ring.newest()
+        if not frame or (
+            not self._verify_only and (frame.seq <= self._seq_at_mutation or not self._navigation_changed())
+        ):
+            result.status = "unverified"
+            result.error = (
+                "No new screen frame after the input."
+                if not frame or frame.seq <= self._seq_at_mutation
+                else "The directory did not visibly change."
+            )
+            self._progress(check="folder_unconfirmed")
+            return True
+        # A frame can precede the AX read, and a navigation animation can
+        # produce another frame while that read is in flight.
+        # Selection may be visible before navigation. Use one observation
+        # budget; a heartbeat never renews it.
+        deadline = self.clock.now() + (self.cfg.app_response_timeout_s if self._verify_only else 0.6)
+        while not self._stopping() and not self._frames_held_now():
+            remaining = deadline - self.clock.now()
+            if remaining <= 0:
+                break
+            if self._verify_only and (frame.seq <= self._seq_at_mutation or not self._navigation_changed()):
+                frame = await self.ring.wait_for(lambda f, seq=frame.seq: f.seq > seq, remaining)
+                if frame is None:
+                    break
+                continue
+            table = await self.elements.wait_for(frame.seq, frame.width, frame.height, timeout=remaining)
+            latest = self.ring.newest()
+            if latest is None or self._stopping() or self._frames_held_now():
+                return False
+            # A newer frame can arrive during the AX read. Inspect it now,
+            # even if the window settles and no further frame ever arrives.
+            if latest.seq > frame.seq and (not table or table.frame_seq < latest.seq):
+                frame = latest
+                continue
+            if table and table.frame_seq == latest.seq and self._navigation_changed() and goal.matches(table):
+                self._progress(check="folder_transition", frame=latest.seq)
+                result.status = "done"
+                chinese = self.cfg.language.startswith("zh") or re.search(r"[一-鿿]", self.task)
+                result.summary = "已打开目标文件夹" if chinese else "Opened the requested folder."
+                return True
+            frame = await self.ring.wait_for(
+                lambda f, seq=latest.seq: f.seq > seq, max(0.0, deadline - self.clock.now())
+            )
+            if frame is None:
+                break
+        if self._stopping() or self._frames_held_now():
+            return False
+        # Do not replay or let a model overrule missing evidence after
+        # the exact named folder has already received an open command.
+        self._progress(check="folder_unconfirmed")
+        result.status, result.error = "unverified", "Could not confirm the requested folder opened."
+        return True
+
+    def _navigation_changed(self) -> bool:
+        return self._moved_since_mutation(self._last_posted_client_t) and not self._frames_held_now()
+
     async def _early_done(self) -> float | None:
         """step_done about the whole task on the settled frame."""
         if self._frames_held_now():
@@ -2405,9 +2625,14 @@ class Brain:
             return None
         if self._app_check():
             return 0.0
+        if self._observing:
+            if not self._navigation_changed():
+                return 0.0
+            self._last_check_seq = frame.seq
         answers = await self._decide(
             [dq.step_done()],
             text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
+            + ("\n" + NAVIGATION_CHECK if self._navigation else "")
             + await self._app_state(frame),
             images=[frame],
         )
@@ -2433,7 +2658,12 @@ class Brain:
             return None
         answers = await self._decide(
             [dq.step_done()],
-            text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
+            text=(
+                f"Task: {self.task}\n{NAVIGATION_CHECK}\nUnverified planner report: {quote(summary)}"
+                if self._navigation
+                else f"Task: {self.task}\nExpected effect: {summary}"
+            )
+            + await self._app_state(frame),
             images=[frame],
         )
         if not answers or answers[0].probability is None:
@@ -2467,6 +2697,21 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        self._planned_folder = None
+        self._verify_only = False
+        self._observing = False
+        # Resolving a visible target is independent of permission to operate it.
+        self._folder_request = (
+            self.cfg.app_client
+            and resolve_platform(self.cfg.platform) == "macos"
+            and navigation_target(task) is not None
+        )
+        self._navigation = (
+            self._folder_request
+            and (self.cfg.background or self.cfg.private_drive)
+            and not self.cfg.dry_run
+            and not self.cfg.guide
+        )
         start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
@@ -2482,6 +2727,7 @@ class Brain:
             )
         utterance = self.transcript[-1] if self.transcript else task
         await self.ground_target(utterance, self.ring.newest() or first)
+        self._trace_start = start
         result = RunResult("max_turns")
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
@@ -2509,6 +2755,8 @@ class Brain:
                 self.print(f"stopped: {result.error}")
                 break
             turn += 1
+            self._trace_turn = turn
+            self._progress(phase="plan", frame=getattr(self.ring.newest(), "seq", None))
             early = None
             early_verified_p: float | None = None
             if (
@@ -2532,6 +2780,7 @@ class Brain:
             self._stroke_capped = False
             self._turn_verbs = set()
             self._turn_actions, self._repeat_blocked = [], []
+            self._turn_arrows = []
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0
@@ -2547,6 +2796,7 @@ class Brain:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     raise
+                self._progress(check="early", score=p, threshold=self.cfg.early_done_threshold)
                 if p is not None and p >= self.cfg.early_done_threshold:
                     if not self._held_reply or self._stopping():
                         turn_task.cancel()
@@ -2621,6 +2871,43 @@ class Brain:
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
+            if self._navigation and self._planned_folder and not self._observing and not self._stopping():
+                # A preliminary click can select a row without entering it.
+                # Check any actual effect at the end of the batch so a following
+                # Command-O in the same turn is still allowed.
+                if self._turn_mutated and self._last_mutating_cmd is not None:
+                    self._folder_goal = self._planned_folder
+                    self._observing = True
+                elif self._done_summary is not None:
+                    self._progress(check="folder_no_input")
+                    result.status, result.error = "unverified", "No evidence of opening the requested folder."
+                    break
+            if self._demo_lines:
+                # A preview is verified by acknowledgement, never by waiting
+                # for a change to an app we deliberately did not operate.
+                steps = [t for t in self.timings if t.turn == turn]
+                if (
+                    self._stopping()
+                    or len(steps) != len(self._demo_lines)
+                    or any(
+                        t.extra.get("error") or t.extra.get("skipped") or t.extra.get("verdict") == "deny"
+                        for t in steps
+                    )
+                ):
+                    result.status, result.error = "unverified", "Could not confirm the folder demonstration."
+                else:
+                    result.status = "done"
+                    result.summary = self._done_summary or " ".join(self.said[-1:])
+                    self._progress(check="folder_guide" if self.cfg.guide else "folder_preview")
+                break
+            if self._verify_only:
+                # Never ask the planner to replay an input whose effect is unknown.
+                if not await self._folder_result(result):
+                    if self._stopping():
+                        result.status, result.summary = "stopped", self.killswitch.reason or "interrupted"
+                    else:
+                        result.status, result.error = "unverified", "Could not verify the requested directory."
+                break
             # A note, wait or clear may run even when the answer cannot be shown.
             showed = self._guide_reply if self._answer_refused else self._showed
             if self.cfg.guide and showed and (self._done_summary is not None or not self._inspected):
@@ -2644,7 +2931,10 @@ class Brain:
                 # A held answer did not change the frame that step_done just verified.
                 if self._turn_mutated:
                     early_verified_p = None
-                if early_verified_p is None and (self.cfg.verify_done or acted) and await self._settle():
+                unchanged = early_verified_p is None and (self.cfg.verify_done or acted) and await self._settle()
+                if await self._folder_result(result):
+                    break
+                if unchanged:
                     # The done turn's own action changed nothing on screen
                     # (public #624): that is not done, whatever the summary says.
                     self.print("done refused: the last action changed nothing on screen")
@@ -2668,8 +2958,12 @@ class Brain:
                     result.error = "model said done but its last action changed nothing on screen (no turns left)"
                     break
                 p = early_verified_p
+                if self._observing and not self._navigation_changed():
+                    result.status, result.error = "unverified", "No visible navigation after the input."
+                    break
                 if p is None and self.cfg.verify_done:
                     p = await self._verify_done(summary)
+                    self._progress(check="explicit", score=p, threshold=self.cfg.done_threshold)
                 result.verified_p = p
                 if self.cfg.verify_done and not self.cfg.dry_run and p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
@@ -2709,8 +3003,20 @@ class Brain:
                 break
             # Let the screen react before the next observation.
             await self._settle()
+            if await self._folder_result(result):
+                break
+            if self._observing and self._turn_verbs == {"wait"} and not self._stopping():
+                # Recheck a delayed transition even when this turn had no
+                # mutating command. Heartbeats do not justify more planning.
+                fresh = any(f.changed and f.seq > self._last_check_seq for f in self.ring.latest(16))
+                if fresh and self._navigation_changed():
+                    self._turn_mutated = True
+                else:
+                    result.status, result.error = "unverified", "No new evidence of navigation while waiting."
+                    break
             if self._after_repeat(changes0, result):
                 break
+        self._progress(status=result.status)
         result.turns = turn
         # Clocks still waiting for a screen change are not worth waiting for.
         for w in self._watchers:

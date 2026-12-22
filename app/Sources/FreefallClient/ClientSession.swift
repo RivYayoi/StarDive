@@ -42,9 +42,8 @@ public struct SessionConfig {
     /// Without an overlay (stardive-client), confirmations are answered by this policy.
     public var autoConfirm: Bool? = nil
     public var staleMs: Double = 1500
-    /// The companion flies to each pointer or element action. It flies
-    /// alongside the action: the action never waits for it to land.
-    public var flyToTargets = true
+    /// Show a static target during safety review.
+    public var previewTargets = true
     /// Stop a running command when the user touches the mouse or keyboard.
     /// nil = by mode: on for drive and dry-run, off for background (the user
     /// keeps working while StarDive acts inside another app; Esc twice still
@@ -327,6 +326,7 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = StarDive.capabilities
+        if supportsSingleWindow { c.append("input.single_window") }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
@@ -335,6 +335,12 @@ public final class ClientSession {
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
         }
         return c
+    }
+
+    private var supportsSingleWindow: Bool {
+        config.mode == .background && config.captureEnabled && config.isPrivate && config.linkedDisplays == nil
+            && config.targetApp?.isEmpty == false
+            && (config.capture.targetApp == nil || config.capture.targetApp == config.targetApp)
     }
 
     // MARK: - Lifecycle
@@ -583,6 +589,7 @@ public final class ClientSession {
     private var surfaceEpoch: UUID { generationLock.withLock { _surfaceEpoch } }
 
     private func invalidateSharedSurface(_ epoch: UUID = UUID()) {
+        windowProofs.removeAll()
         invalidThrough = history.latest?.seq
         generationLock.withLock { _surfaceEpoch = epoch }
     }
@@ -781,6 +788,7 @@ public final class ClientSession {
     }
 
     private func retireElementTables() {
+        windowProofs.removeAll()
         tableEpoch = UUID()
         tables.removeAll()
         lastTable = nil
@@ -1101,6 +1109,10 @@ public final class ClientSession {
     var tables = ElementTableStore<AXNode>()
     var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int], truncated: Bool)?
     var readingElements = false
+    // Retain recent frame bindings only to distinguish a newer frame from
+    // a changed destination. A superseded frame can never authorize a key.
+    var windowProofs: [UInt32: SingleWindow] = [:]
+    var windowPermission: () -> Bool = { AXPermission.trusted && CGEventPoster.canPost }
     var pendingElements: (seq: UInt32, mapping: Mapping)?
     public private(set) var elementReads: [Double] = []  // ms per table read, for logs and benches
 
@@ -1120,11 +1132,16 @@ public final class ClientSession {
         }
         readingElements = true
         let epoch = tableEpoch
+        let inputEpoch = generation
+        let surface = surfaceEpoch
         let target = config.targetApp
+        let single = supportsSingleWindow
         axWork.async { [weak self] in
             let t0 = Date()
             let app = AXSearch.app(target: target, bound: bound)
             let (entries, truncated) = ElementReader.table(of: app, mapping: mapping)
+            let window = single && !truncated && !entries.isEmpty
+                ? bound.flatMap { SingleWindow.read($0, display: mapping.display) } : nil
             let ms = Date().timeIntervalSince(t0) * 1000
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -1132,6 +1149,14 @@ public final class ClientSession {
                 self.elementReads.append(ms)
                 if self.elementReads.count > 200 { self.elementReads.removeFirst(100) }
                 if epoch == self.tableEpoch && !self.stopped {
+                    if single, self.generation == inputEpoch, self.surfaceEpoch == surface {
+                        if let window {
+                            self.windowProofs[seq] = window
+                            if self.windowProofs.count > 4, let first = self.windowProofs.keys.min() {
+                                self.windowProofs[first] = nil
+                            }
+                        } else { self.windowProofs.removeAll() }
+                    }
                     self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated)
                 }
                 if let next = self.pendingElements {
@@ -1339,7 +1364,11 @@ public final class ClientSession {
                     }
                     return
                 }
-                queue += fresh.map { var w = $0; if w.frame_seq == nil { w.frame_seq = c.frame_seq }; return w }
+                queue += fresh.map { cmd in
+                    var w = cmd
+                    if w.frame_seq == nil && w.single_window == nil { w.frame_seq = c.frame_seq }
+                    return w
+                }
                 pump()
             }
         case EventType.safetyStarted, EventType.safetyFinished:
@@ -1348,7 +1377,7 @@ public final class ClientSession {
                 events.safety(s, env.type == EventType.safetyFinished)
                 // Blocked, or allowed and then not sent after all (stale target,
                 // repeat guard): no click comes, so the Drop goes back now.
-                if s.outcome == "block" || s.withdrawn == true { overlay?.model.cancelPreview() }
+                if s.outcome == "block" || s.withdrawn == true { overlay?.model.cancelPreview(commandID: s.cmd_id) }
                 if s.outcome == "block" { overlay?.model.showError(s.reason ?? "Blocked for safety") }  // showError fits it in 40
             }
         case EventType.confirmRequest:
@@ -1472,16 +1501,11 @@ public final class ClientSession {
         }
     }
 
-    /// The gate is deciding a line that acts at a point: fly the Drop there
-    /// now, so the user sees where it will act before the decision lands.
-    /// Feedback only: nothing is posted until the line itself arrives, and
-    /// the preview lands with no click ripple. A block, a declined or timed
-    /// out confirmation, a withdrawn line or Stop takes it back
-    /// (`BuddyModel.cancelPreview`).
+    /// Feedback only. Dispatch or cancellation dismisses the marker.
     func preview(_ s: SafetyEvent) {
-        guard !takeoverPending, !stopped, config.flyToTargets, let o = overlay,
+        guard !takeoverPending, !stopped, config.previewTargets, let o = overlay,
               let p = Self.previewPoint(s, mapping: s.frame_seq.flatMap { frames[$0] } ?? latest) else { return }
-        o.model.preview(to: p)
+        o.model.preview(to: p, commandID: s.cmd_id)
     }
 
     /// The global point a `computer.safety.started` target names, or nil.
@@ -1594,7 +1618,7 @@ public final class ClientSession {
         }
     }
 
-    /// Show a point or `clear`. The overlay flies, the real pointer never moves.
+    /// Show a point or `clear`. The real pointer never moves.
     /// Draw lines go through `runDraw`, which can refuse them.
     func show(_ c: Command, mapping: Mapping?, outcome out: ExecOutcome) {
         guard let mark = Self.mark(for: c, mapping: mapping, area: out.area, at: out.cursor) else { return }
@@ -1609,7 +1633,7 @@ public final class ClientSession {
         case "point":
             guard let p = mark.point else { return }
             o.model.point(to: p)
-            var below = p.y + 34  // under the companion, which lands on the point
+            var below = p.y + 34  // under the guide marker
             if let r = mark.rect, r.width > 2, r.height > 2 {  // an element: outline it too
                 try? store.add(DrawItem(spec: DrawSpec(shape: .box), place: DrawPlacement(rect: r.insetBy(dx: -4, dy: -4)), start: now))
                 below = max(below, r.maxY + 8)
@@ -1704,12 +1728,11 @@ public final class ClientSession {
                     done(ExecOutcome(ok: false, error: "draw_secure_field: never drawn over a password field", via: "none"))
                     return
                 }
-                var start = BuddyModel.now
+                let start = BuddyModel.now
                 var drawTime = 0.45
                 if spec.shape.isInk || spec.shape == .stroke {
                     let speed = Double(spec.speed ?? (spec.shape == .marker ? 900 : spec.shape == .stroke ? 1400 : 700))
                     drawTime = Polyline.duration(place.points, speed: speed)
-                    if spec.shape.isInk { start += o.model.trace(place.points, duration: drawTime) }
                 }
                 let item = DrawItem(spec: spec, place: place, start: start, drawTime: drawTime, window: win?.id,
                                     onElement: element != nil)
@@ -1800,6 +1823,7 @@ public final class ClientSession {
         waitingForDisplay = nil
         let cmd = queue.removeFirst()
         inFlight = cmd
+        overlay?.model.cancelPreview(commandID: cmd.cmd_id)
         busy = true
         events.commandBegan(cmd)
         if refuseTarget {
@@ -1833,6 +1857,33 @@ public final class ClientSession {
         }
         let frameDeadline: Double?
         let surface = surfaceEpoch
+        let windowCheck: ((ProcessIdentity) -> Executor.WindowCheck)?
+        if let required = cmd.single_window {
+            guard required, supportsSingleWindow, backend.mode == .background, cmd.mode == "background",
+                  cmd.target == nil, cmd.element == nil, cmd.ax_only == nil, cmd.open_folder == nil,
+                  cmd.after_click == nil, cmd.image == nil,
+                  ["press left", "press right", "press up", "press down"].contains(cmd.line),
+                  let seq = cmd.frame_seq, let original, original == latest, framesHeld == nil,
+                  let frame = history.entries.first(where: { $0.seq == seq }), invalidThrough.map({ seq > $0 }) ?? true,
+                  let proof = windowProofs.removeValue(forKey: seq) else {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
+            let deadline = frame.ts + history.staleMs / 1000
+            windowCheck = { [weak self] target in
+                guard let self, target == proof.target,
+                      SingleWindow.waitForPlainKey(allowed: {
+                          self.generation == ticket && self.surfaceEpoch == surface && self.clock.now() <= deadline
+                      }), proof.stillFocused(), self.windowPermission(),
+                      self.displayStillShared(original.display) else { return .denied }
+                return self.generationLock.withLock {
+                    guard self._generation == ticket, self._surfaceEpoch == surface,
+                          let latest = self._history.latest, latest.seq >= seq,
+                          self.clock.now() <= deadline else { return .denied }
+                    return latest.seq == seq ? .ready : .advanced
+                }
+            }
+        } else { windowCheck = nil }
         let needsView = command.isMutating || command.point != nil || command.isShow
         if let selected = config.linkedDisplays, needsView {
             guard let original, let seq = cmd.frame_seq, original == latest, framesHeld == nil,
@@ -1845,6 +1896,21 @@ public final class ClientSession {
         }
         let liveID = seedLive ? cmd.cmd_id : nil
         let directPixels = (seedLive || linkedSelection != nil) && command.point != nil && !command.isGuideSafe
+        // A bound directory gesture requires both a table entry and a
+        // point. Never degrade a missing reference to a pixel double-click.
+        let folder: ElementEntry<AXNode>?
+        if let ref = cmd.open_folder {
+            guard backend.mode == .background || (backend.mode == .drive && config.isPrivate),
+                  !seedLive, !directPixels, linkedSelection == nil,
+                  cmd.mode == backend.mode.rawValue, cmd.element == nil, cmd.after_click == nil,
+                  cmd.ax_only != true, framesHeld == nil, let original, original == latest,
+                  Executor.isFolderGesture(command), ref.n > 0,
+                  let entry = tables.lookup(table: ref.table, n: ref.n) else {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
+            folder = entry
+        } else { folder = nil }
         if let prior = cmd.after_click {
             guard case .type = command, seedLive, backend.mode == .background,
                   prior == reports.command, framesHeld == nil, let original, original == latest,
@@ -1895,8 +1961,7 @@ public final class ClientSession {
             return
         }
         if command.isShow {
-            // Point and ink: the executor checks the mode (and posts nothing),
-            // then the overlay shows it; the ack does not wait for the flight.
+            // The executor checks the mode and posts nothing.
             let out = backend.execute(command, mapping: mapping)
             if out.ok, case .draw(let d) = command {
                 runDraw(cmd, d, mapping: mapping, element: nil, ticket: ticket)
@@ -1905,11 +1970,6 @@ public final class ClientSession {
             if out.ok { show(command, mapping: mapping, outcome: out) }
             finish(cmd, out)
             return
-        }
-        // The action runs now; the Drop flies to the target alongside it.
-        if let pt = command.point, let m = mapping, let o = overlay, config.flyToTargets {
-            let g = m.toGlobal(Double(pt.x), Double(pt.y))
-            o.model.fly(to: CGPoint(x: g.x, y: g.y))
         }
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
@@ -1926,7 +1986,8 @@ public final class ClientSession {
             } else {
                 guard self.generation == ticket else { return }
                 out = backend.execute(command, mapping: mapping, directPixels: directPixels,
-                                      commandID: liveID, afterClick: cmd.after_click)
+                                      commandID: liveID, afterClick: cmd.after_click,
+                                      folder: folder, singleWindow: windowCheck)
             }
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
@@ -1946,9 +2007,6 @@ public final class ClientSession {
             return
         }
         let mapping = latest
-        if let o = overlay, let c = entry.snapshot.center, config.flyToTargets, !command.isShow {
-            o.model.fly(to: CGPoint(x: c.x, y: c.y))
-        }
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
@@ -1986,7 +2044,7 @@ public final class ClientSession {
         // it then shows the error without the name.
         if let note = out.localNote {
             events.log("cmd \(cmd.cmd_id): \(note)")
-            if let o = overlay { o.model.showError(o.visibleToCapture ? "Blocked by another app" : note) }
+            overlay?.model.showError(config.capture.includeOwnWindows ? "Blocked by another app" : note)
         }
         events.commandDone(cmd, out)
         if !queue.isEmpty {
@@ -2042,6 +2100,7 @@ public final class ClientSession {
         inFlight = nil
         busy = false
         generation = UUID()
+        windowProofs.removeAll()
         reports.discardRead()
         simulation.cancel()
         executor.cancel()

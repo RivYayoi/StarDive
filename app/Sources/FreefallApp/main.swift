@@ -8,7 +8,7 @@ import SwiftUI
 // StarDive hosts one on-demand desktop surface and secondary utility windows.
 //
 //   StarDive.app                      normal launch
-//   FreefallApp --shot popover|onboarding|settings|history [--theme light|dark] [--frame-file PATH]
+//   FreefallApp --shot island|popover|onboarding|settings|privacy|history [--theme light|dark] [--frame-file PATH]
 //                                     render one window with sample data for screenshots
 //                                     (no brain connection, no microphone, no prompts)
 //   StarDive --self-test DIR          onboarding to the Demo model and a dry run with the
@@ -61,7 +61,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        if AppInstallLifecycle.prepareLaunch() == .terminateNow { return }
+        if AppInstallLifecycle.prepareLaunch(onMoveFailed: { [weak self] in self?.finishLaunch() }) == .terminateNow { return }
+        finishLaunch()
+    }
+
+    private func finishLaunch() {
         // Apps a crashed or killed run asked for their accessibility tree go back first.
         try? FileManager.default.createDirectory(at: UpdateController.profile, withIntermediateDirectories: true)
         SecureFieldMask.manualStateFile = UpdateController.profile.appendingPathComponent("manual-accessibility.json")
@@ -104,6 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.show("settings")
         }
         state.showHistory = { [weak self] in self?.show("history") }
+        state.quitApp = { NSApp.terminate(nil) }
         state.runOnboarding = { [weak self] in self?.rerunOnboarding() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         registerShortcuts()
@@ -462,17 +467,23 @@ final class Hotkey {
 // MARK: - Entry
 
 let argv = CommandLine.arguments
-if argv.dropFirst().contains(where: { $0.hasPrefix(ArkKeyImport.flag) }) {
-    let saved = ArkKeyImport.run(arguments: Array(argv.dropFirst()), interactive: isatty(STDIN_FILENO) != 0,
-                                read: { readLine() })
-    print(saved ? "方舟密钥已保存到钥匙串。" : "未导入方舟密钥。")
-    exit(saved ? 0 : 1)
-}
-if argv.dropFirst().contains(where: { $0.hasPrefix(BailianKeyImport.flag) }) {
-    let saved = BailianKeyImport.run(arguments: Array(argv.dropFirst()), interactive: isatty(STDIN_FILENO) != 0,
-                                     read: { readLine() })
-    print(saved ? "千问密钥已保存到钥匙串。" : "未导入千问密钥。")
-    exit(saved ? 0 : 1)
+if argv.dropFirst().contains(where: { $0.hasPrefix(ArkKeyImport.flag) || $0.hasPrefix(BailianKeyImport.flag) }) {
+    if RaixisAccount.isRaixisOnly(edition: .current) {
+        fputs("StarDive 仅支持锐识账号登录，不再支持导入第三方 API 密钥。请在应用内登录锐识账号或运行 stardive login。\n", stderr)
+        exit(2)
+    }
+    if argv.dropFirst().contains(where: { $0.hasPrefix(ArkKeyImport.flag) }) {
+        let saved = ArkKeyImport.run(arguments: Array(argv.dropFirst()), interactive: isatty(STDIN_FILENO) != 0,
+                                    read: { readLine() })
+        print(saved ? "方舟密钥已保存到钥匙串。" : "未导入方舟密钥。")
+        exit(saved ? 0 : 1)
+    }
+    if argv.dropFirst().contains(where: { $0.hasPrefix(BailianKeyImport.flag) }) {
+        let saved = BailianKeyImport.run(arguments: Array(argv.dropFirst()), interactive: isatty(STDIN_FILENO) != 0,
+                                         read: { readLine() })
+        print(saved ? "千问密钥已保存到钥匙串。" : "未导入千问密钥。")
+        exit(saved ? 0 : 1)
+    }
 }
 let app = NSApplication.shared
 if let i = argv.firstIndex(of: "--render-catalog"), i + 1 < argv.count {
@@ -480,7 +491,7 @@ if let i = argv.firstIndex(of: "--render-catalog"), i + 1 < argv.count {
 } else if let i = argv.firstIndex(of: "--render-onboarding"), i + 1 < argv.count {
     exit(MainActor.assumeIsolated { OnboardingRender.run(to: argv[i + 1]) } ? 0 : 1)
 } else if let i = argv.firstIndex(of: "--shot"), i + 1 < argv.count {
-    Shots.run(name: argv[i + 1], argv: argv)
+    MainActor.assumeIsolated { Shots.run(name: argv[i + 1], argv: argv) }
 } else if let i = argv.firstIndex(of: "--self-test"), i + 1 < argv.count {
     SelfTest.run(outDir: argv[i + 1])
 } else {

@@ -209,66 +209,32 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
 }
 
 #[test]
-fn typing_requires_a_fresh_table_after_a_field_value_changes() {
+fn unsupported_single_window_commands_never_become_plain_keystrokes() {
+    assert!(!CAPABILITIES.contains(&"input.single_window"));
     let (mut c, mut brain, h) = session(Mode::Background, true);
-    h.tree.borrow_mut().push(AxNode {
-        role: "field".into(),
-        value: Some("1".into()),
-        ..button("Quantity", [20, 20, 80, 30], true)
-    });
-    for (seq, value) in [(1, "1"), (2, "10")] {
-        assert!(c.capture_once().unwrap());
-        brain.expect("media");
-        brain.expect("media.frame.meta");
-        let table = brain.expect("ax.elements");
-        assert_eq!(table["elements"][0]["value"], value);
-        // Only the value changes between capture and the first insert.
-        h.tree.borrow_mut()[0].value = Some("10".into());
-        let r = command(
-            &mut brain,
-            &mut c,
-            json!([{"cmd_id": format!("c{seq}"), "line": "type #1 \"0\"", "frame_seq": seq,
-                    "mode": "background", "element": {"table": table["table"], "n": 1}}]),
-        );
-        if seq == 1 {
-            assert_eq!(r[0]["error"], "stale_target");
-            assert!(h.acted.borrow().is_empty());
-        } else {
-            assert_eq!(r[0]["observed"]["via"], "ax-insert");
-            assert_eq!(h.acted.borrow().len(), 1);
-        }
-    }
-}
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    assert_eq!(brain.expect(ev::FRAME_META)["windows"], 1);
+    brain.expect(ev::AX_ELEMENTS);
 
-#[test]
-fn an_insert_must_reconfirm_a_value_the_planner_saw() {
-    for before in [Some("1"), Some(""), None] {
-        let (mut c, mut brain, h) = session(Mode::Background, true);
-        h.tree.borrow_mut().push(AxNode {
-            role: "field".into(),
-            value: before.map(str::to_owned),
-            ..button("Quantity", [20, 20, 80, 30], true)
-        });
-        assert!(c.capture_once().unwrap());
-        brain.expect("media");
-        brain.expect("media.frame.meta");
-        let table = brain.expect("ax.elements");
-        h.tree.borrow_mut()[0].value = None;
-        let r = command(
-            &mut brain,
-            &mut c,
-            json!([{"cmd_id": "c1", "line": "type #1 \"0\"", "frame_seq": 1,
-                    "mode": "background", "element": {"table": table["table"], "n": 1}}]),
-        );
-        assert_eq!(h.ax_reads.borrow().len(), 2);
-        if before.is_some() {
-            assert_eq!(r[0]["error"], "stale_target");
-            assert!(h.acted.borrow().is_empty());
-        } else {
-            assert_eq!(r[0]["observed"]["via"], "ax-insert");
-            assert_eq!(h.acted.borrow().len(), 1);
-        }
+    let plain = json!({"cmd_id": "plain", "line": "press left", "frame_seq": 1, "mode": "background"});
+    for value in [json!(true), json!(false), Value::Null, json!("true"), json!(1)] {
+        let mut guarded = plain.clone();
+        guarded["single_window"] = value;
+        guarded["cmd_id"] = json!("guarded");
+        let r = command(&mut brain, &mut c, json!([guarded]));
+        assert_eq!(r[0]["ok"], false);
+        assert_eq!(r[0]["error"], "stale_target");
+        assert!(h.posted.borrow().is_empty());
     }
+
+    // Even an invalid guarded wait is rejected before it can delay the queue.
+    let wait = json!({"cmd_id": "wait", "line": "wait 10000", "single_window": true});
+    let r = command(&mut brain, &mut c, json!([wait, plain]));
+    assert_eq!(r[0]["error"], "stale_target");
+    assert_eq!(r[1]["cmd_id"], "plain");
+    assert_eq!(r[1]["ok"], true);
+    assert_eq!(h.posted.borrow().len(), 2);
 }
 
 #[test]
@@ -380,6 +346,69 @@ fn background_refuses_focus_stealing_element_lines_and_says_why() {
     let acted = h.acted.borrow();
     assert_eq!(acted.len(), 2, "the refused lines never reached the backend: {acted:?}");
     assert!(acted.iter().all(|(_, a)| *a != AxAction::Focus));
+}
+
+#[test]
+fn typing_requires_a_fresh_table_after_a_field_value_changes() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().push(AxNode {
+        role: "field".into(),
+        value: Some("1".into()),
+        ..button("Quantity", [20, 20, 80, 30], true)
+    });
+    for (seq, value) in [(1, "1"), (2, "10")] {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(table["elements"][0]["value"], value);
+        // Only the value changes between capture and the first insert.
+        h.tree.borrow_mut()[0].value = Some("10".into());
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": format!("c{seq}"), "line": "type #1 \"0\"", "frame_seq": seq,
+                    "mode": "background", "element": {"table": table["table"], "n": 1}}]),
+        );
+        if seq == 1 {
+            assert_eq!(r[0]["error"], "stale_target");
+            assert!(h.acted.borrow().is_empty());
+        } else {
+            assert_eq!(r[0]["observed"]["via"], "ax-insert");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn an_insert_must_reconfirm_a_value_the_planner_saw() {
+    for before in [Some("1"), Some(""), None] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        h.tree.borrow_mut().push(AxNode {
+            role: "field".into(),
+            value: before.map(str::to_owned),
+            ..button("Quantity", [20, 20, 80, 30], true)
+        });
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        h.tree.borrow_mut()[0].value = None;
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": "type #1 \"0\"", "frame_seq": 1,
+                    "mode": "background", "element": {"table": table["table"], "n": 1}}]),
+        );
+        assert_eq!(h.ax_reads.borrow().len(), 2);
+        if before.is_some() {
+            assert_eq!(r[0]["error"], "stale_target");
+            assert!(h.acted.borrow().is_empty());
+        } else {
+            assert_eq!(r[0]["observed"]["via"], "ax-insert");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
 }
 
 #[test]

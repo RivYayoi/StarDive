@@ -60,6 +60,7 @@ pub enum UserEventKind {
     MouseDown,
     MouseUp,
     MouseMove,
+    PointerMove { x: i32, y: i32 },
     Scroll,
 }
 
@@ -83,7 +84,16 @@ pub enum Decision {
 #[derive(Debug, Clone, Default)]
 pub struct InputArbiter {
     pub kill: KillSwitch,
-    moves: Vec<f64>,
+    moves: Vec<(f64, i32, i32)>,
+    tolerance: PointerTolerance,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PointerTolerance {
+    Sensitive,
+    #[default]
+    Standard,
+    Assistive,
 }
 
 impl InputArbiter {
@@ -91,6 +101,7 @@ impl InputArbiter {
         InputArbiter {
             kill: KillSwitch::new(),
             moves: Vec::new(),
+            tolerance: PointerTolerance::Standard,
         }
     }
     pub fn observe(&mut self, e: UserEvent, agent_busy: bool) -> Decision {
@@ -112,10 +123,23 @@ impl InputArbiter {
         }
         match e.kind {
             UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll => Decision::Interrupt,
-            UserEventKind::MouseMove => {
-                self.moves.retain(|t| e.t - t <= 0.25);
-                self.moves.push(e.t);
-                if self.moves.len() >= 3 {
+            UserEventKind::MouseMove | UserEventKind::PointerMove { .. } => {
+                let (x, y) = match e.kind {
+                    UserEventKind::PointerMove { x, y } => (x, y),
+                    _ => (0, 0),
+                };
+                let assistive = self.tolerance == PointerTolerance::Assistive && e.kind != UserEventKind::MouseMove;
+                let window = if assistive { 0.5 } else { 0.25 };
+                let count = if self.tolerance == PointerTolerance::Sensitive {
+                    2
+                } else {
+                    3
+                };
+                self.moves.retain(|(t, _, _)| e.t - t <= window);
+                self.moves.push((e.t, x, y));
+                let (_, ax, ay) = self.moves[0];
+                let travel = (x as f64 - ax as f64).hypot(y as f64 - ay as f64);
+                if self.moves.len() >= count && (!assistive || travel >= 48.0) {
                     Decision::Interrupt
                 } else {
                     Decision::Ignore
@@ -123,6 +147,13 @@ impl InputArbiter {
             }
             UserEventKind::KeyUp | UserEventKind::MouseUp => Decision::Ignore,
         }
+    }
+}
+
+impl InputArbiter {
+    pub fn set_tolerance(&mut self, value: PointerTolerance) {
+        self.tolerance = value;
+        self.moves.clear();
     }
 }
 
@@ -168,6 +199,25 @@ mod tests {
             tag: 0,
             t,
         }
+    }
+
+    #[test]
+    fn pointer_tolerance_tracks_mac_thresholds() {
+        let event = |x, t| UserEvent {
+            kind: UserEventKind::PointerMove { x, y: 0 },
+            tag: 0,
+            t,
+        };
+        let mut a = InputArbiter::new();
+        a.set_tolerance(PointerTolerance::Sensitive);
+        assert_eq!(a.observe(event(0, 0.0), true), Decision::Ignore);
+        assert_eq!(a.observe(event(1, 0.1), true), Decision::Interrupt);
+        a.set_tolerance(PointerTolerance::Assistive);
+        for x in 0..3 {
+            assert_eq!(a.observe(event(x, x as f64 * 0.15), true), Decision::Ignore);
+        }
+        assert_eq!(a.observe(event(48, 0.48), true), Decision::Interrupt);
+        assert_eq!(a.observe(key(false, 0.6), true), Decision::Interrupt);
     }
 
     #[test]
