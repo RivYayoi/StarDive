@@ -217,12 +217,23 @@ import Testing
         }
         model.state = .working
         var result: ExecOutcome?
-        session.events.commandDone = { _, out in result = out }
+        let clock = session.simulation.clock
+        var completedAt: Double?
+        session.events.commandDone = { _, out in
+            completedAt = clock.now()
+            result = out
+        }
+        let start = clock.now()
         session.queue = [WireCommand(cmdID: "point", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
         session.pump()
         // The action must finish even if the overlay never advances.
         await PointerDispatchTests().waitUntil { result != nil }
         #expect(result?.ok == true && result?.via == "dry-run")
+        // A busy main queue can deliver commandDone well after the executor records the click.
+        let elapsed = try #require(result?.postedAt) - start
+        let completed = try #require(completedAt) - start
+        #expect(elapsed >= 0 && elapsed < 0.15 && elapsed <= completed,
+                "click posted at \(Int(elapsed * 1000)) ms, callback at \(Int(completed * 1000)) ms")
         for offset in [0.0, 0.15, 0.45, 1.3] {
             model.advance(pointer: .zero, now: BuddyModel.now + offset)
             #expect(!model.showsPointer)
