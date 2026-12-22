@@ -10,12 +10,21 @@ from ..commands import element_name, element_role
 from ..elements import MAX_ELEMENTS, ElementTable
 
 
+_POLITE = r"(?:请帮我|请你|请|帮我|麻烦你?(?:帮我)?)?(?:再)?"
+_OPEN = _POLITE + r"(?:打开|点开|进入|open\s+)"
+_BA_OPEN = _POLITE + r"把(.+?)(?:打开|点开)(?:一下)?。?"
+
+
 def navigation_target(task: str) -> str | None:
     # Opt in only for simple requests. A delay, condition or second step is
     # part of the user's instructions, never an optional observation wait.
-    m = re.fullmatch(
-        r"(?:请帮我|请|帮我)?(?:再)?(?:打开|双击|进入|open\s+|double[- ]click\s+)(.+?)。?", task.strip(), re.I
-    )
+    m = re.fullmatch(_OPEN + r"(.+?)。?", task.strip(), re.I)
+    if not m:
+        m = re.fullmatch(_BA_OPEN, task.strip())
+        if m and re.search(r"和|或|都|一起|[、]|不要|别|如果|打开|点开", m[1]):
+            return None
+    if not m:
+        m = re.fullmatch(_POLITE + r"(?:双击|double[- ]click\s+)(.+?)。?", task.strip(), re.I)
     if not m:
         m = re.fullmatch(
             r"(?:选中|选择|select\s+)(.+?)(?:[，, ]*然后按|,? then press)\s*(?:command|cmd|⌘)\s*\+?\s*o[。.]?",
@@ -25,6 +34,10 @@ def navigation_target(task: str) -> str | None:
     if not m:
         return None
     name = m[1].strip()
+    if name.endswith("文件夹吧"):
+        name = name[:-1]
+    if re.fullmatch(r"(?:一下\s*)?(?:它|这一个|那一个|这个|那个)?", name.removesuffix("文件夹").strip()):
+        return None
     if re.search(
         r"等|秒|分钟|延迟|再|然后|接着|之后|并|后|直到|[，,;；。！？?!\n]|"
         r"\b(?:wait|after|then|and|until|for|seconds?|minutes?)\b",
@@ -38,7 +51,7 @@ def navigation_target(task: str) -> str | None:
 def result_only_navigation(task: str) -> bool:
     """Only plain open/enter requests allow a native equivalent gesture."""
     return navigation_target(task) is not None and bool(
-        re.match(r"(?:请帮我|请|帮我)?(?:再)?(?:打开|进入|open\s+)", task.strip(), re.I)
+        re.match(_OPEN, task.strip(), re.I) or re.fullmatch(_BA_OPEN, task.strip())
     )
 
 
@@ -231,12 +244,26 @@ def _requested_name(raw: str) -> tuple[str, bool]:
     return name, quoted
 
 
+def directory_names(raw: str) -> list[str]:
+    """Keep literal alternatives so a speech simplification cannot hide a conflict."""
+    name, quoted = _requested_name(raw)
+    if quoted:
+        return [name]
+    simpler = re.sub(r"^(?:一下\s*)?(?:(?:那个|这个)\s*)?", "", name)
+    if _explicit_folder(raw):
+        simpler = re.sub(r"\s*的?(?:那个|这个)$", "", simpler)
+        simpler = re.sub(r"^(?:叫做|名字叫|名为)\s*", "", simpler)
+    simpler = re.sub(r"(?<=[一-鿿]) +(?=[一-鿿])", "", simpler)
+    return list(dict.fromkeys(n for n in (name, simpler, raw) if n))
+
+
 def _requested_rows(raw: str, elements: list[dict]) -> tuple[str, list[dict], bool]:
     name, quoted = _requested_name(raw)
-    if _explicit_folder(raw) and not quoted and name.startswith(("那个", "这个")) and len(name) > 2:
+    variants = directory_names(raw)
+    if _explicit_folder(raw) and not quoted and any(n not in (name, raw) for n in variants):
         # A demonstrative can be part of the actual name. Keep both spellings
         # for the uniqueness and truncated-list checks.
-        candidates = {_spoken_name(name), _spoken_name(name[2:])}
+        candidates = {_spoken_name(n) for n in variants}
         matches = [
             el
             for el in elements
@@ -293,7 +320,6 @@ def selection_target(task: str, table: ElementTable | None, *, allow_file: bool)
         return None, "not_navigation"
     if bar := _explorer_header(table):
         return _explorer_goal(table, bar, *_requested_name(raw))
-    folder_required = raw.endswith("文件夹") or bool(re.match(r"folder\s+", raw.removeprefix("名为"), re.I))
     folder_required = _explicit_folder(raw)
     elements, issue = _listing(table)
     if issue:

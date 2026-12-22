@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import uuid
 
-from ..brain.completion import folder_shortcut, navigation_target, result_only_navigation
+from ..brain.completion import directory_names, folder_shortcut, navigation_target, result_only_navigation
 from ..commands import quote
 from ..elements import parse_table
 
@@ -14,18 +14,7 @@ def names_for(task):
     raw = navigation_target(task)
     if not raw:
         return []
-    name = raw.removesuffix("文件夹").strip()
-    if raw.endswith("文件夹"):
-        name = name.removesuffix("的").strip()
-    name = re.sub(r"^folder\s+(?:named\s+)?", "", name.removeprefix("名为"), flags=re.I)
-    if len(name) >= 2 and (name[0], name[-1]) in [("「", "」"), ("“", "”"), ('"', '"')]:
-        names = [name[1:-1]]
-    else:
-        names = [name]
-        if name.startswith(("那个", "这个")) and len(name) > 2:
-            names.append(name[2:])
-        if raw != name:
-            names.append(raw)
+    names = directory_names(raw)
     return [n for n in names if n and len(n) <= 255 and "/" not in n and n.isprintable()]
 
 
@@ -64,9 +53,12 @@ class ScreenDirectory:
 
     async def prepare(self, frame, names):
         b = self.brain
-        # A menu command addresses the whole process. Multiple windows can
-        # share it. Bind background input to the proven row from the start.
-        gesture = "open" if result_only_navigation(b.task) and not b.cfg.background else "double"
+        # Older background clients map open to a process-wide menu. Only the
+        # new client can open an exact local directory without taking focus.
+        native = not b.cfg.background or (
+            "ax.directory.local" in self.s.capabilities and self.s.owner and self.s.current in self.s.user_tasks
+        )
+        gesture = "open" if result_only_navigation(b.task) and native else "double"
         if folder_shortcut(b.task):
             gesture = "shortcut"
         reply, status = await self.query(frame, 2.0, directory_names=names, directory_gesture=gesture)

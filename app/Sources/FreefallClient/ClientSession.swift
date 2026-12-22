@@ -344,7 +344,7 @@ public final class ClientSession {
         var c = StarDive.capabilities
         if config.onDeviceSpeech != nil { c.append("audio.fallback_id") }
         if supportsSingleWindow { c.append("input.single_window") }
-        if supportsScreenDirectory { c.append("ax.directory") }
+        if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local"] }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
@@ -1237,7 +1237,12 @@ public final class ClientSession {
         flushVoice()
     }
 
-    private var screenDirectory: ScreenDirectory?
+    private var userDirectoryTask = false
+    private var directoryHint: String?
+    private var screenDirectory: ScreenDirectory? {
+        // Invalidate a queued gesture or focus wait as soon as its proof is retired.
+        didSet { if oldValue !== screenDirectory { oldValue?.backend.cancel() } }
+    }
     private var supportsScreenDirectory: Bool {
         guard config.captureEnabled, config.linkedDisplays == nil else { return false }
         switch config.captureMode {
@@ -1275,18 +1280,25 @@ public final class ClientSession {
         let prior = screenDirectory
         let backend = executor
         let readback = q.directory_token != nil
+        let allowLocal = userDirectoryTask
         axWork.async { [weak self] in
+            var hint: String?
             let found: (ScreenDirectory?, String)
             if let token = q.directory_token, let prior, token == prior.token, prior.mapping == mapping,
                q.directory_names == nil, q.directory_gesture == nil {
                 found = (prior, prior.readback())
             } else if !readback, let names = q.directory_names, let gesture = q.directory_gesture {
-                found = ScreenDirectory.find(names, gesture: gesture, mapping: mapping, backend: backend, bound: bound, valid: valid)
+                found = ScreenDirectory.find(names, gesture: gesture, mapping: mapping, backend: backend,
+                                             bound: bound, allowLocal: allowLocal, hint: { hint = $0 }, valid: valid)
             } else { found = (nil, "stale") }
+            let localHint = hint
             DispatchQueue.main.async {
                 guard let self, valid(), !self.stopped, self.activeTaskID == task,
                       self.framesHeld == nil, self.latest == mapping else { reply("stale"); return }
-                if !readback { self.screenDirectory = found.0 }
+                if !readback {
+                    self.screenDirectory = found.0
+                    self.directoryHint = localHint
+                }
                 reply(found.1, found.0)
             }
         }
@@ -1733,14 +1745,18 @@ public final class ClientSession {
                 if t.state == "active" {
                     if t.task_id != activeTaskID {
                         screenDirectory = nil
+                        directoryHint = nil
                         if t.startedByUser { linkedCapture?.beginQuestion(t.title) }
                         else { linkedCapture?.endQuestion() }
                     }
+                    userDirectoryTask = t.startedByUser
                     activeTaskID = t.task_id
                 } else if activeTaskID == t.task_id {
                     linkedCapture?.endQuestion()
                     activeTaskID = nil
+                    userDirectoryTask = false
                     screenDirectory = nil
+                    directoryHint = nil
                     if skipsElementTables { retireElementTables() }
                 }
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
@@ -1922,7 +1938,9 @@ public final class ClientSession {
 
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
     func say(_ text: String) {
-        overlay?.model.say(text)
+        let clarification = text.hasPrefix("找到多个匹配项") || text.hasPrefix("没有找到匹配的可见文件夹")
+        overlay?.model.say(clarification ? (directoryHint ?? text) : text)
+        directoryHint = nil
         // Doubao Live returns text. Use only the opted-in local voice here.
         // Keep a late line out of the new voice until the old run acknowledges Stop.
         let ordinary = live == nil && requestedDoubaoProvider == nil && pendingDoubaoStops.isEmpty
@@ -2521,8 +2539,8 @@ public final class ClientSession {
         windowProofs.removeAll()
         readingAnswerID = nil
         reports.discardRead()
-        screenDirectory?.backend.cancel()
         screenDirectory = nil
+        directoryHint = nil
         simulation.cancel()
         executor.cancel()
         let sem = DispatchSemaphore(value: 0)
