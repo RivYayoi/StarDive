@@ -576,13 +576,9 @@ class GeminiComputerUseProvider:
                                 continue
                             text = part.get("text")
                             if isinstance(text, str) and text:
+                                # The planner shows only the last say as its question.
+                                # Keep options with it until a tool call or the end of the reply.
                                 text_buffer.append(text)
-                                if "\n" in text:
-                                    pending = flush_text_buffer()
-                                    if pending is not None:
-                                        self.timing.mark_token()
-                                        yielded = True
-                                        yield pending
             except ProviderError as exc:
                 if not yielded and _drop_thinking_for_retry(payload, exc, max_tokens):
                     retried = True
