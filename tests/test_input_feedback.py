@@ -346,6 +346,49 @@ def test_requested_folder_shortcut_requires_a_unique_source_row(monkeypatch, cas
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("mode", ["background", "drive", "guide", "dry-run"])
+@pytest.mark.parametrize("issue", ["table_truncated", "target_ambiguous"])
+@pytest.mark.parametrize(
+    "plan", ['done "already open"', 'double 170 118\ndone "opened"', "click 170 118 x2\ndouble 170 118"]
+)
+def test_incomplete_named_folder_never_runs_or_claims_success(monkeypatch, mode, issue, plan):
+    from brain_host import as_brain_host
+    from freefall.decide.fake import FakeDecider
+    from freefall.types import Frame
+    from test_completion_feedback import listing
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await folder_session(mode)
+        try:
+            s.platform = "macos"
+            first = s.ring.push(Frame(b"home", 1280, 831, s.clock.now()))
+            rows = ["Archive"] if issue == "table_truncated" else ["Archive", "Archive"]
+            source = listing(first.seq, "Home", rows)
+            source.truncated = issue == "table_truncated"
+            s.elements.put(source)
+            model = FakeProvider(script=[plan + "\n"])
+            brain = s.brain(model=model, planning=True)
+            brain.cfg.max_turns = 1
+            brain.cfg.app_response_timeout_s = 0.01
+            brain.decider = FakeDecider({"step_done": 0.99})
+            events = []
+            brain.completion_trace = events.append
+            s.request = AsyncMock(return_value=dict(ok=True))
+
+            result = await brain.run("打开名为「Archive」的文件夹")
+            assert result.status == "unverified"
+            s.request.assert_not_awaited()
+            assert not model.calls and not brain.decider.calls
+            assert any(f"reason={issue}" in event for event in events)
+            assert not any("Archive" in event or "Home" in event for event in events + [result.error])
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("gesture", ["double 170 118", "click 170 118 x2"])
 @pytest.mark.parametrize("effect", ["selected", "opened", "uncertain"])
 @pytest.mark.parametrize("mode", ["background", "drive"])

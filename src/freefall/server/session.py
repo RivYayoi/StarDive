@@ -27,7 +27,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.completion import FolderGoal, result_only_navigation
+from ..brain.completion import FolderGoal, result_only_navigation, unresolved_folder
 from ..open_links import SCHEME
 from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
@@ -1437,6 +1437,7 @@ class Session:
                 app_client=not self.local,
                 background=self.mode == "background",
                 private_drive=self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),
+                private_capture=self.private_capture,
                 # Drawing is a client feature: only a client that says it
                 # draws (capability `draw`) gets shapes, cards and ink.
                 draw="draw" in self.capabilities and not self.local,
@@ -1672,7 +1673,11 @@ class Session:
         goal, issue = FolderGoal.resolve(text, table)
         # Conflicting or non-directory rows are not evidence to open the
         # shortened app name either. Preserve the request for disambiguation.
-        return goal is not None or issue in {"target_ambiguous", "target_disabled", "folder_kind_missing"}
+        return (
+            goal is not None
+            or issue in {"target_ambiguous", "target_disabled", "folder_kind_missing"}
+            or unresolved_folder(text, table, issue)
+        )
 
     async def start(
         self, text, mode=None, provider=None, decider=None, key=None, user=False, *, selection=None, display_hint=None
