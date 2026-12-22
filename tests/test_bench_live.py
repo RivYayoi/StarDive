@@ -168,6 +168,83 @@ def test_bench_picks_bundled_native_client_or_override(monkeypatch, tmp_path, ov
         asyncio.run(bench_live.bench_live(args, Config()))
 
 
+@pytest.mark.parametrize(
+    "search_s, open_s, trip_on, reads, ok",
+    [
+        (0, 0.9996, None, 2, True),  # rounds to 1000 ms in the report
+        (1, 0, None, 1, False),
+        (1.225, 0, None, 1, False),
+        (0.25, 0.75, None, 2, False),
+        (0, 1.0004, None, 2, False),  # also rounds to 1000 ms
+        (0.9496, None, None, 3, False),  # still closed after a full poll and a 0.4 ms remainder
+        (0, 0, "result-label", 1, False),
+        (0, 0, "opened-label", 2, False),
+    ],
+)
+def test_only_timely_labels_from_an_uninterrupted_run_count(
+    monkeypatch, tmp_path, search_s, open_s, trip_on, reads, ok
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from freefall.privacy import FrameGuard
+
+    now = 0.0
+    clock = SimpleNamespace(now=lambda: now, monotonic=lambda: now)
+    monkeypatch.setattr(bench_live, "time", clock)  # Leave asyncio's clock alone.
+    bench = make_bench(tmp_path)
+    guard = FrameGuard()
+    session = Mock(clock=clock, live=None, job=None, acted=[], action_times=[], receive=AsyncMock(), stop=AsyncMock())
+    session.ring.newest.return_value.jpeg = b"fixture"
+    proc = Mock(returncode=None, wait=AsyncMock())
+    monkeypatch.setattr(bench, "fixture_up", AsyncMock())
+    monkeypatch.setattr(bench, "client_up", AsyncMock(return_value=(proc, session, Mock())))
+    monkeypatch.setattr(bench_live, "assert_private", AsyncMock(return_value=guard))
+    labels = []
+    waits = []
+
+    async def sleep(delay):
+        nonlocal now
+        assert 0 < delay <= 0.05 and len(waits) < 2
+        waits.append(delay)
+        now += delay
+
+    if open_s is None:
+        # Only the polling task should advance the clock.
+        monkeypatch.setattr(bench_live, "guard_watchdog", AsyncMock())
+        monkeypatch.setattr(bench_live.asyncio, "sleep", sleep)
+
+    async def read(ident):
+        nonlocal now
+        labels.append(ident)
+        if ident == "opened-label" and open_s is None:
+            return "Nothing opened"
+        now += search_s if ident == "result-label" else open_s
+        if ident == trip_on:
+            guard.tripped = "fixture changed"
+        return bench_live.EXPECT_SEARCH if ident == "result-label" else bench_live.EXPECT_OPEN
+
+    monkeypatch.setattr(bench, "read_label", read)
+    try:
+        result = asyncio.run(
+            bench.run_one("planner", 7, b"", 24000, (0, 0), live_provider="fake", planner="fake", timeout_s=1)
+        )
+    finally:
+        session.telemetry.close()  # The mock session has no disconnect cleanup.
+
+    row = bench_live.summary([result])[0]
+    assert labels == ["result-label"] + ["opened-label"] * (reads - 1)
+    if open_s is None:
+        assert waits == pytest.approx([0.05, 0.0004])
+    assert result.search_done == (search_s if reads > 1 else None)
+    assert result.guard_tripped == ("fixture changed" if trip_on else None)
+    assert result.ok is ok and result.verified == (now if ok else None)
+    assert row["runs"] == 1 and row["verified"] == int(ok)
+    assert row["failed_runs"] == ([] if ok else [7])
+    assert row["end_to_verified_ms"]["n"] == int(ok)
+    assert result.end_to_verified_ms == (1000 if ok else None)
+
+
 # ------------------------------------------------------- latency reporting (#72)
 def run(mode="planner", i=1, client="headless", ok=True, **ms):
     r = bench_live.RunResult(mode, i, client, ok=ok)
