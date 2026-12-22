@@ -51,6 +51,7 @@ private func watchState(_ mic: FakeMic) -> AppState {
 
 @MainActor @Test func liveUnconfirmedStepDoesNotReplaceTheReplyOrFollowAnotherSession() throws {
     let state = watchState(FakeMic())
+    state.tasks = []  // AppState restores history, including tasks recorded by earlier tests.
     let s = try #require(state.session)
     state.wire(s)
     state.live = true

@@ -2908,6 +2908,7 @@ def test_mcp_requires_raixis_login_and_enforces_raixis_only_surface(monkeypatch,
             # 4. Standalone Bridge rejects non-Raixis local Config via enforce_raixis_config.
             from pathlib import Path
 
+            monkeypatch.setattr(freefall_mcp, "active_control_path", lambda: tmp_path / "active-control.json")
             monkeypatch.setattr(freefall_mcp, "socket_path", lambda _p: Path("/tmp/nonexistent-stardive-mcp-test.sock"))
             monkeypatch.setattr(freefall_mcp, "load_config", lambda: Config(provider="ollama:qwen3-vl:4b"))
             standalone = freefall_mcp.Bridge()
