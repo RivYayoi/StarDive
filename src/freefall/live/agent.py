@@ -15,13 +15,13 @@ the screen; its function calls become StarDive line commands.
 from __future__ import annotations
 
 import asyncio
-from asyncio import Event
+from asyncio import Event, to_thread
 import json
 import re
 import sys
 import time
 from collections import OrderedDict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from typing import Any
 
@@ -450,10 +450,10 @@ class LiveAgent:
                 self.metrics.frames_skipped += 1
                 continue
             try:
-                update = self._frame_update(f, prev, keepalive)
+                update = await self._frame_update(f, prev, keepalive)
             except (OSError, ValueError, Image.DecompressionBombError):
                 continue
-            if update is None:
+            if update is None or self.frame_held(f):
                 self.metrics.frames_skipped += 1
                 continue
             send, note, screen = update
@@ -464,37 +464,56 @@ class LiveAgent:
                 last_sent = time.monotonic()
                 prev = screen  # the full source of an accepted crop, never a rejected or gated frame
 
-    def _frame_update(
-        self, f: Frame, prev: _SentScreen | None, keepalive: bool
-    ) -> tuple[Frame, str, _SentScreen] | None:
-        # Sequence and capture times advance even for identical pixels. A new
-        # display, coordinate space or connection needs a fresh full screen.
-        view = (
+    def _frame_view(self, f: Frame) -> tuple:
+        region = f.meta.get("region")
+        return (
             f.width,
             f.height,
             f.display,
             f.meta.get("display"),
-            f.meta.get("region"),
+            tuple(region) if isinstance(region, list) else region,
             f.meta.get("scale"),
             f.meta.get("hold_generation"),
             getattr(self.backend, "reconnects", 0),
         )
+
+    async def _frame_update(
+        self, f: Frame, prev: _SentScreen | None, keepalive: bool
+    ) -> tuple[Frame, str, _SentScreen] | None:
+        view = self._frame_view(f)
         if prev is not None and prev.view != view:
             prev = None
         if prev is not None and f.jpeg == prev.jpeg:
             return (f, "", prev) if keepalive else None
 
+        # Keep the frame pump sequential. Metadata can arrive while Pillow works.
+        baseline = prev.thumb if prev is not None and not keepalive else None
+        thumb, changed, crop = await to_thread(
+            self._prepare_frame, replace(f, meta=f.meta.copy()), baseline, self.backend.prefers_crops
+        )
+        current = self._frame_view(f)
+        screen = _SentScreen(f.jpeg, current, thumb)
+        if current != view:
+            # A crop cannot carry over to another display, mapping or connection.
+            return f, "", screen
+        if not changed:
+            return None
+        send, note = crop or (f, "")
+        return send, note, screen
+
+    def _prepare_frame(
+        self, f: Frame, baseline: Image.Image | None, crops: bool
+    ) -> tuple[Image.Image, bool, tuple[Frame, str] | None]:
         with Image.open(BytesIO(f.jpeg)) as im:
             img = im if im.mode == "RGB" else im.convert("RGB")
-            screen = _SentScreen(f.jpeg, view, _thumbnail(img))
-            if prev is not None and not keepalive:
-                frac, box = _diff_thumbs(prev.thumb, screen.thumb, img.size)
+            thumb = _thumbnail(img)
+            if baseline is not None:
+                frac, box = _diff_thumbs(baseline, thumb, img.size)
                 if box is None:
-                    return None
-                if self.backend.prefers_crops and frac < self.crop_below:
-                    crop, note = self._crop(f, img, box)
-                    return crop, note, screen
-            return f, "", screen
+                    return thumb, False, None
+                if crops and frac < self.crop_below:
+                    return thumb, True, self._crop(f, img, box)
+            return thumb, True, None
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
         x0, y0, x1, y1 = box

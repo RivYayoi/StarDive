@@ -99,9 +99,21 @@ def test_bench_keeps_full_trace_from_startup_and_counts_every_call(tmp_path, mon
     s.ax_query = AsyncMock(return_value=[{"id": "fixture"}])
     s.ax_windows, s.ax_frame = [[0, 0, 64, 64]], [64, 64]
     start = s.live_start
+    frame_sent = asyncio.Event()
+    send = FakeLiveBackend.send_frame
+
+    async def signal_frame(backend, frame, note=""):
+        accepted = await send(backend, frame, note)
+        if accepted:
+            frame_sent.set()
+        return accepted
+
+    monkeypatch.setattr(FakeLiveBackend, "send_frame", signal_frame)
 
     async def start_with_calls(provider):
         await start(provider)
+        # This test removes all sleeps. Let the real frame pump finish its first image.
+        await asyncio.wait_for(frame_sent.wait(), 2)
         for i in range(500):
             await s.live._tool(LiveEvent("tool_call", name="say", args={"text": str(i)}))
         assert len(s.live.metrics.tool_calls) == live.METRICS_KEPT

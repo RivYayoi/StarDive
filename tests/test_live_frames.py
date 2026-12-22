@@ -1,6 +1,7 @@
 """Live frame gating, with synthetic inputs only."""
 
 import asyncio
+import threading
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -96,3 +97,75 @@ def test_view_changes_require_a_full_frame_even_for_identical_pixels():
     ]
     _, sent = pump(frames, crops=True)
     assert sent == [(f, "") for f in frames]
+
+
+@pytest.mark.parametrize("edge", ["audio", "hold", "restore", "reconnect", "display", "cancel"])
+def test_frame_work_yields_to_audio_and_rechecks_the_current_view(monkeypatch, edge):
+    async def run():
+        agent = make_agent()
+        ring = agent.s.ring
+        screen = Image.new("RGB", (320, 160))
+        first = Frame(encode_jpeg(screen), 320, 160, 0, meta={"display": 1})
+        screen.paste("white", (64, 48, 96, 80))
+        second = Frame(encode_jpeg(screen), 320, 160, 1, meta={"display": 1})
+        ring.wait_for = AsyncMock(side_effect=(ring.push(f) for f in [first, second]))
+        agent.frame_gap = lambda: 0
+        agent.backend.prefers_crops = True
+        agent.backend.send_frame = AsyncMock(return_value=True)
+        agent.backend.send_audio = AsyncMock()
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+        entered = asyncio.Event()
+        resume = threading.Event()
+        crop = agent._crop
+
+        def pause(*args):
+            # Do not block the event loop if this regresses to synchronous work.
+            assert threading.get_ident() != loop_thread
+            loop.call_soon_threadsafe(entered.set)
+            assert resume.wait(timeout=5)
+            return crop(*args)
+
+        monkeypatch.setattr(agent, "_crop", pause)
+        frames = asyncio.create_task(agent._frames())
+        started = asyncio.create_task(entered.wait())
+        try:
+            ready, _ = await asyncio.wait({frames, started}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+            if frames in ready:
+                await frames
+            assert started in ready
+            if edge in ("hold", "restore"):
+                agent.s.note_frames_held("paused")
+                if edge == "restore":
+                    agent.s.note_frames_held(None)
+            elif edge == "reconnect":
+                agent.backend.reconnects += 1
+            elif edge == "display":
+                second.meta["display"] = 2
+            elif edge == "cancel":
+                frames.cancel()
+            else:
+                agent.feed_audio(b"\x01\x00" * 480)
+                agent.audio_q.put_nowait(None)
+                await asyncio.wait_for(agent._audio(), timeout=2)
+                agent.backend.send_audio.assert_awaited_once()
+            resume.set()
+            with pytest.raises(asyncio.CancelledError if edge == "cancel" else StopAsyncIteration):
+                await frames
+            sent = [c.args for c in agent.backend.send_frame.await_args_list]
+            if edge in ("hold", "restore", "cancel"):
+                assert sent == [(first, "")]
+            elif edge == "audio":
+                assert len(sent) == 2 and sent[1][0].meta["crop"]
+            else:
+                assert sent == [(first, ""), (second, "")]
+            assert agent.metrics.crops_sent == int(edge == "audio")
+            assert agent.metrics.frames_sent == len(sent)
+        finally:
+            resume.set()
+            started.cancel()
+            frames.cancel()
+            await asyncio.gather(started, frames, return_exceptions=True)
+            await agent.s.close()
+
+    asyncio.run(run())
