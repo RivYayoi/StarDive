@@ -343,7 +343,7 @@ public final class ClientSession {
     var capabilities: [String] {
         var c = StarDive.capabilities
         if supportsSingleWindow { c.append("input.single_window") }
-        if supportsScreenDirectory { c.append("ax.directory") }
+        if supportsScreenDirectory { c.append(contentsOf: ["ax.directory", "ax.directory.window"]) }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
@@ -1241,10 +1241,11 @@ public final class ClientSession {
         axWork.async { [weak self] in
             let found: (ScreenDirectory?, String)
             if let token = q.directory_token, let prior, token == prior.token, prior.mapping == mapping,
-               q.directory_names == nil, q.directory_gesture == nil {
+               q.directory_names == nil, q.directory_gesture == nil, q.directory_side == nil, q.directory_app == nil {
                 found = (prior, prior.readback())
             } else if !readback, let names = q.directory_names, let gesture = q.directory_gesture {
-                found = ScreenDirectory.find(names, gesture: gesture, mapping: mapping, backend: backend, bound: bound, valid: valid)
+                found = ScreenDirectory.find(names, gesture: gesture, mapping: mapping, backend: backend,
+                                             bound: bound, side: q.directory_side, appName: q.directory_app, valid: valid)
             } else { found = (nil, "stale") }
             DispatchQueue.main.async {
                 guard let self, valid(), !self.stopped, self.activeTaskID == task,
@@ -1256,7 +1257,7 @@ public final class ClientSession {
     }
 
     func answerAX(_ q: AXQuery) {
-        if q.directory_frame != nil || q.directory_names != nil || q.directory_token != nil || q.directory_gesture != nil {
+        if q.directory_side != nil || q.directory_app != nil || q.directory_frame != nil || q.directory_names != nil || q.directory_token != nil || q.directory_gesture != nil {
             directoryAnswer(q)
             return
         }

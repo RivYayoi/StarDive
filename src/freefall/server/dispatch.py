@@ -16,7 +16,7 @@ from .. import draw
 from ..windows_timing import mark as timeline_mark
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
-from ..brain.completion import folder_shortcut, result_only_navigation, selection_target
+from ..brain.completion import folder_shortcut, result_only_navigation, selection_target, spoken_folder
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain, chord_keys, opens_by_double_click
 from ..capture.ring import shows_after
 from ..clock import ActionTiming
@@ -1757,6 +1757,8 @@ class SessionBrain(Brain):
                 if route.token:
                     self._navigation = not self.cfg.guide and not self.cfg.dry_run
                     self.executor.screen_directory = route
+            elif spoken_folder(self.task):
+                self._directory_lines = ['say "无法在当前共享范围内核对目标，请显示目标窗口和目录列表。"']
         marker = self._observe_seq
         if marker is not None:
             # One observation plus one correction for a non-compliant response.

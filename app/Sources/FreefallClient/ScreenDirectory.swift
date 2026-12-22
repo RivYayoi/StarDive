@@ -91,10 +91,27 @@ final class ScreenDirectory {
                                   with: "", options: .regularExpression)
     }
 
+    // Two disjoint standard windows have an unambiguous spatial relationship.
+    // Never infer a side from the only row whose name happens to match.
+    static func sideMatches(_ side: String, _ bounds: CGRect, _ frames: [CGRect]) -> Bool {
+        guard frames.count == 2, frames.contains(bounds), let other = frames.first(where: { $0 != bounds }),
+              !bounds.isEmpty, !other.isEmpty else { return false }
+        switch side {
+        case "left": return bounds.maxX <= other.minX
+        case "right": return bounds.minX >= other.maxX
+        case "top": return bounds.maxY <= other.minY
+        case "bottom": return bounds.minY >= other.maxY
+        default: return false
+        }
+    }
+
+    private var positionValid: () -> Bool = { true }
+
     /// Limit traversal to lists in on-screen, standard directory windows.
     /// No document contents, offscreen rows or secure text fields are collected.
     static func find(_ names: [String], gesture: String, mapping: Mapping, backend: Executor,
-                     bound: ProcessIdentity?, valid: @escaping () -> Bool) -> (ScreenDirectory?, String) {
+                     bound: ProcessIdentity?, side: String?, appName: String?, valid: @escaping () -> Bool) -> (ScreenDirectory?, String) {
+        if let appName, appName.isEmpty || appName.count > 100 || key(appName).isEmpty { return (nil, "stale") }
         guard !names.isEmpty, names.count <= 3,
               names.allSatisfy({ !$0.isEmpty && $0.count <= 255 && !$0.contains("/") }),
               ["open", "double", "shortcut"].contains(gesture),
@@ -115,10 +132,21 @@ final class ScreenDirectory {
                   let app = NSRunningApplication(processIdentifier: pid), let identifier = app.bundleIdentifier,
                   let identity = ProcessIdentity.of(pid), bound == nil || bound == identity else { continue }
             guard valid(), ProcessInfo.processInfo.systemUptime - start < 1.8 else { return (nil, "stale") }
+            if let appName {
+                let bundleName = app.bundleURL?.deletingPathExtension().lastPathComponent
+                guard [app.localizedName, bundleName].compactMap({ $0 }).map(key).contains(key(appName)) else { continue }
+            }
             let root = AXNode.application(pid: pid)
             AXUIElementSetMessagingTimeout(root.element, 0.1)
             let candidates = root.windows.filter { $0.frame == bounds && $0.subrole == kAXStandardWindowSubrole }
             guard candidates.count == 1, let win = candidates.first else { continue }
+            func inPosition() -> Bool {
+                guard let side else { return true }
+                let frames = root.windows.filter { $0.subrole == kAXStandardWindowSubrole }
+                    .compactMap { $0.frame }.filter { $0.intersects(area) }
+                return win.frame == bounds && sideMatches(side, bounds, frames)
+            }
+            guard inPosition() else { continue }
             var queue = [win]
             var visited = 0
             while let node = queue.popLast() {
@@ -146,6 +174,7 @@ final class ScreenDirectory {
                     }
                     match = ScreenDirectory(target: identity, window: win, number: number, row: entry, url: url,
                                             mapping: mapping, gesture: gesture, point: center, backend: scoped)
+                    match?.positionValid = inPosition
                 } else { queue += listChildren(node, role: role) }
             }
         }
@@ -187,7 +216,7 @@ final class ScreenDirectory {
     /// Called on the serial input queue. A failed or unknown open is never retried.
     func perform(_ command: Command) -> ExecOutcome {
         let refused = ExecOutcome(ok: false, error: "stale_target", via: "none")
-        guard !consumed, Self.permits(command, mode: backend.mode, gesture: gesture, selected: selected),
+        guard !consumed, positionValid(), Self.permits(command, mode: backend.mode, gesture: gesture, selected: selected),
               backend.boundTarget() == target, Executor.folderReceiver(point, target: target.pid) == number,
               row.ref.attr(kAXURLAttribute) as? URL == url, let hit = Executor.boundFolderHit(row, pid: target.pid, point: point),
               let current = row.ref.node(kAXWindowAttribute), CFEqual(current.element, window.element),
