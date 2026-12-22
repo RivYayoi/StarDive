@@ -25,6 +25,7 @@ build_dmg.sh and only when its credentials are set.
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -128,6 +129,9 @@ PRUNE_TOP = ["include", "share"]
 PRUNE_BIN = re.compile(r"^(idle3.*|pydoc3.*|pip3?.*|2to3.*|python3.*-config)$")
 PRUNE_LIB = re.compile(r"^(lib)?(tcl|tk|itcl|thread|Tix|tdbc)\d.*|^pkgconfig$")
 PRUNE_SITE = ["pip", "setuptools", "_distutils_hack", "distutils-precedence.pth"]
+# CVE-2026-137940: the brain does not use ImageMath. Limit the packaging
+# mitigation to this pinned wheel so a future update ships unmodified.
+PRUNE_IMAGEMATH_VERSION = "13.0.0"
 
 
 def log(msg: str) -> None:
@@ -407,6 +411,22 @@ def _safe_members(tar: tarfile.TarFile):
         yield m
 
 
+def _prune_imagemath(site: Path) -> None:
+    dist = site / f"pillow-{PRUNE_IMAGEMATH_VERSION}.dist-info"
+    if not dist.is_dir():
+        return
+    pil = site / "PIL"
+    files = [pil / "ImageMath.py", pil / "_imagingmath.pyi", pil / "_imagingmath.so", *pil.glob("_imagingmath.*.so")]
+    removed = {p.relative_to(site).as_posix() for p in files}
+    record = dist / "RECORD"
+    with record.open(encoding="utf-8", newline="") as src:
+        kept = [row for row in csv.reader(src) if row and row[0] not in removed]
+    for path in files:
+        path.unlink(missing_ok=True)
+    with record.open("w", encoding="utf-8", newline="") as dest:
+        csv.writer(dest).writerows(kept)
+
+
 def prune(py: Path) -> None:
     lib = py / "lib"
     stdlib = lib / f"python{PY_MINOR}"
@@ -423,6 +443,7 @@ def prune(py: Path) -> None:
         if PRUNE_LIB.match(f.name):
             shutil.rmtree(f) if f.is_dir() else f.unlink()
     site = stdlib / "site-packages"
+    _prune_imagemath(site)
     for name in PRUNE_SITE:
         for p in site.glob(name + "*"):
             shutil.rmtree(p) if p.is_dir() else p.unlink()
@@ -506,21 +527,21 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
         if out.returncode != 0:
             raise SystemExit(f"error: pip could not {what}:\n{out.stdout[-2000:]}{out.stderr[-4000:]}")
 
-    index_urls = pypi_index_urls()
-    install_ok = False
-    last_pip_err = ""
-    for idx, index_url in enumerate(index_urls):
-        if index_url != INDEX_URL:
-            log(f"installing hash-locked wheels from {index_url}")
-        out = subprocess.run(
+    wheels_cache = cache / "wheels"
+    wheels_cache.mkdir(parents=True, exist_ok=True)
+    lock_sha256 = sha256(LOCK)
+
+    def _install_from_wheelhouse() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
             [
                 py,
                 *common,
                 "--require-hashes",
                 "--only-binary",
                 ":all:",
-                "--index-url",
-                index_url,
+                "--no-index",
+                "--find-links",
+                str(wheels_cache),
                 "--report",
                 str(report_path),
                 "-r",
@@ -531,12 +552,55 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
             capture_output=True,
             text=True,
         )
-        if out.returncode == 0:
+
+    index_urls = pypi_index_urls()
+    install_ok = False
+    last_pip_err = ""
+    if any(wheels_cache.glob("*.whl")):
+        cached_out = _install_from_wheelhouse()
+        if cached_out.returncode == 0:
             install_ok = True
-            break
-        last_pip_err = f"{out.stdout[-2000:]}{out.stderr[-4000:]}"
-        if idx < len(index_urls) - 1:
-            log(f"PyPI mirror failed ({index_url}), falling back to {index_urls[idx + 1]}")
+            log("installed hash-locked wheels from local wheelhouse cache")
+    if not install_ok:
+        for idx, index_url in enumerate(index_urls):
+            if index_url != INDEX_URL:
+                log(f"downloading hash-locked wheels from {index_url}")
+            dl = subprocess.run(
+                [
+                    py,
+                    "-I",
+                    "-m",
+                    "pip",
+                    "download",
+                    "--quiet",
+                    "--disable-pip-version-check",
+                    "--no-cache-dir",
+                    "--no-deps",
+                    "--require-hashes",
+                    "--only-binary",
+                    ":all:",
+                    "--index-url",
+                    index_url,
+                    "--dest",
+                    str(wheels_cache),
+                    "-r",
+                    str(LOCK),
+                ],
+                env=env,
+                cwd=work,
+                capture_output=True,
+                text=True,
+            )
+            if dl.returncode == 0:
+                out = _install_from_wheelhouse()
+                if out.returncode == 0:
+                    install_ok = True
+                    break
+                last_pip_err = f"{out.stdout[-2000:]}{out.stderr[-4000:]}"
+            else:
+                last_pip_err = f"{dl.stdout[-2000:]}{dl.stderr[-4000:]}"
+            if idx < len(index_urls) - 1:
+                log(f"PyPI mirror failed ({index_url}), falling back to {index_urls[idx + 1]}")
     if not install_ok:
         raise SystemExit(f"error: pip could not install the locked wheels:\n{last_pip_err}")
     rows = [
@@ -602,9 +666,13 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
         env=env,
     )
     bundled_models = json.loads(model_report.read_text(encoding="utf-8"))
+    boot_src = root / "scripts" / "brain_boot.py"
+    if boot_src.is_file():
+        shutil.copy2(boot_src, brain / "boot.py")
     manifest = {
         "runtime": dict(RUNTIME, url=RUNTIME_URL),
         "python": PY_REL,
+        "deps_sha256": lock_sha256,
         "freefall": {"version": _project_version(root), "commit": git_head(root)},
         "dependencies": rows,
         "bundled_models": bundled_models,
@@ -763,13 +831,29 @@ SMOKE_IMPORTS = (
 ) + tuple(m for name in BRAIN_EXTRAS for m in EXTRA_IMPORTS[name])
 
 
+PILLOW_SMOKE = f"""
+from importlib.util import find_spec
+from io import BytesIO
+import PIL
+from PIL import Image
+if PIL.__version__ == {PRUNE_IMAGEMATH_VERSION!r}:
+    if any(find_spec(name) for name in ("PIL.ImageMath", "PIL._imagingmath")):
+        raise SystemExit("Pillow ImageMath remains in the staged runtime")
+buffer = BytesIO()
+Image.new("RGB", (32, 16), (255, 255, 255)).save(buffer, format="JPEG")
+with Image.open(buffer, formats=["JPEG"]) as decoded:
+    decoded.load()
+    assert decoded.size == (32, 16) and decoded.getpixel((0, 0)) == (255, 255, 255)
+"""
+
+
 def smoke_code() -> str:
     return (
         f"import {', '.join(SMOKE_IMPORTS)}; "
         "from freefall.audio import local_speech; "
         "assert sys.prefix.endswith('/brain/python'), sys.prefix; "
         "assert local_speech.is_bundled(local_speech.BUNDLED_DEFAULT), 'bundled speech model missing'; "
-        "print(sys.version.split()[0])"
+        "print(sys.version.split()[0])" + PILLOW_SMOKE
     )
 
 

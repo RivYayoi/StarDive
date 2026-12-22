@@ -1,5 +1,8 @@
 #![windows_subsystem = "windows"]
 
+mod island;
+mod journal;
+
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -15,33 +18,46 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 #[derive(Default)]
 struct Running(Mutex<Option<ChildStdin>>);
 
-static MOTION: AtomicU64 = AtomicU64::new(0);
+// Python exits after each submitted task. Keep recent outcomes in the native
+// process only. Never expose them to the webviews or include them in progress.
+#[derive(Default)]
+struct Context(Mutex<Option<(Value, Value)>>);
 
-// Samples stay in this process and are clipped to the current projection.
-// Never attach physical cursor coordinates to model requests or task logs.
+fn context_scope(req: &Value) -> Value {
+    json!([req["provider"], req["scope"], req["target"]])
+}
+
+static MOTION: AtomicU64 = AtomicU64::new(0);
+static ASR_INSTALL: Mutex<()> = Mutex::new(());
+
+// Samples stay in this process. Never substitute a projection edge for a
+// cursor outside the shared region, or expose positions in model requests.
 fn local_cursor(app: &AppHandle, region: &Value) -> Option<[i32; 2]> {
     let p = app.cursor_position().ok()?;
+    relative_pixel(p.x, p.y, region)
+}
+
+fn relative_pixel(x: f64, y: f64, region: &Value) -> Option<[i32; 2]> {
     let at = |i: usize| region.get(i)?.as_f64().map(f64::round);
     let w = at(2)?;
     let h = at(3)?;
     if w < 1. || h < 1. {
         return None;
     }
-    Some([
-        (p.x - at(0)?).clamp(0., w - 1.) as i32,
-        (p.y - at(1)?).clamp(0., h - 1.) as i32,
-    ])
+    let (x, y) = (x.floor() - at(0)?, y.floor() - at(1)?);
+    ((0.0..w).contains(&x) && (0.0..h).contains(&y)).then_some([x as i32, y as i32])
 }
 
 fn follow(app: AppHandle, region: Value, id: u64, mut last: Option<[i32; 2]>) {
     std::thread::spawn(move || {
-        for _ in 0..48 {
-            std::thread::sleep(std::time::Duration::from_millis(15));
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_millis(900) {
+            std::thread::sleep(std::time::Duration::from_millis(8));
             if MOTION.load(Ordering::Acquire) != id {
                 break;
             }
             let pos = local_cursor(&app, &region);
-            if pos.is_some() && pos != last {
+            if pos != last {
                 let _ = app.emit_to("ink", "motion", json!({"serial":id,"pos":pos}));
                 last = pos;
             }
@@ -88,6 +104,7 @@ fn panel(app: AppHandle, action: &str) -> Result<(), String> {
             let _ = app.emit_to("island", "input", ());
         }
         "hide" => {
+            let _ = app.emit_to("main", "cancel-recording", ());
             let _ = app.get_webview_window("main").unwrap().hide();
         }
         "clear" | "fade" => {
@@ -127,7 +144,26 @@ fn project(app: &AppHandle, event: &Value) -> Option<()> {
     app.emit_to("ink", "draw", event).ok()
 }
 
-fn launch(root: &std::path::Path) -> Result<Command, String> {
+fn open_bridge_stderr(home: &std::path::Path) -> Stdio {
+    let dir = home.join(".stardive").join("logs");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Stdio::null();
+    }
+    let log = dir.join("desktop-bridge.log");
+    if let Ok(meta) = std::fs::metadata(&log)
+        && meta.len() > 262_144
+    {
+        let backup = dir.join("desktop-bridge.1.log");
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(&log, &backup);
+    }
+    match std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+        Ok(file) => Stdio::from(file),
+        Err(_) => Stdio::null(),
+    }
+}
+
+fn launch(root: &std::path::Path, use_boot: bool) -> Result<Command, String> {
     let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法确定本机用户目录")?)
         .join("StarDiveIslandTest007")
         .join("Service");
@@ -145,58 +181,103 @@ fn launch(root: &std::path::Path) -> Result<Command, String> {
             cmd.env_remove(key);
         }
     }
+    let mut args = vec!["-I", "-B", "-X", "utf8", "-u"];
+    if use_boot && root.join("brain/boot.py").is_file() {
+        args.push("brain/boot.py");
+    }
+    args.push("bridge.py");
     cmd.current_dir(root)
-        .args(["-I", "-B", "-X", "utf8", "-u", "bridge.py"])
+        .args(args)
         .env("STARDIVE_DESKTOP_UI", "1")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .creation_flags(0x08000000)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(open_bridge_stderr(&home));
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        cmd.env(
+            "STARDIVE_BLURT_ASR",
+            PathBuf::from(profile).join(".blurt/models/qwen3-asr-0.6b-int8"),
+        );
+    }
     Ok(cmd)
 }
 
-fn execute(app: AppHandle, req: Value) -> Result<Value, String> {
-    let op = req["op"].as_str().ok_or("缺少操作")?;
+fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
+    if let Some(fields) = req.as_object_mut() {
+        fields.remove("_previous");
+    }
+    let operation = req["op"].clone();
+    let op = operation.as_str().ok_or("缺少操作")?;
+    let _download = if op == "asr_model" && req["action"] == "install" {
+        Some(ASR_INSTALL.try_lock().map_err(|_| "已有模型正在下载")?)
+    } else {
+        None
+    };
     if !matches!(
         op,
         "screens"
             | "apps"
+            | "memory"
+            | "notes"
+            | "speaker"
             | "login"
             | "logout"
             | "whoami"
             | "task"
             | "live"
             | "voice"
-            | "seed_status"
-            | "seed_save"
-            | "seed_remove"
-            | "ark_status"
-            | "ark_verify"
-            | "ark_save"
-            | "ark_remove"
-            | "deepseek_status"
-            | "deepseek_verify"
-            | "deepseek_save"
-            | "deepseek_remove"
+            | "voice_profile"
+            | "asr_model"
+            | "version_info"
+            | "update_check"
+            | "update_apply"
     ) {
         return Err("未知操作".into());
     }
     // An automatic account lookup must not occupy the island's task/stop pipe.
-    let job = !matches!(
-        op,
-        "screens" | "apps" | "whoami" | "seed_status" | "ark_status" | "deepseek_status"
-    );
+    let memory_op = matches!(op, "memory" | "notes");
+    let read_memory = (memory_op || op == "speaker") && req["action"] == "read";
+    let job = !read_memory
+        && !(op == "voice_profile" && req["action"] == "status")
+        && !matches!(
+            op,
+            "screens" | "apps" | "whoami" | "asr_model" | "version_info" | "update_check"
+        );
     let runtime = app.state::<Running>();
     let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
-    let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?)?;
+    let use_boot = !matches!(op, "version_info" | "update_check" | "update_apply");
+    let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?, use_boot)?;
+    let journal_id = if matches!(op, "live" | "task" | "voice") {
+        req.get("journalId").and_then(Value::as_str).unwrap_or("").to_owned()
+    } else {
+        String::new()
+    };
+    if journal::append(&journal_id, json!({"event":"bridge_start","mode":op})) {
+        cmd.env("STARDIVE_JOURNAL", "1");
+    }
     if matches!(op, "task" | "live") {
         cmd.env("STARDIVE_ISLAND_INPUT", "1");
     }
     let mut lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
     if job && lock.is_some() {
         return Err("请先停止当前任务".into());
+    }
+    let context = app.state::<Context>();
+    let task = matches!(op, "task" | "live");
+    let scope = context_scope(&req);
+    if task || (memory_op && !read_memory) || matches!(op, "login" | "logout") {
+        let mut cache = context.0.lock().map_err(|_| "记忆状态异常")?;
+        if task && let Some((previous_scope, state)) = cache.as_ref() {
+            if previous_scope == &scope {
+                req["_previous"] = state.clone();
+            } else {
+                *cache = None;
+            }
+        } else {
+            *cache = None;
+        }
     }
     let mut child = cmd.spawn().map_err(|_| "找不到内置 Python 服务")?;
     let mut pipe = child.stdin.take().unwrap();
@@ -205,7 +286,7 @@ fn execute(app: AppHandle, req: Value) -> Result<Value, String> {
         *lock = Some(pipe);
     }
     drop(lock);
-    let mut active = None;
+    let mut active: Option<(u64, Option<Value>)> = None;
     let mut result = Err("操作已停止或本机服务意外退出".to_string());
     for line in BufReader::new(child.stdout.take().unwrap())
         .lines()
@@ -215,6 +296,17 @@ fn execute(app: AppHandle, req: Value) -> Result<Value, String> {
             continue;
         };
         match msg["event"].as_str() {
+            Some("journal") => {
+                journal::append(&journal_id, msg["row"].clone());
+            }
+            Some("private_context") if task => {
+                if let Ok(mut cache) = context.0.lock() {
+                    *cache = Some((scope.clone(), msg["value"].clone()));
+                }
+            }
+            Some("asr_progress") if op == "asr_model" => {
+                let _ = app.emit_to("main", "asr-progress", &msg);
+            }
             Some("live") if op == "live" => {
                 let _ = app.emit_to("island", "live", &msg);
             }
@@ -229,16 +321,18 @@ fn execute(app: AppHandle, req: Value) -> Result<Value, String> {
                 }
             }
             Some("pointer_end") => {
-                if let Some(id) = active.take() {
+                if let Some((id, region)) = active.take() {
                     if MOTION
                         .compare_exchange(id, id + 1, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
+                        // Direct jumps can finish before the first poll.
+                        let pos = region.as_ref().and_then(|r| local_cursor(&app, r));
                         let _ = app.emit_to(
                             "ink",
                             "arrival",
                             json!({
-                                "serial":id, "ok":msg["ok"], "verb":msg["verb"]
+                                "serial":id, "ok":msg["ok"], "verb":msg["verb"], "pos":pos
                             }),
                         );
                     }
@@ -263,7 +357,7 @@ fn execute(app: AppHandle, req: Value) -> Result<Value, String> {
                         point["shape"] = json!("point");
                         point["args"] = msg["point"].clone();
                         if project(&app, &point).is_some() {
-                            active = Some(id);
+                            active = Some((id, live.then(|| point["region"].clone())));
                             if live {
                                 follow(app.clone(), point["region"].clone(), id, start);
                             }
@@ -275,18 +369,30 @@ fn execute(app: AppHandle, req: Value) -> Result<Value, String> {
             _ => {}
         }
     }
-    if let Some(id) = active {
+    if let Some((id, _)) = active {
         let _ = MOTION.compare_exchange(id, id + 1, Ordering::AcqRel, Ordering::Acquire);
     }
-    let _ = child.wait();
+    let status = child.wait().ok().and_then(|s| s.code());
+    journal::append(
+        &journal_id,
+        json!({"event":"bridge_exit","exit_code":status,"ok":result.is_ok()}),
+    );
     if job {
         runtime.0.lock().map_err(|_| "任务状态异常")?.take();
+    }
+    if task {
+        let _ = app.emit_to("main", "memory-changed", ());
     }
     result
 }
 
 // The standard build uses the Mac default. Only an explicitly opted-in
 // local build starts with the switch off. Runtime environment cannot flip it.
+#[tauri::command]
+fn journal_enabled() -> bool {
+    journal::ROOT.is_some()
+}
+
 #[tauri::command]
 fn confirmation_default() -> bool {
     option_env!("STARDIVE_LOCAL_DIRECT_ACTIONS") != Some("1")
@@ -326,17 +432,14 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
         || (matches!(
             req["op"].as_str(),
             Some(
-                "ark_save"
-                    | "seed_save"
-                    | "seed_status"
-                    | "seed_remove"
-                    | "ark_remove"
-                    | "ark_status"
-                    | "ark_verify"
-                    | "deepseek_save"
-                    | "deepseek_remove"
-                    | "deepseek_status"
-                    | "deepseek_verify"
+                "memory"
+                    | "voice_profile"
+                    | "notes"
+                    | "speaker"
+                    | "asr_model"
+                    | "version_info"
+                    | "update_check"
+                    | "update_apply"
             )
         ) && window.label() != "main")
     {
@@ -350,6 +453,8 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
 fn main() {
     tauri::Builder::default()
         .manage(Running::default())
+        .manage(island::HitArea::default())
+        .manage(Context::default())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app, "main")))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -362,7 +467,10 @@ fn main() {
         )
         .invoke_handler(tauri::generate_handler![
             request,
+            journal::journal_ui,
+            journal_enabled,
             panel,
+            island::island_shape,
             painted,
             confirmation_default,
             live_pcm,
@@ -400,6 +508,7 @@ fn main() {
                     .unwrap()
                     .set_title("StarDive · 指令快捷键已占用");
             }
+            island::start(island.clone())?;
             island.show()?;
             show(&handle, "main");
             Ok(())
@@ -409,10 +518,32 @@ fn main() {
                 api.prevent_close();
                 if window.label() == "island" {
                     stop(window.app_handle());
+                    // Closing the floating control stops the job. Keep the control reachable.
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    return;
+                } else if window.label() == "main" {
+                    let _ = window.emit("cancel-recording", ());
                 }
                 let _ = window.hide();
             }
         })
         .run(tauri::generate_context!())
         .expect("StarDive WebView2");
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    #[test]
+    fn negative_origin_and_edges_do_not_invent_positions() {
+        let region = json!([-1920, -150, 1920, 1080]);
+        assert_eq!(relative_pixel(-1920., -150., &region), Some([0, 0]));
+        assert_eq!(relative_pixel(-1., 929., &region), Some([1919, 1079]));
+        assert_eq!(relative_pixel(0., 100., &region), None);
+        assert_eq!(relative_pixel(-100., 930., &region), None);
+        assert_eq!(relative_pixel(-1921., 0., &region), None);
+        assert_eq!(relative_pixel(-1., 0., &Value::Null), None);
+    }
 }

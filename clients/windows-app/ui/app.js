@@ -2,30 +2,214 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const $ = id => document.getElementById(id);
 const panel = action => invoke("panel", {action});
-const request = (op, options = {}) => invoke("request", {req: {...options, op}});
+const request = (op, options = {}) => invoke("request", {req: sessionOptions(options,op)});
+const continuous=p=>p.speech==="raixis-live"||p.speech==="local-live";
+const onDevice=p=>p.speech==="local"||p.speech==="local-live";
+// Playback is local to the WebView. Never pass installed voice identifiers to the service.
+function sessionOptions({voiceName,voiceRate,read,micDevice,...options},op) {return {...options,op};}
 const names = {"dry-run":"预演",background:"后台",drive:"前台",guide:"指导"};
 const defaults = {mode:"dry-run",scope:"screen",target:"pointer",label:"鼠标所在屏幕",
-  drive:false,confirmRisky:true,pace:1,tolerance:"standard",pointer:true,read:false,gatewaySpeak:false,speech:"local",provider:"raixis"};
-function prefs() {
-  const p={...defaults,...JSON.parse(localStorage.getItem("prefs") || "{}")};
-  // An unavailable saved route must never silently send data to a different provider.
-  if(!["raixis","ark"].includes(p.provider))p.provider="";
+  drive:false,confirmRisky:true,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"session",speech:"local",provider:"raixis"};
+function prefs(raw=localStorage.getItem("prefs")) {
+  const p={...defaults,...JSON.parse(raw || "{}")};
+  p.read=p.read===true;
+  p.voiceName=typeof p.voiceName==="string"?p.voiceName:"";
+  p.voiceRate=Number.isFinite(p.voiceRate)?Math.max(.5,Math.min(1.5,p.voiceRate)):1;
+  // User-facing Windows builds route exclusively through the Raixis account gateway.
+  p.provider="raixis";
+  if(!["local","local-live","whisper-local","raixis","raixis-live"].includes(p.speech))p.speech="raixis-live";
+  if(!["qwen3-asr:0.6b","qwen3-asr:1.7b"].includes(p.asrModel))p.asrModel="sensevoice:small";
+  p.micDevice=typeof p.micDevice==="string"?p.micDevice:"";
+  if(!["zh","yue","en","ja","ko"].includes(p.speechLanguage))p.speechLanguage="";
+  delete p.gatewaySpeak;
   return p;
 }
 function save(p) { localStorage.setItem("prefs",JSON.stringify(p)); }
+const localVoices=()=>window.speechSynthesis?.getVoices().filter(v=>v.localService)??[];
+let spoken=null;
+function stopSpeech(){
+  if(!spoken)return;
+  spoken=null;
+  window.speechSynthesis?.cancel();
+}
+function readReply(text,p,finish){
+  stopSpeech();
+  if(!p.read||!text?.trim())return;
+  const voices=localVoices();
+  const voice=voices.find(v=>v.voiceURI===p.voiceName)||voices.find(v=>v.default)||
+    voices.find(v=>v.lang.startsWith("zh"))||voices[0];
+  if(!voice){finish("未找到本机声音，请在 Windows 语音设置中安装语音包。");return;}
+  const line=new SpeechSynthesisUtterance(text);
+  line.voice=voice;line.lang=voice.lang;line.rate=p.voiceRate;
+  spoken=line;
+  const done=message=>{if(spoken===line){spoken=null;finish(message);}};
+  line.onend=()=>done("");
+  line.onerror=()=>done("朗读失败，请检查 Windows 语音包和音频输出。");
+  try{window.speechSynthesis.speak(line);}catch{line.onerror();}
+}
+addEventListener("pagehide",stopSpeech);
 const svg = path => '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="'+path+'"/></svg>';
 $("stop").onclick = () => panel("stop");
 let escapeAt = -1000;
 addEventListener("keydown", e=>{
   if(e.key!=="Escape" || e.repeat) return;
+  stopSpeech();
   const now=performance.now();
   if(now-escapeAt<600) panel("stop");
   else panel("clear");
   escapeAt=now;
 });
 
+function micOptions({micDevice}=prefs()){
+  const audio={channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true};
+  if(micDevice)audio.deviceId={exact:micDevice};
+  return {audio};
+}
+function voiceProfile(){
+  const toggle=$("ownerOnly"),prepare=$("voicePrepare"),record=$("voiceRecord"),
+    remove=$("voiceDelete"),cancel=$("voiceCancel"),note=$("voiceMessage");
+  let status={},prepared=false,deleting=false,active=null,pending=false;
+  function render(message){
+    const busy=pending||!!active;
+    toggle.disabled=busy||!status.enrolled||status.broken;
+    toggle.checked=!!status.enabled;
+    prepare.hidden=prepared||busy||deleting;
+    prepare.disabled=!status.loaded;
+    record.hidden=!prepared||busy||deleting;
+    record.textContent=status.enrolled?"重新录制":"开始录制";
+    cancel.hidden=!active&&!deleting;
+    remove.hidden=!status.enrolled||busy;
+    remove.textContent=deleting?"确认删除":"删除声纹";
+    note.textContent=message||(status.broken?"声纹无法读取，请删除并重新录制。":
+      status.enabled?"已开启，本机优先核对说话人。":status.enrolled?"已录制，过滤未开启。":"未录制，默认关闭。");
+  }
+  async function change(action,fields={}){
+    if(pending||active)return;
+    pending=true;deleting=false;
+    render(({prepare:"正在准备本机模型…",enroll:"正在本机核对声纹…"})[action]||"正在读取…");
+    try{
+      status={...await request("voice_profile",{action,...fields}),loaded:true};
+      if(action==="prepare")prepared=true;
+      render(action==="prepare"?"准备完成。点击录制后请独自朗读 12 秒。":"");
+    }catch(e){render(String(e));}
+    finally{pending=false;render(note.textContent);}
+  }
+  function release(take){
+    clearInterval(take.timer);
+    take.stream?.getTracks().forEach(t=>t.stop());
+    if(take.rec?.state==="recording")take.rec.stop();
+  }
+  function reset(){
+    const old=active;active=null;deleting=false;
+    if(old)release(old);
+    if(!pending)render();
+  }
+  prepare.onclick=()=>change("prepare");
+  toggle.onchange=()=>change("toggle",{enabled:toggle.checked});
+  remove.onclick=()=>{
+    if(deleting)return change("delete");
+    deleting=true;render("确认删除本机声纹并关闭过滤？");
+  };
+  cancel.onclick=reset;
+  record.onclick=async event=>{
+    if(!event.isTrusted||pending||active||!prepared)return;
+    if(localStorage.getItem("state")==="处理中"){render("请先停止小岛任务或通话。");return;}
+    const take=active={},chunks=[];
+    render("请允许麦克风访问，准备朗读。");
+    try{
+      take.stream=await navigator.mediaDevices.getUserMedia(micOptions());
+      if(active!==take){release(take);return;}
+      take.rec=new MediaRecorder(take.stream);
+      take.rec.ondataavailable=e=>chunks.push(e.data);
+      take.rec.onerror=()=>{if(active===take){reset();render("录音失败，请重试。");}};
+      take.rec.onstop=async()=>{
+        release(take);
+        if(active!==take)return;
+        try{
+          const data=await new OfflineAudioContext(1,1,24000).decodeAudioData(await new Blob(chunks).arrayBuffer());
+          if(active!==take)return;
+          const pcm=Int16Array.from(data.getChannelData(0).subarray(0,288000),v=>Math.max(-1,Math.min(1,v))*32767);
+          const bytes=new Uint8Array(pcm.buffer);
+          let s="";
+          for(let i=0;i<bytes.length;i+=4096)s+=String.fromCharCode(...bytes.subarray(i,i+4096));
+          active=null;
+          await change("enroll",{pcm:btoa(s)});
+        }catch{if(active===take){reset();render("未录到有效声音，请重试。");}}
+      };
+      let left=12;
+      const prompt=()=>render("录制中 · "+left+" 秒　请朗读“今天的阳光很好，我准备整理桌面上的文件，再打开日历，安排明天下午的工作。录制结束后，我可以随时关闭语音过滤。”");
+      take.rec.start();prompt();
+      take.timer=setInterval(()=>{if(--left<=0)release(take);else prompt();},1000);
+    }catch{if(active===take){reset();render("麦克风不可用，请检查权限。");}}
+  };
+  addEventListener("pagehide",reset);
+  addEventListener("visibilitychange",()=>{if(document.hidden)reset();});
+  addEventListener("blur",()=>{if(active?.rec)reset();});
+  addEventListener("storage",e=>{if(e.key==="state"&&e.newValue==="处理中")reset();});
+  listen("cancel",reset);
+  listen("cancel-recording",reset);
+  return selected=>{reset();if(selected)change("status");};
+}
+
 function settings(){
+  invoke("journal_enabled").then(value=>{$("journalNotice").hidden=value!==true;}).catch(()=>{});
+  const showVoice=voiceProfile();
   const p=prefs(), nav=[...document.querySelectorAll("nav button")];
+  let deviceVersion=0;
+  async function listInputs(){
+    const version=++deviceVersion, box=$("micDevice");
+    let devices=[];
+    try{devices=(await navigator.mediaDevices.enumerateDevices()).filter(d=>
+      d.kind==="audioinput" && d.deviceId && !["default","communications"].includes(d.deviceId));}catch{}
+    if(version!==deviceVersion)return;
+    box.replaceChildren(new Option("系统默认",""),...devices.map((d,i)=>new Option(d.label||"麦克风 "+(i+1),d.deviceId)));
+    const missing=p.micDevice&&!devices.some(d=>d.deviceId===p.micDevice);
+    if(missing)box.add(new Option("所选麦克风不可用",p.micDevice));
+    box.value=p.micDevice;
+    $("micHint").textContent=missing?"请连接所选麦克风或改用系统默认。":
+      devices.length?"下一次录音、通话和声纹录入使用所选设备。":"允许麦克风访问后可选择设备。";
+  }
+  navigator.mediaDevices?.addEventListener?.("devicechange",listInputs);
+  window.addEventListener("focus",listInputs);
+  listInputs();
+  const voice=$("voiceName"), rate=$("voiceRate"), preview=$("previewVoice"), status=$("voiceStatus");
+  function stopPreview(){
+    stopSpeech();preview.textContent="试听";status.textContent="";
+  }
+  function listVoices(){
+    const choices=localVoices();
+    voice.replaceChildren(new Option("系统默认",""),...choices.map(v=>new Option(v.name,v.voiceURI)));
+    const found=choices.some(v=>v.voiceURI===p.voiceName);
+    voice.value=found?p.voiceName:"";
+    if(p.read&&p.voiceName&&!found&&choices.length)status.textContent="所选声音不可用，已改用本机默认声音。";
+  }
+  window.speechSynthesis?.addEventListener("voiceschanged",listVoices);
+  listVoices();
+  function displayRate(){
+    $("rateValue").textContent=Number(rate.value).toFixed(1)+"×";
+    rate.setAttribute("aria-valuetext",$("rateValue").textContent);
+  }
+  rate.value=p.voiceRate;rate.oninput=displayRate;displayRate();
+  voice.onchange=rate.onchange=()=>{
+    stopPreview();p.voiceName=voice.value;p.voiceRate=Number(rate.value);save(p);
+  };
+  preview.onclick=()=>{
+    if(spoken){stopPreview();return;}
+    if(localStorage.getItem("state")==="处理中"){status.textContent="请先结束当前任务或通话再试听。";return;}
+    preview.textContent="停止";status.textContent="";
+    readReply("你好，我是 StarDive。这是你的语音回复。",p,message=>{
+      preview.textContent="试听";status.textContent=message;
+    });
+  };
+  addEventListener("keydown",e=>{if(e.key==="Escape")stopPreview();});
+  addEventListener("storage",e=>{if(e.key==="state"&&e.newValue==="处理中")stopPreview();});
+  listen("cancel-recording",stopPreview);
+  listen("cancel",stopPreview);
+  const legacyPrefs=JSON.parse(localStorage.getItem("prefs")||"{}");
+  if((legacyPrefs.provider && legacyPrefs.provider!==p.provider) || (legacyPrefs.speech && legacyPrefs.speech!==p.speech) || "gatewaySpeak" in legacyPrefs){
+    delete legacyPrefs.gatewaySpeak;
+    save({...legacyPrefs,provider:p.provider,speech:p.speech});
+  }
   const labels=nav.map(b=>b.textContent);
   const icons=["M3 7h10m4 0h4M3 17h4m4 0h10M13 4h4v6h-4zM7 14h4v6H7z",
     "M3 10v4m4-9v14m5-17v20M17 6v12m4-8v4",
@@ -33,7 +217,10 @@ function settings(){
     "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18M12 11v5m0-9v.5"];
   const tabs=[["通用","快捷键"],["模型与服务","语音"],["隐私与共享","安全"],[]];
   function page(i){
-    clearKey();
+    stopPreview();
+    stopEnrollment();
+    showVoice(i===3&&!continuous(p));
+    if(i===3)updateModel();
     const group=Math.floor(i/2);
     nav.forEach((b,j)=>b.classList.toggle("active",j===group));
     document.querySelector("h1").textContent=labels[group];
@@ -45,40 +232,77 @@ function settings(){
     });
     document.querySelectorAll("section").forEach((s,j)=>s.hidden=j!==i);
     document.querySelector("article").scrollTop=0;
-    if(i===4) refresh();
-    if(i===2&&p.provider==="ark")keyAction("status");
+    resetMemory();
+    resetNotes();
+    if(i===4){refresh();memoryAction("read");notesAction("read");}
+    if(i===6){loadVersion();}
   }
   nav.forEach((b,j)=>{b.insertAdjacentHTML("afterbegin",svg(icons[j]));b.onclick=()=>page(j*2);});
   document.querySelectorAll("[data-jump]").forEach(b=>b.onclick=()=>page(+b.dataset.jump));
+  let requestId=0, downloading=false;
+  const modelNote=$("asrStatus"), install=$("asrInstall");
+  async function updateModel(){
+    if(downloading)return;
+    const current=++requestId, asrModel=p.asrModel;
+    install.hidden=true;
+    if(!onDevice(p))return;
+    if(asrModel==="sensevoice:small"){modelNote.textContent="已内置，可离线转写。";return;}
+    modelNote.textContent="正在检查本机模型…";
+    try{
+      const result=await request("asr_model",{action:"status",asrModel});
+      if(current!==requestId)return;
+      install.hidden=result.installed;
+      const small=asrModel==="qwen3-asr:0.6b";
+      modelNote.textContent=result.installed?"已安装 · 自动识别语言。":
+        (small?"约 987 MB，优先复用本机 Blurt 模型。":"约 2.4 GB。")+"从 Hugging Face 下载 ONNX 模型，完成后可用。";
+    }catch(e){if(current===requestId)modelNote.textContent=String(e);}
+  }
+  listen("asr-progress",({payload})=>{
+    if(downloading&&payload.model===p.asrModel)
+      modelNote.textContent="正在安装并校验模型 · "+payload.percent+"%";
+  });
+  install.onclick=async()=>{
+    if(downloading)return;
+    downloading=true;install.hidden=true;
+    $("speech").disabled=$("asrModel").disabled=true;
+    modelNote.textContent="正在准备模型…";
+    try{
+      const result=await request("asr_model",{action:"install",asrModel:p.asrModel});
+      if(!result.installed)throw Error("模型安装未完成，请重试。");
+      modelNote.textContent="已安装 · 自动识别语言。";
+    }catch(e){modelNote.textContent=String(e);install.hidden=false;}
+    finally{downloading=false;$("speech").disabled=$("asrModel").disabled=false;}
+  };
   function render(){
-    const direct=p.provider==="ark";
-    $("modelSummary").textContent=(!p.provider?"请重新选择服务":direct?"豆包 · 火山方舟直连":"锐识网关 · 豆包 Seed")+"　〉";
-    $("speechSummary").textContent=$("speech").selectedOptions[0].text+"　〉";
-    $("realtime").hidden=p.speech!=="seed";
-    $("gatewayVoice").hidden=p.speech!=="raixis-live";
-    $("gatewayState").textContent=p.provider==="raixis"?"锐识网关　〉":"需手动选择锐识网关　〉";
+    $("modelSummary").textContent="星图锐识　〉";
+    voice.disabled=rate.disabled=preview.disabled=!p.read;
+    const live=continuous(p), local=onDevice(p);
+    $("speech").value=p.speech.replace(/-live$/,"");
+    $("speechMode").value=live?"live":"single";
+    $("speechMode").disabled=p.speech==="whisper-local";
+    $("asrModel").value=p.asrModel;
+    $("localAsr").hidden=!local;
+    $("speechSummary").textContent=(live?"连续语音 · ":"")+
+      (local?$("asrModel").selectedOptions[0].text:$("speech").selectedOptions[0].text)+"　〉";
+    $("gatewayVoice").hidden=!live;
+    $("personalVoice").hidden=live;
+    $("liveDisclosure").textContent="点小岛麦克风开始。停顿后，"+
+      (local?"仅将转写文字、所选画面和控件":"将语音、指令、所选画面和控件")+
+      "交给星图锐识，可能消耗锐识积分。前台模式可直接执行任务。点停止或连按两次 Esc 结束，最长 5 分钟。";
+    $("speakerSetup").hidden=p.speaker!=="saved";
+    $("speakerHint").textContent={
+      session:"请先独自说一句完整指令。识别到首句有效指令后，本机记住这位说话人，通话结束即清除。请避免旁人先开口。",
+      saved:"请独自连续说话。录入时仅在本机处理，用 Windows 加密保存声纹特征，不保留录音。仅在此模式使用。",
+      off:"不区分说话人。"
+    }[p.speaker]+" 校验可能误判短句和重叠语音，紧急停止请连按两次 Esc。";
+    const auto=local&&p.asrModel!=="sensevoice:small";
+    $("languageRow").hidden=p.speech==="raixis"||(auto&&!live);
+    $("languageLabel").textContent=live&&(!local||auto)?"本机预览语言":"口语语言";
     $("speechHint").textContent={local:"录音留在本机。再次点麦克风结束，转写后可编辑，最长 30 秒。",
+      "whisper-local":"需自行启动兼容 Whisper 的本机服务（127.0.0.1:8178）。仅单次转写，服务不可用时不会转发云端。",
       raixis:"每次确认后将录音发至锐识网关，可能消耗积分。转写后可编辑，最长 30 秒。",
-      "raixis-live":"锐识账号支持自动断句、按句处理任务和文字回复。启用豆包原声播报另需豆包语音密钥。",
-      seed:p.provider==="raixis"?"当前任务走锐识网关。请将语音服务改为「连续语音 · 锐识网关」，或选择火山方舟直连。":"实时对话使用独立的豆包语音密钥，支持前台、指导和预演。"}[p.speech];
-    $("routeState").textContent=direct?"火山方舟直连　〉":"需手动选择火山方舟直连　〉";
-    $("chooseProvider").hidden=!!p.provider;
-    $("raixisPanel").hidden=p.provider!=="raixis";
-    $("arkPanel").hidden=!direct;
-    if(direct){
-      const model=document.createElement("span");
-      model.textContent="coze-2-2-turbo-261215";
-      $("directModel").replaceChildren("豆包 · 北京区",model);
-      const company="火山方舟";
-      $("directInfo").textContent="提交指令后，任务、画面和控件信息直接发送到 "+company+"，费用由 "+company+" 账号承担。语音转写单独设置。";
-      $("keyTitle").textContent=company+" API Key";
-      $("arkKey").setAttribute("aria-label",$("keyTitle").textContent);
-    }
-    for(const b of $("providers").children){
-      const active=b.dataset.provider===p.provider;
-      b.classList.toggle("active",active);
-      b.setAttribute("aria-pressed",String(active));
-    }
+      "local-live":"录音留在本机，自动断句。"+(auto?"SenseVoice 预览，千问完成最终转写。":"")+"执行任务需要登录锐识。",
+      "raixis-live":"锐识账号支持自动断句、按句处理任务和文字回复，消耗锐识积分。"}[p.speech];
     $("summary").textContent=(p.label||"请重新选择")+"　〉";
     [...$("modes").children].forEach(b=>b.classList.toggle("active",b.dataset.mode===p.mode));
     $("hint").textContent={"dry-run":"只预演步骤，不点击或输入。",guide:"显示指引和标注，由你操作。",
@@ -91,89 +315,102 @@ function settings(){
     b.onclick=()=>{if(mode==="drive"&&!p.drive){page(5);return;}p.mode=mode; save(p); render();};
     $("modes").append(b);
   }
-  for (const id of ["pace","drive","confirmRisky","read","gatewaySpeak","pointer","tolerance","speech"]){
+  let enrollment=null, speakerVersion=0, hasSpeaker=false;
+  function stopEnrollment(){
+    if(enrollment){
+      enrollment.cancelled=true;
+      enrollment.stream?.getTracks().forEach(t=>t.stop());
+      if(enrollment.recorder?.state==="recording")enrollment.recorder.stop();
+    }
+  }
+  async function speakerAction(action,pcm){
+    const version=++speakerVersion;
+    $("speakerRemove").hidden=true;
+    $("speakerEnroll").disabled=true;
+    try{
+      const result=await request("speaker",{action,pcm});
+      if(version!==speakerVersion)return;
+      hasSpeaker=result.saved;
+      $("speakerStatus").textContent=result.saved?"已加密保存在本机":"尚未录入，请先录入再开始通话。";
+      $("speakerEnroll").textContent=result.saved?"重新录入 6 秒":"录入 6 秒";
+      $("speakerRemove").hidden=!result.saved;
+    }catch(e){if(version===speakerVersion){
+      $("speakerStatus").textContent=String(e);
+      $("speakerRemove").hidden=!hasSpeaker;
+    }}
+    finally{if(version===speakerVersion)$("speakerEnroll").disabled=false;}
+  }
+  $("speakerRemove").onclick=async e=>{
+    if(!e.isTrusted||enrollment)return;
+    if($("speakerRemove").textContent!=="确定删除"){
+      $("speakerRemove").textContent="确定删除";
+      setTimeout(()=>{$("speakerRemove").textContent="删除本机声纹";},4000);
+      return;
+    }
+    await speakerAction("remove");
+    $("speakerRemove").textContent="删除本机声纹";
+  };
+  $("speakerEnroll").onclick=async e=>{
+    if(!e.isTrusted)return;
+    if(enrollment){stopEnrollment();return;}
+    const job=enrollment={};
+    const status=$("speakerStatus"),btn=$("speakerEnroll");
+    $("speakerRemove").hidden=true;
+    btn.textContent="取消录入";
+    status.textContent="正在打开麦克风…";
+    try{
+      job.stream=await navigator.mediaDevices.getUserMedia(micOptions(p));
+      if(job.cancelled)return;
+      const rec=job.recorder=new MediaRecorder(job.stream),parts=[];
+      rec.ondataavailable=e=>parts.push(e.data);
+      const stopped=new Promise((resolve,reject)=>{rec.onstop=resolve;rec.onerror=reject;});
+      rec.start();
+      status.textContent="录入中，请自然说话 6 秒。";
+      job.timer=setTimeout(()=>{if(rec.state==="recording")rec.stop();},6000);
+      await stopped;
+      job.stream.getTracks().forEach(t=>t.stop());
+      if(job.cancelled)return;
+      status.textContent="正在本机提取声纹…";
+      const buffer=await new OfflineAudioContext(1,1,24000).decodeAudioData(await new Blob(parts).arrayBuffer());
+      const raw=new Uint8Array(Int16Array.from(buffer.getChannelData(0),v=>Math.max(-1,Math.min(1,v))*32767).buffer);
+      let s="";
+      for(let i=0;i<raw.length;i+=4096)s+=String.fromCharCode(...raw.subarray(i,i+4096));
+      if(!job.cancelled)await speakerAction("enroll",btoa(s));
+    }catch{status.textContent="录音未完成，请检查麦克风权限。";}
+    finally{
+      clearTimeout(job.timer);
+      job.stream?.getTracks().forEach(t=>t.stop());
+      if(job.cancelled)status.textContent="已取消录入";
+      if(btn.textContent==="取消录入")btn.textContent=hasSpeaker?"重新录入 6 秒":"录入 6 秒";
+      $("speakerRemove").hidden=!hasSpeaker;
+      enrollment=null;
+    }
+  };
+  addEventListener("pagehide",stopEnrollment);
+  document.addEventListener("visibilitychange",()=>{if(document.hidden)stopEnrollment();});
+  listen("cancel",stopEnrollment);
+  listen("cancel-recording",stopEnrollment);
+  $("speech").onchange=$("speechMode").onchange=$("asrModel").onchange=()=>{
+    stopEnrollment();
+    const service=$("speech").value;
+    p.speech=service+($("speechMode").value==="live"&&service!=="whisper-local"?"-live":"");
+    p.asrModel=$("asrModel").value;
+    showVoice(!continuous(p));
+    if(continuous(p)&&p.speaker==="saved")speakerAction("read");
+    save(p);render();updateModel();
+  };
+  for (const id of ["pace","drive","confirmRisky","read","pointer","tolerance","speaker","micDevice","speechLanguage"]){
     const el=$(id), key=el.type==="checkbox"?"checked":"value";
     el[key]=p[id]; el.onchange=()=>{
+      stopEnrollment();
       p[id]=id==="pace"?Number(el.value):el[key];
+      if(id==="micDevice")listInputs();
+      if(id==="read")stopPreview();
+      if(p.speaker==="saved"&&id==="speaker")speakerAction("read");
       if(!p.drive&&p.mode==="drive")p.mode="dry-run";
       save(p);render();
     };
   }
-  // Keep the key out of preferences, status messages and task requests.
-  const keyBox=$("arkKey");
-  const seedBox=$("seedKey");
-  let seedBusy=false,seedSaved=false;
-  seedBox.oninput=()=>{
-    $("seedSave").disabled=seedBusy||!seedBox.value.trim();
-    $("seedRemove").disabled=seedBusy||!seedSaved||!!seedBox.value;
-  };
-  function clearKey(){keyBox.value="";keyBox.oninput();seedBox.value="";seedBox.oninput();}
-  async function seedKeyAction(op){
-    if(seedBusy)return;
-    seedBusy=true;
-    const data=op==="save"?{key:seedBox.value.trim()}:{};
-    seedBox.value="";seedBox.disabled=true;seedBox.oninput();
-    try{
-      const result=await request("seed_"+op,data);
-      seedSaved=result.saved;
-      $("seedNote").textContent=seedSaved?"语音密钥已在本机加密保存。连接时验证服务权限。":"尚未保存语音密钥。";
-    }catch(e){$("seedNote").textContent=String(e);}
-    finally{seedBusy=false;seedBox.disabled=false;seedBox.oninput();}
-  }
-  $("seedSave").onclick=()=>seedKeyAction("save");
-  $("seedRemove").onclick=()=>seedKeyAction("remove");
-  seedKeyAction("status");
-  document.addEventListener("visibilitychange",()=>{if(document.hidden)clearKey();});
-  let keyBusy=false, hasKey=false;
-  keyBox.oninput=()=>{
-    const draft=!!keyBox.value.trim();
-    $("arkSave").disabled=keyBusy||!draft;
-    $("arkVerify").disabled=$("arkRemove").disabled=keyBusy||!hasKey||draft;
-  };
-  function keyResult(result,company){
-    if(result.status===200)return result.visible
-      ?"密钥验证通过，列表中可见当前模型。尚未验证推理权限。"
-      :"密钥验证通过，列表中未找到当前模型。请核对模型权限。";
-    if(result.status===401){
-      const code=result.code==="AuthenticationError"?"401 AuthenticationError":"401";
-      return company+" 拒绝了密钥（"+code+"）。请检查密钥和访问权限。";
-    }
-    if(result.status)return company+" 模型列表查询失败（HTTP "+result.status+"），未确认模型权限。";
-    return result.saved?"已保存到本机。可点击「验证密钥」检查授权。":"尚未保存 "+company+" 密钥。";
-  }
-  async function keyAction(op){
-    if(keyBusy)return;
-    const provider=p.provider, company="方舟";
-    if(provider!=="ark")return;
-    keyBusy=true;
-    const data=op==="save"?{key:keyBox.value.trim()}:{};
-    for(const b of $("providers").children)b.disabled=true;
-    clearKey();
-    keyBox.disabled=true;
-    $("arkNote").textContent=op==="verify"?"等待确认并查询 "+company+" 模型列表…":"正在读取本机设置…";
-    try{
-      const result=await request(provider+"_"+op,data);
-      hasKey=result.saved;
-      $("arkNote").textContent=keyResult(result,company);
-    }catch(e){$("arkNote").textContent=String(e);}
-    finally{
-      keyBusy=false;keyBox.disabled=false;keyBox.oninput();
-      keyBox.placeholder=hasKey?"输入新密钥可替换原密钥":"粘贴你的 "+company+" API Key";
-      for(const b of $("providers").children)b.disabled=false;
-    }
-  }
-  for(const b of $("providers").children)b.onclick=()=>{
-    if(keyBusy||p.provider===b.dataset.provider)return;
-    hasKey=false;
-    keyBox.placeholder="";
-    clearKey();
-    p.provider=b.dataset.provider;save(p);render();
-    if(p.provider==="raixis")accountAction("whoami");
-    else keyAction("status");
-  };
-  $("arkSave").onclick=()=>keyAction("save");
-  $("arkVerify").onclick=()=>keyAction("verify");
-  $("arkRemove").onclick=()=>keyAction("remove");
   let version=0;
   async function refresh(){
     const n=++version, full=p.scope==="screen";
@@ -201,6 +438,133 @@ function settings(){
     p.target=$("target").value;p.label=p.target?$("target").selectedOptions[0].text:"";save(p);render();
   };
   $("refresh").onclick=refresh;
+  let noteVersion=0;
+  function noteButton(){
+    $("noteAdd").disabled=!$("noteApp").value||!$("noteText").value.trim()||$("noteApp").disabled;
+  }
+  function resetNotes(){
+    ++noteVersion;
+    $("noteText").value=$("noteStatus").textContent="";
+    $("noteList").replaceChildren();
+    $("noteApp").replaceChildren();
+    $("noteApp").disabled=$("noteText").disabled=true;
+    noteButton();
+  }
+  async function notesAction(action,app,text){
+    const n=++noteVersion,chosen=$("noteApp").value;
+    $("noteApp").disabled=$("noteText").disabled=true;
+    noteButton();
+    for(const b of $("noteList").querySelectorAll("button"))b.disabled=true;
+    try{
+      const {choices,notes}=await request("notes",{action,app,text});
+      if(n!==noteVersion)return;
+      $("noteStatus").textContent="";
+      $("noteApp").replaceChildren(new Option("选择正在运行的应用",""));
+      for(const name of choices)$("noteApp").add(new Option(name,name));
+      if(choices.includes(chosen))$("noteApp").value=chosen;
+      if(action==="add")$("noteText").value="";
+      $("noteList").replaceChildren();
+      for(const [name,lines] of Object.entries(notes)){
+        const row=document.createElement("div"),label=document.createElement("strong"),
+          body=document.createElement("span"),remove=document.createElement("button");
+        label.textContent=name;
+        body.textContent=lines.join("\n");
+        remove.textContent="移除";
+        remove.onclick=()=>{
+          if(remove.textContent==="确认移除全部")notesAction("remove",name);
+          else remove.textContent="确认移除全部";
+        };
+        remove.onblur=()=>{remove.textContent="移除";};
+        row.append(label,body,remove);
+        $("noteList").append(row);
+      }
+    }catch(e){
+      if(n===noteVersion)$("noteStatus").textContent=String(e);
+    }finally{
+      if(n===noteVersion){
+        $("noteApp").disabled=$("noteText").disabled=false;
+        for(const b of $("noteList").querySelectorAll("button"))b.disabled=false;
+        noteButton();
+      }
+    }
+  }
+  $("noteApp").onchange=$("noteText").oninput=noteButton;
+  $("noteForm").onsubmit=e=>{
+    e.preventDefault();
+    if(!$("noteAdd").disabled)notesAction("add",$("noteApp").value,$("noteText").value.trim());
+  };
+  let memoryVersion=0, stored=null;
+  function cancelClear(){
+    $("memoryClear").textContent="清空记忆";
+    $("memoryCancel").hidden=true;
+  }
+  function resetMemory(){
+    ++memoryVersion;
+    stored=null;
+    cancelClear();
+    $("memoryText").value="";
+    $("memoryList").replaceChildren();
+    $("memoryNote").textContent="";
+    $("memoryOn").checked=false;
+    for(const id of ["memoryOn","memoryAdd","memoryText","memoryClear"])$(id).disabled=true;
+  }
+  function showMemory(value){
+    stored=value;
+    $("memoryOn").checked=value.enabled;
+    const list=$("memoryList");
+    list.replaceChildren();
+    for(const [kind,label] of [["preferences","偏好"],["tasks","任务"]]){
+      for(const text of value[kind]){
+        const row=document.createElement("div"),tag=document.createElement("strong"),
+          content=document.createElement("span"),remove=document.createElement("button");
+        tag.textContent=label;
+        content.textContent=text;
+        remove.textContent="删除";
+        remove.setAttribute("aria-label","删除这条"+label);
+        remove.onclick=()=>memoryAction("remove",{kind,text});
+        row.append(tag,content,remove);
+        list.append(row);
+      }
+    }
+    if(!list.children.length)list.textContent="还没有保存的记忆。";
+    $("memoryOn").disabled=$("memoryText").disabled=false;
+    $("memoryAdd").disabled=!$("memoryText").value.trim();
+    $("memoryClear").disabled=!list.children.length&&!value.enabled;
+  }
+  async function memoryAction(action,fields={}){
+    const n=++memoryVersion, provider="raixis";
+    cancelClear();
+    $("memoryRoute").textContent="当前服务 · 锐识网关";
+    $("memoryNote").textContent="正在读取…";
+    for(const id of ["memoryOn","memoryAdd","memoryText","memoryClear"])$(id).disabled=true;
+    for(const b of $("memoryList").querySelectorAll("button"))b.disabled=true;
+    try{
+      const value=await request("memory",{provider,action,...fields});
+      if(n!==memoryVersion)return;
+      if(action==="add"||action==="clear")$("memoryText").value="";
+      showMemory(value);
+      $("memoryNote").textContent=action==="clear"?"记忆已清空。":"";
+    }catch(e){
+      if(n!==memoryVersion)return;
+      if(stored)showMemory(stored);
+      $("memoryNote").textContent=String(e);
+    }
+  }
+  $("memoryOn").onchange=()=>memoryAction("toggle",{enabled:$("memoryOn").checked});
+  $("memoryText").oninput=()=>{$("memoryAdd").disabled=!$("memoryText").value.trim();};
+  $("memoryForm").onsubmit=e=>{
+    e.preventDefault();
+    if(!$("memoryAdd").disabled)memoryAction("add",{text:$("memoryText").value});
+  };
+  $("memoryClear").onclick=()=>{
+    if(!$("memoryCancel").hidden){memoryAction("clear");return;}
+    $("memoryClear").textContent="确认清空当前服务的记忆";
+    $("memoryCancel").hidden=false;
+  };
+  $("memoryCancel").onclick=cancelClear;
+  listen("memory-changed",()=>{
+    if(!$("memoryOn").closest("section").hidden)memoryAction("read");
+  });
   const buttons=["login","whoami","logout"].map($);
   let accountBusy=false;
   async function accountAction(op){
@@ -227,6 +591,63 @@ function settings(){
     }
   }
   buttons.forEach(b=>b.onclick=()=>accountAction(b.id));
+  let updateBusy=false;
+  async function loadVersion(){
+    try{
+      const info=await request("version_info");
+      if(info?.version){
+        $("appVersion").textContent=info.patch_version?info.version+"（热更新）":info.version;
+      }
+    }catch{}
+  }
+  $("checkUpdate").onclick=async()=>{
+    if(updateBusy)return;
+    updateBusy=true;
+    $("checkUpdate").disabled=true;
+    $("applyUpdate").hidden=true;
+    $("updateNote").textContent="正在检查更新…";
+    try{
+      const r=await request("update_check");
+      if(r.status==="available"&&r.kind==="brain_patch"){
+        const mb=r.size?(r.size/1048576).toFixed(1):"1.0";
+        $("applyUpdate").textContent="立即热更新到 "+r.version;
+        $("applyUpdate").hidden=false;
+        $("updateNote").textContent="发现小版本更新 "+r.version+"（约 "+mb+" MB），无需重装，下次任务立即生效。";
+      }else if(r.status==="available"){
+        $("updateNote").textContent="发现新版本 "+r.version+"（包含底层组件升级），请前往官方发布页下载新版安装包。";
+      }else if(r.status==="up_to_date"){
+        $("updateNote").textContent="已是最新版本（"+(r.current||$("appVersion").textContent)+"）。";
+      }else{
+        $("updateNote").textContent=r.message||"暂时没有可用更新。";
+      }
+    }catch(e){
+      $("updateNote").textContent=String(e);
+    }finally{
+      updateBusy=false;
+      $("checkUpdate").disabled=false;
+    }
+  };
+  $("applyUpdate").onclick=async()=>{
+    if(updateBusy)return;
+    if(localStorage.getItem("state")==="处理中"){
+      $("updateNote").textContent="请先停止当前任务或通话后再更新。";
+      return;
+    }
+    updateBusy=true;
+    $("checkUpdate").disabled=$("applyUpdate").disabled=true;
+    $("updateNote").textContent="正在下载并验证签名…";
+    try{
+      const r=await request("update_apply");
+      $("applyUpdate").hidden=true;
+      $("updateNote").textContent="已更新到 "+r.version+"，下一次任务将直接使用新版本。";
+      await loadVersion();
+    }catch(e){
+      $("updateNote").textContent=String(e);
+    }finally{
+      updateBusy=false;
+      $("checkUpdate").disabled=$("applyUpdate").disabled=false;
+    }
+  };
   $("open").onclick=()=>{panel("hide");panel("input");};
   $("quit").onclick=()=>panel("quit");
   listen("voice-settings",()=>page(3));
@@ -234,48 +655,150 @@ function settings(){
   listen("cancel",()=>{$("service").textContent="已停止";});
   addEventListener("storage",e=>{if(e.key==="state")$("service").textContent=e.newValue;});
   render();page(0);
-  if(p.provider==="raixis")accountAction("whoami");
+  if(p.speaker==="saved")speakerAction("read");
+  accountAction("whoami");
+}
+
+// Paint only the surface at monitor resolution. Text, icons and input stay
+// in the DOM, outside the soft edge filter. No native mask tracks the animation.
+function observeIsland(pill){
+  const canvas=$("islandSurface"), ctx=canvas.getContext("2d");
+  listen("island-hover",({payload:over})=>{pill.dataset.over=String(over);});
+  let pending=null, sending=false;
+  async function sync(){
+    if(!innerWidth||!innerHeight)return;
+    const {left,top,right,bottom,width,height}=pill.getBoundingClientRect();
+    const radius=parseFloat(getComputedStyle(pill).borderTopLeftRadius);
+    const w=Math.round(innerWidth*devicePixelRatio), h=Math.round(innerHeight*devicePixelRatio);
+    if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
+    ctx.clearRect(0,0,w,h);
+    ctx.save();
+    ctx.scale(w/innerWidth,h/innerHeight);
+    const shade=ctx.createLinearGradient(0,top,0,bottom);
+    shade.addColorStop(0,"#242529");shade.addColorStop(1,"#131417");
+    ctx.fillStyle=shade;
+    ctx.filter="blur("+Math.max(.65,.48*devicePixelRatio)+"px)";
+    ctx.beginPath();ctx.roundRect(left,top,width,height,radius);ctx.fill();
+    ctx.restore();
+
+    // Never queue a second animation behind a slow IPC round trip.
+    pending={bounds:[left/innerWidth,top/innerHeight,right/innerWidth,bottom/innerHeight],radius:radius/innerHeight};
+    if(sending)return;
+    sending=true;
+    try{
+      while(pending){
+        const geometry=pending;pending=null;
+        await invoke("island_shape",geometry).catch(()=>console.warn("Island hit area update failed"));
+      }
+    }finally{sending=false;}
+  }
+  new ResizeObserver(sync).observe(pill,{box:"border-box"});
+  addEventListener("resize",sync);
 }
 
 function island(){
+  // WebView2 populates the installed voices asynchronously on first access.
+  localVoices();
+  if(window.ResizeObserver)observeIsland($("voiceSignal").parentElement);
   let busy=false, recording=false, generation=0, recorder, timer;
   const caption=$("caption"), input=$("prompt");
-  const say=(title,note)=>{
-    caption.firstElementChild.textContent=title;
+  const pill=caption.closest(".pill");
+  let journalId="", paint=0, collapse, draftId="";
+  function stamp(stage,id=journalId,seq=0){
+    if(!id)return;
+    invoke("journal_ui",{id,stage,timestamp:Date.now(),seq}).catch(()=>{});
+  }
+  function startLog(stage,id=""){
+    journalId=id||Date.now()+"-"+crypto.randomUUID();
+    stamp(stage);
+  }
+  function visible(stage,element){
+    const id=journalId, seq=++paint;
+    if(!id)return;
+    const deadline=Date.now()+600;
+    function painted(){
+      if(seq!==paint||id!==journalId||document.hidden||!element.getClientRects().length)return;
+      const style=getComputedStyle(element);
+      if(style.visibility==="visible"&&Number(style.opacity)>0)stamp(stage,id,seq);
+      else if(Date.now()<deadline)requestAnimationFrame(painted);
+    }
+    requestAnimationFrame(()=>requestAnimationFrame(painted));
+  }
+  // Loading ends on the live service acknowledgement or MediaRecorder.start().
+  function voiceSignal(phase){
+    const icon=$("voiceSignal");
+    icon.dataset.phase=phase;
+    icon.setAttribute("aria-label",phase==="loading"?"正在加载语音":phase==="listening"?"麦克风正在收音":"麦克风未收音");
+  }
+  function watchCapture(stream,active){
+    const track=stream.getAudioTracks()[0];
+    const update=()=>voiceSignal(active()&&track.readyState==="live"&&!track.muted&&track.enabled?"listening":"idle");
+    const events=["mute","unmute","ended"];
+    events.forEach(name=>track.addEventListener(name,update));
+    return {update,close(){
+      events.forEach(name=>track.removeEventListener(name,update));
+      voiceSignal("idle");
+    }};
+  }
+  // Only the local WebView hover light uses these values.
+  addEventListener("pointermove",e=>{
+    const style=document.body.style;
+    style.setProperty("--light-x",e.clientX+"px");
+    style.setProperty("--light-y",e.clientY+"px");
+  },{passive:true});
+  const say=(title,note,stage="")=>{
+    ++paint;
+    const split=title.indexOf(" · ");
+    caption.firstElementChild.textContent=split<0?title:title.slice(0,split);
+    if(split>=0){
+      const detail=document.createElement("span");
+      detail.textContent=title.slice(split);
+      caption.firstElementChild.append(detail);
+    }
     caption.lastElementChild.textContent=note;
     caption.title=title+"　"+note;
+    if(stage&&note){
+      if(["answer_visible","failure_visible","transcript_visible","preview_visible"].includes(stage)){
+        clearTimeout(collapse);
+        pill.dataset.reply="true";
+        collapse=setTimeout(()=>delete pill.dataset.reply,8000);
+      }
+      visible(stage,caption.lastElementChild);
+    }
   };
   const destination=p=>{
-    const provider={raixis:"锐识网关",ark:"方舟直连"}[p.provider]||"请重新选择模型";
     const scope=p.scope==="screen"?"整屏 "+(p.target==="pointer"?"鼠标所在屏":p.label):p.label;
     const mode=names[p.mode]+(!p.confirmRisky&&["drive","background"].includes(p.mode)?"直接执行":"");
-    const voice=p.provider==="raixis"&&p.speech==="raixis-live"&&p.gatewaySpeak?" + 豆包播报":"";
-    return [mode,provider+voice,p.target?scope:"请选择共享范围"].join(" · ");
+    return [mode,"锐识网关",p.target?scope:"请选择共享范围"].join(" · ");
   };
   function ready(){
-    const p=prefs(), realtime=p.speech==="seed", gateway=p.speech==="raixis-live";
-    const mismatch=(gateway&&p.provider!=="raixis")||(realtime&&p.provider!=="ark");
-    $("mic").title=mismatch?"选择匹配的语音服务":gateway?"开始连续语音 · 锐识网关":realtime?"开始实时对话 · 豆包直连":"开始语音转写";
-    say(!p.provider?"请选择模型服务":mismatch?"请匹配语音服务":gateway?"连续语音":realtime?"实时对话":"随时听候",destination(p));
+    const p=prefs(), gateway=continuous(p);
+    const check={session:" · 本次自动识别说话人",saved:" · 使用本机声纹",off:""}[p.speaker]||"";
+    $("mic").title=gateway?"开始连续语音 · "+(onDevice(p)?"本机转写 + 锐识任务":"锐识网关")+check:"开始语音转写";
+    say(gateway?"连续语音":"随时听候",destination(p));
   }
   let live=null;
   async function liveCall(p){
     edit(false);
-    const gateway=p.speech==="raixis-live";
-    if(p.provider!==(gateway?"raixis":"ark")){
-      say("请匹配语音服务",p.provider==="raixis"?"请选择「连续语音 · 锐识网关」":"请核对模型与语音服务");
+    const gateway=true;
+    if(!continuous(p)){
+      say("请匹配语音服务","请选择「连续语音 · 锐识网关」");
       panel("voice-settings");return;
     }
     if(p.mode==="background"||!p.target){
       say("无法开始语音","请选择共享范围和前台、指导或预演模式");return;
     }
     const gen=++generation, id=crypto.randomUUID(), sources=new Set();
+    startLog("session_start");
     const current=()=>gen===generation;
-    let ctx, mic, processor, connected=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
+    let reply="";
+    let ctx, mic, signal, processor, connected=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
     const flush=()=>{for(const s of sources){s.onended=null;s.stop();s.disconnect();}sources.clear();cursor=0;};
     function close(){
+      stopSpeech();reply="";
       connected=false;unlisten?.();unlisten=null;flush();
       if(processor){processor.onaudioprocess=null;processor.disconnect();}
+      signal?.close();signal=null;voiceSignal("idle");
       mic?.getTracks().forEach(t=>t.stop());
       if(ctx&&ctx.state!=="closed")ctx.close();
     }
@@ -283,24 +806,59 @@ function island(){
       if(!current()||m.stream!==id)return;
       if(m.kind==="state"){
         connected=m.on;
-        if(connected)say(gateway?"正在聆听 · 自动断句":"实时聆听",destination(p));
-        else flush();
+        live.connected=connected;
+        signal?.update();
+        if(connected)say(gateway?"正在聆听 · 自动断句":"实时聆听",gateway&&p.speaker==="session"?"请先独自说一句完整指令":destination(p));
+        else {stopSpeech();reply="";flush();}
+      }else if(m.kind==="speaker"&&gateway){
+        const hint={short:"声音太短，请说完整一句",other:"声音未匹配，已忽略",recognizing:"正在转写",locked:"已识别本次说话人",matched:"声音已匹配",ignored:"未收到有效指令",retry:"未能核对这句话，请重试"};
+        if(hint[m.state])say(hint[m.state],destination(p));
+      }else if(m.kind==="speech"&&gateway&&connected){
+        if(m.stage==="onset"){
+          if(!live.hearing)live.before=[caption.firstElementChild.textContent,caption.lastElementChild.textContent];
+          live.partial="";live.hearing=true;live.recognizing=false;
+          say("正在听你说","停顿后自动识别");
+        }else if(m.stage==="preview"&&live.hearing){
+          live.partial=m.text;
+          say(live.recognizing?"正在理解 · 本机预览":"本机预览 · 待确认",m.text,"preview_visible");
+        }else if(m.stage==="checking"||m.stage==="recognizing"){
+          live.recognizing=m.stage==="recognizing";
+          say(live.recognizing?"正在理解":"核对语音",live.partial||"可以继续说");
+        }else if(m.stage==="understood"){
+          live.hearing=false;live.before=null;live.partial="";
+          say("已识别 · 可继续说",m.text,"transcript_visible");
+        }else if(m.stage==="ignored"){
+          live.hearing=false;live.partial="";
+          if(live.before)say(...live.before);
+          live.before=null;
+        }
       }else if(m.kind==="voice_error"){
         say("文字已返回，播报失败",m.text);
       }else if(m.kind==="turn_error"){
-        say("本句未完成",m.text);
+        stopSpeech();reply="";
+        live.hearing=false;live.before=null;
+        say("本句未完成",m.text,"failure_visible");
       }else if(m.kind==="turn"&&gateway){
-        say(m.state==="asked"?"需要补充":"本句已结束",live.lastAnswer||"正在听下一句");
+        const result=[m.state==="asked"?"需要补充":"本句已结束",live.lastAnswer||"正在听下一句"];
+        if(live.hearing)live.before=result;else say(...result,live.lastAnswer?"answer_visible":"");
+        // Agent text may arrive before execution finishes. Consume it once at the turn boundary.
+        const text=reply;reply="";
+        if(connected&&text&&(m.state==="done"||m.state==="asked")){
+          readReply(text,prefs(),error=>{if(error&&current()&&connected)say(result[0],text+" · "+error);});
+        }
       }else if(m.kind==="view"){
         if(m.status==="stale"){live.stale=true;say("画面已失效","等待重新核对目标");}
         else if(m.status==="ready"&&live.stale){live.stale=false;say("画面已更新","正在重新核对目标");}
       }else if(m.kind==="interrupted"){
-        flush();say("已打断","正在听");
+        stopSpeech();reply="";
+        flush();if(!gateway)say("已打断","正在听");
       }else if(m.kind==="transcript"){
-        if(m.role==="user"&&m.final){live.stale=false;live.lastAnswer="";}
+        if(m.role==="user"&&m.final){stopSpeech();reply="";live.stale=false;live.lastAnswer="";}
+        if(gateway&&connected&&m.role==="agent"&&m.final)reply=m.text;
         if(gateway&&m.role==="agent")live.lastAnswer=m.text;
-        say(m.role==="user"?"听到":"豆包",m.text);
-      }else if(m.kind==="audio"&&connected){
+        if(!live.hearing)say(m.role==="user"?(gateway?"已识别 · 可继续说":"听到"):"星图锐识",m.text,
+          m.role==="user"?"transcript_visible":m.final?"answer_visible":"");
+      }else if(m.kind==="audio"&&connected&&!gateway&&prefs().read){
         const bytes=Uint8Array.from(atob(m.pcm),c=>c.charCodeAt(0)), pcm=new Int16Array(bytes.buffer);
         const buffer=ctx.createBuffer(1,pcm.length,24000);
         buffer.copyToChannel(Float32Array.from(pcm,v=>v/32768),0);
@@ -313,13 +871,14 @@ function island(){
         cursor=Math.max(cursor,ctx.currentTime+.025);s.start(cursor);cursor+=buffer.duration;
       }
     }
-    live={close};state(true);panel("clear");speechSynthesis.cancel();
-    say(gateway?"准备连续语音":"准备实时音视频",gateway?destination(p):"豆包语音 · "+destination(p));
+    live={close,gateway};state(true);panel("clear");stopSpeech();
+    voiceSignal("loading");say("正在加载语音",destination(p));
     try{
       ctx=new AudioContext({sampleRate:24000});await ctx.resume();
       if(!current())return;
-      mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
+      mic=await navigator.mediaDevices.getUserMedia(micOptions(p));
       if(!current())return;
+      signal=watchCapture(mic,()=>connected);
       mic.getAudioTracks()[0].onended=()=>{if(current())panel("stop");};
       processor=ctx.createScriptProcessor(1024,1,1);
       processor.onaudioprocess=e=>{
@@ -342,9 +901,9 @@ function island(){
       processor.connect(ctx.destination);
       unlisten=await listen("live",receive);
       if(!current())return;
-      await request("live",{...p,stream:id});
-      if(current())say("通话已结束","已停止语音和画面共享");
-    }catch(e){if(current())say(gateway?"连续语音中断":"实时音视频中断",String(e));}
+      const end=await request("live",{...p,stream:id,journalId});
+      if(current())say("通话已结束",end?.limit?end.text:"已停止语音和画面共享");
+    }catch(e){if(current())say(gateway?"连续语音中断":"实时音视频中断",String(e),"failure_visible");}
     finally{close();live=null;state(false);}
   }
   addEventListener("pagehide",()=>{if(live){generation++;live.close();panel("stop");}});
@@ -374,13 +933,16 @@ function island(){
     }
     if(!p.provider||!p.target){edit(false);say(p.provider?"请选择共享范围":"请选择模型服务","指令已保留");panel("settings");return;}
     const gen=++generation;
-    input.blur?.();
+    stopSpeech();input.blur?.();
     state(true);edit(false);say("正在准备",p.label);panel("clear");
     try{
-      const answer=await request("task",{...p,text});
+      startLog("submitted",draftId);draftId="";
+      const answer=await request("task",{...p,text,journalId});
       if(gen!==generation)return;
-      input.value="";say(answer.needs_input?"需要补充":"回复",answer.text);
-      if(p.read&&answer.text)speechSynthesis.speak(new SpeechSynthesisUtterance(answer.text));
+      input.value="";say(answer.needs_input?"需要补充":"回复",answer.text,"answer_visible");
+      readReply(answer.text,prefs(),error=>{
+        if(error&&gen===generation)say(answer.needs_input?"需要补充":"回复",answer.text+" · "+error);
+      });
     }catch(e){
       const note=String(e);
       if(gen===generation && note.startsWith("已尝试提交")){
@@ -392,19 +954,29 @@ function island(){
   }
   listen("progress",({payload:m})=>{
     if(!busy)return;
-    const verbs={click:"点击",type:"输入",press:"按键",scroll:"滚动",move:"移动",inspect:"查看",drag:"拖动"};
-    say(m.event==="answer"?"回复":"正在处理",m.text||verbs[m.verb]||m.verb||"正在观察");
+    const verbs={open:"打开应用",click:"点击",type:"输入",press:"按键",scroll:"滚动",move:"移动",inspect:"查看",drag:"拖动",wait:"等待画面更新",do:"执行操作",done:"核对结果"};
+    if(live?.gateway&&live.connected&&m.event==="step"){
+      const verb=String(m.verb||"").toLowerCase();
+      const status=[verb==="wait"?"等待中 · 可插话":"执行中 · 可插话",verbs[verb]||m.verb||"正在核对画面"];
+      if(live.hearing)live.before=status;else say(...status,"action_visible");
+      return;
+    }
+    say(m.event==="answer"?"回复":"正在处理",m.text||verbs[m.verb]||m.verb||"正在观察",
+      m.event==="answer"?"answer_visible":"action_visible");
   });
   listen("input",openInput);
   listen("cancel",()=>{
-    generation++;speechSynthesis.cancel();
+    generation++;stopSpeech();
     live?.close();
-    if(recording&&recorder?.state==="recording")recorder.stop();
+    if(recording){voiceSignal("idle");if(recorder?.state==="recording")recorder.stop();}
     panel("clear");edit(false);
     say("已停止","已执行的操作不会自动撤销");
   });
   addEventListener("storage",e=>{
     if(e.key!=="prefs")return;
+    const before=prefs(e.oldValue),after=prefs(e.newValue);
+    if(!after.read)stopSpeech();
+    if(e.newValue&&JSON.stringify(sessionOptions(before))===JSON.stringify(sessionOptions(after)))return;
     if(live){panel("stop");return;}
     if(!busy){if(editing)edit(false);ready();}
   });
@@ -417,21 +989,23 @@ function island(){
     if(!event.isTrusted)return;
     if(recording){if(recorder?.state==="recording")recorder.stop();return;}
     if(busy)return;
-    if(["seed","raixis-live"].includes(prefs().speech))return liveCall(prefs());
-    edit(false);const gen=++generation;let stream;
+    stopSpeech();
+    if(continuous(prefs()))return liveCall(prefs());
+    edit(false);const gen=++generation, recordingPrefs=prefs();let stream,signal;
     try{
-      recording=true;
-      stream=await navigator.mediaDevices.getUserMedia({audio:true});
-      if(gen!==generation){stream.getTracks().forEach(t=>t.stop());recording=false;return;}
+      recording=true;voiceSignal("loading");say("正在加载语音","正在连接麦克风");
+      stream=await navigator.mediaDevices.getUserMedia(micOptions(recordingPrefs));
+      if(gen!==generation){stream.getTracks().forEach(t=>t.stop());recording=false;voiceSignal("idle");return;}
       const parts=[];recorder=new MediaRecorder(stream);
       recorder.ondataavailable=e=>parts.push(e.data);
       recorder.onstop=async()=>{
-        clearTimeout(timer);stream.getTracks().forEach(t=>t.stop());recording=false;
+        stamp("recording_stop");
+        signal?.close();clearTimeout(timer);stream.getTracks().forEach(t=>t.stop());recording=false;
         $("mic").classList.remove("recording");
         if(gen!==generation)return;
-        const speech=prefs().speech;
-        if(speech==="seed"){say("语音设置已变化","请重新开始实时对话");return;}
-        state(true);say("语音转写",speech==="local"?"正在本机识别":"请确认本次录音");
+        const {speech,speechLanguage,asrModel}=recordingPrefs;
+        if(speech!==prefs().speech||asrModel!==prefs().asrModel){say("语音设置已变化","请重新录音");return;}
+        state(true);say("语音转写",speech==="raixis"?"请确认本次录音":"正在本机识别");
         try{
           const ctx=new OfflineAudioContext(1,1,24000);
           const data=await ctx.decodeAudioData(await new Blob(parts).arrayBuffer());
@@ -439,14 +1013,18 @@ function island(){
           let s="";const bytes=new Uint8Array(pcm.buffer);
           for(let i=0;i<bytes.length;i+=4096)s+=String.fromCharCode(...bytes.subarray(i,i+4096));
           if(gen!==generation)return;
-          const answer=await request("voice",{pcm:btoa(s),speech});
-          if(gen===generation){input.value=answer.text;edit(true);}
+          const answer=await request("voice",{pcm:btoa(s),speech,speechLanguage,asrModel,journalId});
+          if(gen===generation){draftId=journalId;input.value=answer.text;edit(true);visible("transcript_visible",input);}
         }catch(e){if(gen===generation)say("转写失败",String(e));}
         finally{state(false);}
       };
-      recorder.start();timer=setTimeout(()=>{if(recorder.state==="recording")recorder.stop();},30000);
+      recorder.start();startLog("recording_start");signal=watchCapture(stream,()=>recorder.state==="recording");signal.update();
+      timer=setTimeout(()=>{if(recorder.state==="recording")recorder.stop();},30000);
       $("mic").classList.add("recording");say("正在听","再次点麦克风结束录音");
-    }catch{stream?.getTracks().forEach(t=>t.stop());recording=false;say("无法录音","请检查麦克风权限");}
+    }catch(e){
+      signal?.close();voiceSignal("idle");stream?.getTracks().forEach(t=>t.stop());recording=false;
+      say("无法录音",e.name==="OverconstrainedError"?"所选麦克风不可用，请重新选择设备":"请检查麦克风权限");
+    }
   };
   ready();edit(false);
 }
