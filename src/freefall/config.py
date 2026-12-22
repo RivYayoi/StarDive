@@ -216,8 +216,8 @@ DRIVE_MAX_TURNS = 10
 
 @dataclass
 class Config:
-    provider: str = "openrouter:anthropic/claude-haiku-5.5"  # model_picks.json best overall
-    decider: str = "openai:gpt-6-luna"
+    provider: str = RAIXIS_SEED
+    decider: str = f"structured:{RAIXIS_SEED}"
     dry_run: bool = True
 
     # capture
@@ -283,7 +283,7 @@ class Config:
     dexter_allow_cleartext: bool = False
 
     # voice
-    stt: str = "openai:gpt-4o-mini-transcribe"  # "whisper-local" keeps the audio on this Mac
+    stt: str = RAIXIS_SEED  # or local on-device sensevoice:small / whisper-local
     # Spoken language as an ISO 639-1 code ("es", "fr", "pt-BR" -> "pt"); ""
     # = detect. Sent to the transcription call and named in the planner prompt.
     stt_language: str = ""
@@ -295,8 +295,8 @@ class Config:
     stt_early: str = "auto"
 
     # live mode (README: Live mode)
-    live_provider: str = "gemini-live:gemini-live-1"
-    grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
+    live_provider: str = RAIXIS_SEED
+    grounder: str = RAIXIS_SEED  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
@@ -320,6 +320,7 @@ class Config:
     seed_trace: bool = False  # Dedicated content-free Seed trace. Independent of raw session logs.
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
+    seed_trace: bool = False  # Independent of raw session logs.
     data_dir: str = str(Path.home() / ".stardive")
     # Per-app notes (data_dir/app-notes.json, `stardive notes`): sent to the
     # model only for the app they are written for. False: never sent. A
@@ -386,6 +387,12 @@ class Config:
             return f"https://{self.qwen_host()}/compatible-mode/v1"
         if vendor == "ark" and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
             return DEFAULT_BASE_URLS["ark"]
+        if (
+            vendor == "deepseek"
+            and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
+            and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
+        ):
+            return DEFAULT_BASE_URLS["deepseek"]
         if vendor == "raixis":
             if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
                 return DEFAULT_BASE_URLS["raixis"]
