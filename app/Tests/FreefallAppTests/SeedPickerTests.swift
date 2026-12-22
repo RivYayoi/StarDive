@@ -11,9 +11,11 @@ import Testing
     let prompt = "选择正在运行的应用"
     let apps = ["备忘录", "访达", "Safari"]
     var selection = ""
-    let binding = Binding(get: { selection }, set: { selection = $0 })
 
     func menuForSelection() throws -> NSMenu {
+        // The test rebuilds a new host after the click. A Binding created
+        // outside both hosts can retain its initial value during rendering.
+        let binding = Binding(get: { selection }, set: { selection = $0 })
         let picker = Picker("应用", selection: binding) {
             Text(prompt).tag("")
             ForEach(apps, id: \.self) { Text($0).tag($0) }
