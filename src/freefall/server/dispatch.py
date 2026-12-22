@@ -979,7 +979,12 @@ class WireSink(Executor):
             serial = s.serial
             action.trace_command("dispatch", cmd, serial)
         timeline_mark("dispatch", cmd_id=s.cmd_id, verb=cmd.verb)
+        trace = getattr(self, "voice_trace", None)
+        if trace:
+            trace("dispatch", verb=cmd.verb)
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        if trace:
+            trace("no_ack" if not reply else "ack" if reply.get("ok") is True else "rejected", verb=cmd.verb)
         timeline_mark(
             "no_ack" if not reply else "command_ack" if reply.get("ok") is True else "command_rejected",
             cmd_id=item["cmd_id"],

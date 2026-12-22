@@ -437,6 +437,7 @@ class SeedRealtimeAgent(LiveAgent):
         self._wake = WakeBuffer() if self.backend.name == RAIXIS_REALTIME else None
         self.hosted = HostedTasks(self) if self._wake else None
         self._last_activity = 0.0
+        self._wake_at = self._asr_at = None
         self._generation = 0
         self._memory_revoked = False
         self._pending_limit = MAX_PENDING_PCM
@@ -716,7 +717,11 @@ class SeedRealtimeAgent(LiveAgent):
                     prefix = self._wake.feed(packet)
                     if prefix is None:
                         continue
+                    self._wake_at = time.monotonic()
+                    self._asr_at = None
+                    self._record("voice_wake")
                     await self._open_voice()
+                    self.timing.sample("wake_to_ready", time.monotonic() - self._wake_at)
                     active = True
                     packet = prefix
                 elif self._wake.speech(packet):
@@ -1044,6 +1049,8 @@ class SeedRealtimeAgent(LiveAgent):
                     if self.s.live is self:
                         await self.s.live_stop(disconnected=True)
 
+        if self.hosted and self.s.job and not self.s.job.done():
+            self.s.job.voice_cause = cause
         await asyncio.gather(flush(), self.s.stop(), cancel_cloud())
 
     def _forget(self):
@@ -1133,7 +1140,11 @@ class SeedRealtimeAgent(LiveAgent):
 
     async def _handle_event(self, ev: LiveEvent) -> None:
         if self.hosted:
+            if ev.kind == "transcript_in" and ev.text and self._wake_at is not None:
+                self.timing.sample("wake_to_asr", time.monotonic() - self._wake_at)
+                self._wake_at = None
             if ev.kind == "transcript_in" and ev.final and not is_stop(ev.text):
+                self._asr_at = time.monotonic()
                 self.hosted.heard(ev.text)
             elif ev.kind == "response_started":
                 self.hosted.begin(ev.args.get("from_speech"))
@@ -1162,6 +1173,9 @@ class SeedRealtimeAgent(LiveAgent):
                     audio = bytes(self.hosted.audio)
                     self.hosted.audio.clear()
                     generation = self._generation
+                    if audio and self._asr_at is not None:
+                        self.timing.sample("asr_to_playback", time.monotonic() - self._asr_at)
+                        self._asr_at = None
                     for i in range(0, len(audio), 24000):
                         if generation != self._generation or self.closed or self.s.live is not self:
                             return
