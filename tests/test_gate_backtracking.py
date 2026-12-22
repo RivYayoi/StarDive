@@ -40,37 +40,44 @@ ABORT_MS = 200.0
 
 # Use CPU time to exclude waits for a shared runner. Keep the wall
 # samples from those same calls for clocks too coarse to time one call.
-def _single_times(check, text, runs, clock, wall):
+def _single_times(check, text, runs, clock, wall, *, cpu_scale=1000):
     best = best_wall = float("inf")
     longest = 0.0
-    for _ in range(runs):
+    first = end = 0.0
+    for i in range(runs):
         began = wall()
         start = clock()
         check(text)
-        elapsed = clock() - start
+        end = clock()
+        if i == 0:
+            first = start
+        elapsed = end - start
         best_wall = min(best_wall, wall() - began)
         best = min(best, elapsed)
         longest = max(longest, elapsed)
-    return best * 1000, best_wall * 1000, longest * 1000
+    return best * cpu_scale, best_wall * 1000, longest * cpu_scale, (end - first) * cpu_scale
 
 
 def _ms(check, text: str, runs: int = 5, clock=time.process_time, *, limit_ms=None, wall=time.perf_counter) -> float:
     """Use bounded batches only when the single-call clock reads zero."""
-    best, best_wall, longest = _single_times(check, text, runs, clock, wall)
+    best, best_wall, longest, span = _single_times(check, text, runs, clock, wall)
+    if limit_ms is not None and best_wall > limit_ms:
+        # User and kernel time can round separately. Allow one observed
+        # tick for each counter. The full span includes between-call gaps.
+        if not (longest > 0 and span + 2 * longest < runs * limit_ms):
+            return best_wall
     if best > 0:
         return best
-    if limit_ms is not None:
-        # A fast wall sample bounds the best CPU time. If the CPU clock
-        # never moved or a single tick spans the limit, a rounded batch
-        # can hide an overrun. Use the original best wall time in that case.
-        if 0 < best_wall < limit_ms or longest == 0 or longest >= limit_ms:
-            return best_wall
+    if limit_ms is not None and (best_wall <= limit_ms or longest == 0):
+        return best_wall
     calls = runs
     for _ in range(6):
         start = clock()
         for _ in range(calls):
             check(text)
         took = clock() - start
+        if limit_ms is not None and not (0 < took * 1000 < calls * limit_ms - 2 * longest):
+            return best_wall
         if took > 0:
             return took * 1000 / calls
         calls *= 4
@@ -90,17 +97,28 @@ def _over_limit(check, text, runs: int, limit_ms: float, *, wall=time.perf_count
 TRIES = (5, 15, 31)
 
 
-def _grows(check, small, big, clock=time.process_time, wall=time.perf_counter):
+def _grows(check, small, big, clock=None, wall=time.perf_counter):
     """The two timings when the bigger text grows faster than linear on every try."""
+
+    def seconds_as_ns():
+        # Existing injected test clocks return seconds. Convert before subtraction.
+        return round(clock() * 1_000_000_000)
+
+    cpu_ns = time.process_time_ns if clock is None else seconds_as_ns
+    floor_ns = int(FLOOR_MS * 1_000_000)
+    num, den = MAX_RATIO.as_integer_ratio()
     last = None
     for runs in TRIES:
-        s, sw, _ = _single_times(check, small, runs, clock, wall)
-        b, bw, _ = _single_times(check, big, runs, clock, wall)
-        if s == 0 or b == 0:
-            s, b = sw, bw  # Never compare a CPU interval with a wall interval.
-        if not (b > FLOOR_MS and b > MAX_RATIO * max(s, FLOOR_MS / 2)):
+        s, sw, _, _ = _single_times(check, small, runs, cpu_ns, wall, cpu_scale=1)
+        b, bw, _, _ = _single_times(check, big, runs, cpu_ns, wall, cpu_scale=1)
+        # Keep the CPU comparison in integer nanoseconds, including the half floor.
+        # The original wall comparison independently guards those same calls.
+        if s > 0 and b > floor_ns and 2 * b * den > num * max(2 * s, floor_ns):
+            last = (s / 1_000_000, b / 1_000_000)
+        elif bw > FLOOR_MS and bw > MAX_RATIO * max(sw, FLOOR_MS / 2):
+            last = (sw, bw)
+        else:
             return None
-        last = (s, b)
     return last
 
 
@@ -155,6 +173,148 @@ def _sweep(say) -> None:
                 if took > CASE_S:
                     say(f"slow {label}: the case took {took:.1f} s")
     say("done")
+
+
+def test_positive_cpu_rounding_cannot_hide_the_wall_cap():
+    def trial(tick_us, work_us, now):
+        def cpu():
+            return (now // tick_us) * tick_us / 1_000_000
+
+        def wall():
+            return now / 1_000_000
+
+        def work(_):
+            nonlocal now
+            now += work_us
+
+        assert all(_ms(work, None, n, cpu, limit_ms=CAP_MS, wall=wall) > CAP_MS for n in TRIES)
+
+    for tick, elapsed in ((1_000, 10_250), (4_000, 11_000), (10_000, 10_250), (15_625, 12_000)):
+        for offset in (0, tick // 4, tick // 2, 3 * tick // 4):
+            trial(tick, elapsed, offset)
+
+
+def test_positive_cpu_rounding_keeps_the_paired_growth_check():
+    now = 0
+
+    def cpu():
+        return (now // 15_625) * 15_625 / 1_000_000
+
+    def wall():
+        return now / 1_000_000
+
+    def work(duration):
+        nonlocal now
+        now += duration
+
+    assert _grows(work, 17_000, 53_000, cpu, wall) is not None
+    assert _grows(work, 17_000, 34_000, cpu, wall) is None
+
+
+def test_a_fine_process_clock_can_still_distinguish_scheduling_time():
+    calls = 0
+
+    def work(_):
+        nonlocal calls
+        calls += 1
+
+    def cpu():
+        return calls / 1_000
+
+    def wall():
+        return calls * 0.050
+
+    assert abs(_ms(work, None, 5, cpu, limit_ms=CAP_MS, wall=wall) - 1.0) < 1e-6
+    assert calls == 5
+
+
+def test_an_inconclusive_batch_keeps_the_wall_overrun():
+    calls = 0
+
+    def work(_):
+        nonlocal calls
+        calls += 1
+
+    def cpu():
+        return 0.001 if calls else 0.0
+
+    def wall():
+        return calls * 0.012
+
+    assert _ms(work, None, 5, cpu, limit_ms=CAP_MS, wall=wall) > CAP_MS
+    assert calls <= 10
+
+
+def test_two_independently_rounded_clock_components_still_reject_the_overrun():
+    calls = 0
+
+    def cpu():
+        elapsed = calls * 5_125
+        ticks = (elapsed // 15_625) + ((elapsed + 250) // 15_625)
+        return ticks * 15_625 / 1_000_000
+
+    def wall():
+        return calls * 10_250 / 1_000_000
+
+    def work(_):
+        nonlocal calls
+        calls += 1
+
+    assert all(_ms(work, None, n, cpu, limit_ms=CAP_MS, wall=wall) > CAP_MS for n in TRIES)
+
+
+def test_coarse_process_time_with_consistent_scheduling_delays():
+    calls = 0
+
+    def cpu():
+        return ((calls * 1_000) // 15_625) * 15_625 / 1_000_000
+
+    def wall():
+        return calls * 0.050
+
+    def work(_):
+        nonlocal calls
+        calls += 1
+
+    assert not all(_ms(work, None, n, cpu, limit_ms=CAP_MS, wall=wall) > CAP_MS for n in TRIES)
+
+
+def test_growth_at_a_three_tick_boundary_is_not_excessive():
+    # Subtracting the seconds as floats once turned 30 ms into more than
+    # three times 10 ms for both of these initial clock positions.
+    def trial(now_us):
+        def cpu():
+            return (now_us // 10_000) * 10_000 / 1_000_000
+
+        def wall():
+            return now_us / 1_000_000
+
+        def work(duration_us):
+            nonlocal now_us
+            now_us += duration_us
+
+        assert _grows(work, 17_000, 34_000, cpu, wall) is None
+
+    trial(0)
+    trial(625)
+
+
+def test_growth_keeps_one_nanosecond_above_the_exact_ratio(monkeypatch):
+    # A large epoch makes converting absolute seconds to floats lose this ns.
+    now_ns = 1 << 55
+    calls = 0
+
+    def work(cost_ns):
+        nonlocal now_ns, calls
+        now_ns += cost_ns
+        calls += 1
+
+    def wall():
+        return calls * 0.010
+
+    monkeypatch.setattr(time, "process_time_ns", lambda: now_ns)
+    assert _grows(work, 1_000_000, 3_000_000, wall=wall) is None
+    assert _grows(work, 1_000_000, 3_000_001, wall=wall) is not None
 
 
 def test_the_first_preflight_overrun_is_not_retried():
