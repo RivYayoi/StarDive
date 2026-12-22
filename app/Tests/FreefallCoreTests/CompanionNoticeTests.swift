@@ -84,7 +84,9 @@ import Testing
         #expect(r.short == "Lost the brain. Reconnecting" && r.short.count <= 40)
         #expect(r.full.contains("The network connection was lost.") && r.full.contains("try 2 of 5"))
         let g = CompanionNotice.gaveUp(reason: "Could not connect to the server.", tries: 5)
-        #expect(g.short == "Can't reach the brain" && g.full.contains("after 5 tries") && g.full.contains("Settings > Brain"))
+        #expect(g.short == tr("无法连接运行服务", "Can't reach the desktop service") && g.short.count <= 40)
+        #expect(g.full.contains(tr("尝试 5 次后", "after 5 tries")))
+        #expect(g.full.contains(tr("设置 → 高级与关于 → 运行服务", "Settings > Advanced & About > Desktop service")))
         #expect(CompanionNotice.reconnected.short == "Back online")
     }
 

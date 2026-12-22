@@ -144,7 +144,18 @@ import Testing
         #expect(BrainProcess.nextFreePort(after: 65535, count: 10) { _ in true } == nil)
         #expect(BrainProcess.fallbackPorts == 10)
         let why = BrainLaunch.portsTakenMessage(port: 8765, count: 10)
-        #expect(why.contains("Port 8765 and the next 10") && why.contains("lsof -nP -iTCP:8765") && why.contains("Settings > Brain"))
+        #expect(why.contains(tr("端口 8765 和之后的 10 个端口", "Port 8765 and the next 10")))
+        #expect(why.contains("lsof -nP -iTCP:8765"))
+        #expect(why.contains(tr("设置 → 高级与关于 → 运行服务", "Settings > Advanced & About > Desktop service")))
+    }
+
+    @Test func occupiedPortsStopAtTheHighestPort() {
+        let limit = BrainProcess.fallbackPorts
+        let last = BrainLaunch.portsTakenMessage(port: 65535, count: limit)
+        #expect(last.contains(tr("端口 65535 已被占用", "Port 65535 is in use")))
+        let range = BrainLaunch.portsTakenMessage(port: 65533, count: limit)
+        #expect(range.contains(tr("端口 65533 至 65535 均已被占用", "Ports 65533 through 65535 are in use")))
+        #expect(range.contains("lsof -nP -iTCP:65533") && range.contains(BrainLaunch.serviceSettingsPath))
     }
 
     @Test func aPlainListenerOrNothingIsNotAFreefallBrain() {
@@ -199,7 +210,7 @@ import Testing
         #expect(b.listeningPort == nil && b.movedNote == nil)
     }
 
-    /// The user picks another port in Settings > Brain while our brain runs
+    /// The user picks another port in the desktop service settings while our brain runs
     /// on the port it moved to: that brain is not the one for the new URL
     /// (no owner token there), so it stops and ours starts on the new port.
     @Test(.enabled(if: BrainProcessTests.hasVenv)) func aNewBrainPortWhileOurMovedBrainRunsStartsItThere() throws {
