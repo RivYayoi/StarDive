@@ -23,7 +23,7 @@ import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
 from io import BytesIO
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from PIL import Image, ImageChops
 
@@ -389,10 +389,20 @@ class LiveAgent:
         await self.backend.connect(instructions, TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
-            asyncio.create_task(self._events()),
-            asyncio.create_task(self._frames()),
-            asyncio.create_task(self._audio()),
+            asyncio.create_task(self._pump("events", self._events)),
+            asyncio.create_task(self._pump("frames", self._frames)),
+            asyncio.create_task(self._pump("audio", self._audio)),
         ]
+
+    async def _pump(self, name: str, run: Callable[[], Awaitable[None]]) -> None:
+        try:
+            await run()
+        except Exception as exc:
+            # Provider errors can include request data. Keep the worker and
+            # exception type for diagnostics without recording that data.
+            self.metrics.errors.append(f"{name} worker: {type(exc).__name__}")
+        if not self.closed and self.s.live is self:
+            await self.s.live_stop(disconnected=True)
 
     async def close(self) -> None:
         for watcher in list(self.delegates):
