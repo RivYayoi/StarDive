@@ -19,6 +19,7 @@ MARK = "[redacted]"
 _extra_envs: set[str] = set()
 _SECRET_SUFFIXES = ("_API_KEY", "_KEY", "_TOKEN", "_SECRET")
 _MIN_SECRET_LEN = 8  # shorter values are not keys and would scrub ordinary words
+_PASTE_EDGES = " \t\r\n\v\f\u00a0\u200b\u200c\u200d\u2060\ufeff\"'`\u201c\u201d\u201e\u2018\u2019"
 
 # Auth schemes beyond Bearer/Basic (compat gateways echo these back): after
 # `Authorization:` the token is the word AFTER the scheme, not the scheme itself.
@@ -144,6 +145,9 @@ def _secret_env_names() -> set[str]:
 def configured_secrets() -> list[str]:
     """Values of every key env var that is set, longest first."""
     values = {os.environ.get(n, "") for n in _secret_env_names()}
+    # Some callers trim whitespace. A service may echo only the text inside pasted quotes.
+    values |= {value.strip() for value in values}
+    values |= {value.strip(_PASTE_EDGES) for value in values}
     return sorted((v for v in values if len(v) >= _MIN_SECRET_LEN), key=len, reverse=True)
 
 
