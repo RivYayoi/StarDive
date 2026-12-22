@@ -292,7 +292,7 @@ struct AgentIsland: View {
                         .font(T.title).lineLimit(1).minimumScaleFactor(0.82)
                     if state.live && state.liveReady && state.micBars != nil && state.menuBarMicWarning == nil {
                         Text(state.turnProgress == .done || state.turnProgress == .question
-                             ? signalDescription : tr("说完稍停，随时开口打断", "Speak to interrupt"))
+                             ? signalDescription : state.liveConfirmationNote ?? tr("说完稍停，随时开口打断", "Speak to interrupt"))
                             .font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
                     } else if !state.live && !session.transcript.isEmpty {
                         Text(session.transcript).font(T.caption).lineLimit(1)
@@ -327,6 +327,9 @@ struct AgentIsland: View {
                      : state.live && state.liveReady && state.micBars != nil && state.menuBarMicWarning == nil ? tr("可以接着说", "Keep talking") : tr("回复", "Reply"))
                     .font(T.title).foregroundStyle(phase == .problem ? problemColor : P.ink)
                 Spacer(minLength: 0)
+                if phase == .reply, state.answerNote == nil, let note = state.liveConfirmationNote {
+                    Text(note).font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
+                }
                 if phase == .reply {
                     if let note = state.answerNote { Text(note).font(T.caption).foregroundStyle(P.ink2).lineLimit(1) }
                     if state.turnProgress == .question {
