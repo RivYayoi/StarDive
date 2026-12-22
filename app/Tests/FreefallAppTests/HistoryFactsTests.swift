@@ -80,3 +80,28 @@ import Testing
     #expect(Step.executed(answer, ExecOutcome(ok: false, via: "overlay")).result == nil)
     #expect(Step.executed(label, ExecOutcome(ok: true, via: "overlay")).result == nil)
 }
+
+@Test func historyDistinguishesFailedStepsWithoutSavingTheFailureLabel() throws {
+    let command = WireCommand(cmdID: "c", line: "click 11 22")
+    let ran = Step.executed(command, ExecOutcome(ok: true, via: "pid-events"))
+    let failed = Step.executed(command, ExecOutcome(ok: false, via: "none"))
+    #expect(ran.displayText == tr("点击", "Click"))
+    #expect(failed.displayText == tr("失败 · 点击", "Failed · Click"))
+    #expect(failed.text == ran.text)
+    #expect(!failed.displayText.contains("11"))
+    let encoded = try JSONEncoder().encode(failed)
+    #expect(!String(decoding: encoded, as: UTF8.self).contains(failed.displayText))
+    let restored = try JSONDecoder().decode(Step.self, from: encoded)
+    #expect(restored.displayText == failed.displayText)
+}
+
+@Test func historyFailedStepsUseOnlyKnownActions() throws {
+    let old = #"{"id":"c","line":"type \"fixture-value\"","text":"Typed fixture-value","status":"failed","ok":false,"via":"none"}"#
+    let restored = try JSONDecoder().decode(Step.self, from: Data(old.utf8))
+    #expect(restored.displayText == tr("失败 · 输入文字", "Failed · Enter text"))
+
+    let send = Step(id: "s", line: "sendButton", text: "Press Send", status: .failed, ok: false)
+    #expect(send.displayText == tr("失败 · 点击「发送」", "Failed · Press Send"))
+    let waiting = Step(id: "w", line: "click", text: "Waiting", status: .waiting)
+    #expect(waiting.displayText == waiting.text)
+}

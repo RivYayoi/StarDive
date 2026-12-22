@@ -286,7 +286,7 @@ struct HistoryView: View {
                             }
                         }.font(T.body)
                     }
-                    let readableSteps = task.steps.filter { !$0.text.isEmpty }
+                    let readableSteps = task.steps.filter { !$0.displayText.isEmpty }
                     if !readableSteps.isEmpty {
                         DisclosureGroup(tr("查看经过（\(readableSteps.count) 步）", "Steps (\(readableSteps.count))")) {
                             VStack(alignment: .leading, spacing: 8) {
@@ -294,7 +294,7 @@ struct HistoryView: View {
                                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                                         Text("\(idx + 1).").font(T.caption).foregroundStyle(P.ink3).monospacedDigit()
                                             .frame(width: 22, alignment: .trailing)
-                                        Text(step.text).font(T.callout).foregroundStyle(step.status == .failed ? P.danger : P.ink2)
+                                        Text(step.displayText).font(T.callout).foregroundStyle(step.status == .failed ? P.danger : P.ink2)
                                         Spacer(minLength: 0)
                                     }
                                 }
