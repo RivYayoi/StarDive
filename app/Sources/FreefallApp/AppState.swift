@@ -2344,7 +2344,7 @@ final class AppState: ObservableObject {
         case .noInputDevice:
             return tr("未检测到麦克风，可直接打字。", "No microphone found. Type instead.")
         case .unavailable:
-            return tr("麦克风暂不可用，可直接打字。", "Microphone unavailable. Type your request instead.")
+            return tr("麦克风暂不可用，可直接打字。", "Microphone unavailable. Type instead.")
         }
     }
 
