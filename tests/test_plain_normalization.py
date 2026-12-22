@@ -20,3 +20,41 @@ def test_special_tokens_keep_the_original_decoding():
     assert gate.normalize_for_deny('"notes"') == "notes"
     assert gate.normalize_for_deny("hello$IFS" + "world") == "hello world"
     assert gate.normalize_for_deny(r"note\s") == "notes"
+
+
+def test_plain_dollars_still_apply_the_common_rewrites(monkeypatch):
+    def unexpected(*args):
+        raise AssertionError("no dollar-quoted string to decode")
+
+    monkeypatch.setattr(gate, "ansi_c_strings", unexpected)
+    monkeypatch.setattr(gate, "ansi_c_strings_v1", unexpected)
+    for text, expected in (
+        ("cost $25 or $30", "cost $25 or $30"),
+        ("$name and 'notes'", "$name and notes"),
+        ('"$tag" and "notes"', '"$tag" and notes'),
+        ("hello$IFS" + "world", "hello world"),
+        ("one\\\ntwo", "one two"),
+        (r"one\two", "onetwo"),
+    ):
+        assert gate.normalize_for_deny(text) == expected
+
+
+def test_dollar_quotes_keep_the_same_distinct_readings(monkeypatch):
+    decode = gate.ansi_c_strings
+    calls = []
+
+    def record(text, quotes, cut, legacy):
+        calls.append((quotes, cut, legacy))
+        return decode(text, quotes, cut, legacy)
+
+    monkeypatch.setattr(gate, "ansi_c_strings", record)
+    for text, expected, count in (
+        ("$'notes'", ["notes"], 3),
+        ('$"notes"', ["$notes", "notes"], 3),
+        (r"$'one\0two'", ["one", "one_two"], 6),
+        ("$'one\0two'", ["$'one\0two'", "one", "one_two"], 6),
+        (r"$'one\ttwo'", ["$'onettwo'", "one_two"], 6),
+    ):
+        calls.clear()
+        assert gate.normalize_for_deny(text) == gate.READINGS_SEP.join(expected)
+        assert len(calls) == count

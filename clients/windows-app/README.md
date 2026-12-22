@@ -1,4 +1,8 @@
-# StarDive Windows 本地测试版 0.0.7
+# StarDive Windows 桌面版（主分支）
+
+从 `main` 构建的 Tauri 桌面版使用锐识账号，支持中文语音、看屏指导、预演和授权操作，无需配置第三方 API 密钥。[构建与验证](#本地构建与验证) · [使用步骤](#使用)
+
+在[官方下载页](https://www.starixs.com/downloads/stardive)查看 EXE 版本。[旧版 0.0.6](../../windows-ui/README.md) 不支持锐识账号。MSI 用户请看[命令行版说明](../windows/README.md)。
 
 双击便携目录中的 `StarDiveDesktop.exe`，保留同目录的 `bin`、`brain`、Python 文件与配置。系统需要 Windows x64 和 WebView2。程序启动后显示设置和小岛。关闭设置会保留托盘，选择「退出」才能关闭程序。
 
@@ -14,14 +18,18 @@
 
 ## 朗读回复
 
-在「模型与语音 → 语音」开启「朗读回复」，即可用 Windows 本机声音朗读文字任务和连续语音的回复。默认关闭，沿用已有的文字朗读偏好。关闭后仍会显示文字，不会结束通话。调整声音和语速在下一条回复生效。按 Esc 可停止当前朗读。
+在「模型与语音 → 语音」开启「朗读回复」，即可听到语音回复。文字任务和按句处理使用 Windows 本机声音，实时音视频播放服务返回的音频。默认关闭，沿用已有的文字朗读偏好。关闭后仍会显示文字，不会结束通话。声音和语速设置只影响本机朗读。按 Esc 可停止当前朗读。
 
 「试听」只读固定示例，不打开麦克风。只列出本机安装的声音，没有可用声音时请在 Windows 语音设置中安装语音包。朗读不另行调用云端语音合成服务。
 
 ## 本机人声与个人声纹
 
 Windows 语音输入使用 WebView2 的回声消除、噪声抑制和自动增益请求。具体效果取决于音频设备与 WebView2。
-构建时下载并校验 Silero VAD，在本机检测人声。单次转写和锐识连续语音按完整语句处理，连续语音沿用动态底噪检测并保留约半秒开头。
+构建时下载并校验 Silero VAD，在本机检测人声。所选麦克风断开时，请重新连接设备或在语音设置中改选「系统默认」。
+
+选择锐识云端转写和连续语音后，客户端根据登录账号返回的实时权限自动选择通道。未开通时按句处理。已开通时本机检测到说话后才连接锐识，转发声音和所选画面，包括开口前最多半秒的声音。实时通话按时长计费，语音回复结束后静默约 5 秒断开语音连接，进行中的任务继续。停用朗读不会停止计费，要结束共享请停止通话。
+
+账号页可以在浏览器登录、取消登录、刷新积分和打开充值页面。检查更新时图形版核对独立的 Windows EXE 签名清单，后台热更新仍使用公共更新源。
 锐识在起音时暂停派发，核对有效转写后才中断原任务。用户停止和键鼠接管保持独立。
 
 「模型与语音 → 语音 → 个人声纹」仅用于单次转写，默认关闭。锐识连续语音使用独立的说话人校验和原有档案。两个模型的声纹特征不能互换。点击「准备声纹模型」后，按需下载约 30 MB 的 CAM++ 和
@@ -38,13 +46,13 @@ Pyannote 模型到用户目录的 `.stardive/voice-filter-v1`，校验值在 `sr
 
 ## 任务模型与语音服务
 
-Windows 下载版通过锐识账号使用网关的 doubao-seed-2-2-turbo，可能消耗锐识积分。
+本客户端通过锐识账号使用网关的 doubao-seed-2-2-turbo，可能消耗锐识积分。
 在「模型与语音 → 模型与服务」登录。旧服务选择迁移至锐识网关，原有本机密钥不会被读取或删除。
 语音设置中的麦克风选择应用于下一次录音、声纹录入和通话。指定设备不可用时请重新选择，不会自动换到其他设备。设备标识只在本机 WebView 中使用。
 
 在「模型与语音 → 语音」分别选择语音服务和交互方式。单次录音和连续语音均可选本机识别或锐识转写。本机默认使用内置 SenseVoice。千问 Qwen3-ASR 0.6B、1.7B 权重不随安装包分发，选择时仅检查本机状态。点击下载后才会向 Hugging Face 请求固定版本的社区 ONNX 文件，逐文件校验 SHA-256，再由 sherpa-onnx 加载。0.6B 可复制校验相符的 Blurt 缓存。千问自动识别语言，连续语音的本机预览仍使用 SenseVoice。
 
-本机识别失败不会把录音转发给云端。连续语音仍需登录锐识，按授权发送任务文字、画面和控件，最长 5 分钟，点击停止或连按两次 Esc 结束。单次录音还可用本机 Whisper 服务，需要先启动兼容服务，固定使用 `http://127.0.0.1:8178/v1/audio/transcriptions`。
+本机识别失败不会把录音转发给云端。连续语音需要登录锐识，按授权发送任务文字、画面和控件。支持指导、预演和前台模式，最长 5 分钟，点击停止或连按两次 Esc 结束。后台任务请用单次录音或文字。单次录音还可用本机 Whisper 服务，需要先启动兼容服务，固定使用 `http://127.0.0.1:8178/v1/audio/transcriptions`。
 
 ### 说话人校验（Windows 试用版）
 
@@ -66,7 +74,7 @@ Windows 下载版通过锐识账号使用网关的 doubao-seed-2-2-turbo，可�
 
 ## 使用
 
-1. 选择任务模型。若使用锐识，请刷新或登录账号。两个版本共用锐识登录状态，退出账号也会影响旧测试版。
+1. 在「模型与语音 → 模型与服务」登录锐识账号。退出账号也会影响共用登录状态的旧测试版。
 2. 在「隐私与安全」选择整块显示器，或选择一个可见进程。切换到单应用或重新选择屏幕时，需要明确选择目标。如果目标已失效，本次任务停止。
 3. 默认预演。后台操作通过 UI Automation 和窗口消息工作。整屏后台需要先点击目标再输入，滚动不会授权后续键盘输入。前台控制需先在设置中启用，在小岛核对范围和接收方后提交即授权本轮。敏感操作确认默认开启。管理员窗口、使用自定义输入的游戏和部分浏览器控件可能拒绝后台消息。
 4. 点击小岛键盘或按 Ctrl + Shift + Space，先核对共享范围和服务，输入后回车提交。使用本机 SenseVoice 时录音在本机转写，切到锐识转写则单独确认。转写文本可先编辑。
@@ -90,20 +98,23 @@ Windows 下载版通过锐识账号使用网关的 doubao-seed-2-2-turbo，可�
 
 ## 本地构建与验证
 
-使用 PowerShell 7、Rust MSVC、Windows SDK 和已经准备好的可信 Windows 0.0.7 内嵌 Python 运行时。参数 Brain 指向包含 python 和 models 的目录。构建脚本复用依赖并单独复制本仓库 src/freefall，要求输出目录未被占用。产物使用本地 dev 配置，未经签名。
+在 Windows x64 上准备 PowerShell 7、Python 3.13、Rust MSVC、C++ 构建工具与 Windows SDK。在仓库根目录运行以下命令，输出目录须尚不存在。构建后可双击输出目录的 `StarDiveDesktop.exe`。
 
 ```powershell
-# 先按下方说明准备本地模型。
-$runtime = 'clients/windows/packaging/out/stage/brain'
-$out = 'dist/StarDive-Windows-0.0.7-Tauri'
-& ./clients/windows-app/build.ps1 -Brain $runtime -Output $out
+$out = 'dist/StarDive-Windows'
+& ./clients/windows-app/build.ps1 -Output $out -HostPython python
+```
+
+脚本默认构建未签名的 release 版，从 `pyproject.toml` 读取版本。未指定 `-Brain` 时，优先使用 `clients/windows/packaging/out/stage/brain` 下已有的内嵌 Python 运行时，缺失时自动准备。构建会下载并校验缺少的说话人和人声检测模型。也可用 `-SpeakerModels` 指定包含模型和许可证的目录。
+
+构建完成后，在同一 PowerShell 窗口运行离线检查。
+
+```powershell
 & "$out/brain/python/python.exe" -I -B -X utf8 -u clients/windows-app/tests/offline.py
 cargo test --manifest-path clients/Cargo.toml --locked -p freefall-windows -p freefall-client-core --lib
 ```
 
-把 [sherpa-onnx 说话人模型发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)的 `3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx`、[Silero VAD v5.1.2](https://github.com/snakers4/silero-vad/tree/v5.1.2) 的 `src/silero_vad/data/silero_vad.onnx` 和许可证（命名为 `SILERO-LICENSE.txt`）放在仓库的 `.scratch/voice-tests` 或用 `-SpeakerModels` 指定目录。构建时用内嵌 Python 核验模型摘要并加载。应用运行时不会自动下载。
-
-离线验证时另将发布页中 fangjun、leijun、liudehua 的 14 个测试 WAV 放到 `.scratch/voice-tests`。用便携包的 `brain/python/python.exe -I -B -X utf8` 分别运行 `clients/windows-app/tests/speaker_session.py` 和 `clients/windows-app/tests/speaker_pipe.py`。仅使用公开录音和临时配置，网关及任务为测试替身。录音不包含在便携包里。
+测试说话人校验时，另将 [sherpa-onnx 说话人模型发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)中 fangjun、leijun、liudehua 的 14 个测试 WAV 放到 `.scratch/voice-tests`。用便携包的 `brain/python/python.exe -I -B -X utf8` 分别运行 `clients/windows-app/tests/speaker_session.py` 和 `clients/windows-app/tests/speaker_pipe.py`。仅使用公开录音和临时配置，网关及任务为测试替身。录音不包含在便携包里。
 
 `tests/webview.cjs` 使用本机 Playwright 和临时 WebView2 用户目录。传入便携目录、尚不存在的配置目录、截图输出目录。仅在没有其他 Tauri 实例时运行。它只操作测试界面。
 

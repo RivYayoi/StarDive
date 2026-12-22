@@ -1391,24 +1391,20 @@ def normalize_for_deny(text: str) -> str:
     # it (following bash's quoting or not, with the NUL cut or not) is
     # checked: the result joins the distinct readings (READINGS_SEP), so
     # reading it another way can only add a deny.
-    # main's reading before #340 (ansi_c_strings_v1) comes first and as it
-    # was, so this is never laxer than main.
-    readings = dict.fromkeys(
-        [ansi_c_strings_v1(out)]
-        + [
-            ansi_c_strings(out, q, c, legacy)
-            for q, c, legacy in (
-                (True, True, False),
-                (True, False, False),
-                (True, True, True),
-                (True, False, True),
-                (False, True, False),
-                (False, False, False),
-            )
-        ]
-    )
+    # Without a dollar followed by a quote, every ANSI-C reading
+    # preserves the input. The ordinary quote and backslash rules below
+    # still apply, and the caller always checks the normalized text.
+    readings = [out]
+    if "$'" in out or '$"' in out:
+        readings = [ansi_c_strings_v1(out)]  # Keep the original reading first.
+        # Only a literal NUL or an escape inside an ANSI-C string can
+        # distinguish the cut and uncut versions of the same reading.
+        cuts = (True, False) if "$'" in out and ("\\" in out or "\0" in out) else (True,)
+        for quotes, legacy in ((True, False), (True, True), (False, False)):
+            for cut in cuts:
+                readings.append(ansi_c_strings(out, quotes, cut, legacy))
     done = []
-    for r in readings:
+    for r in dict.fromkeys(readings):
         r = re.sub(r"""(['"])([\w./-]*)\1""", r"\2", r)
         # The shell drops a backslash before a letter, digit, - . or /: s\udo
         # runs sudo and rm \-rf / runs rm -rf /. Not before _: sudo\_ is the

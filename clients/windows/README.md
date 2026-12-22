@@ -1,4 +1,7 @@
-# StarDive for Windows
+# StarDive for Windows (CLI and MSI)
+
+For voice control with a Raixis account, see the
+[Windows desktop app on main](../windows-app/README.md).
 
 The Windows client: the shared Rust core (`../core`) plus real Windows
 backends. One binary, `stardive-windows`, talks to the brain over the loopback
@@ -235,7 +238,7 @@ and `stardive-windows` both work by name in a new terminal (public #1105).
   last page that says where StarDive was installed and that it is in the
   Start menu (WiX's UI extension, pinned to the WiX version). The Start menu
   entry "StarDive" (all users) runs `stardive.cmd`. It first says that the
-  Windows preview plans each task and shows what it would do, and does not
+  launcher previews each task in Dry run mode and does not
   click or type yet. It starts the brain in its own minimized window through
   `stardive-brain.cmd`, unless a brain already answers. It waits up to a
   minute for the connection check to pass (`stardive-windows --fake` with no
