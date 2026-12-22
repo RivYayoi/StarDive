@@ -352,7 +352,7 @@ def test_python_shards_handle_empty_selections_together(tmp_path, monkeypatch, c
         (tests / f"test_{i}.py").touch()
 
     def shard(idx, files, **kwargs):
-        return idx, codes[idx - 1], 0.0, "recorded result"
+        return idx, 0.0, subprocess.CompletedProcess([], codes[idx - 1], "recorded result", "")
 
     monkeypatch.setattr(runner, "_run_shard", shard)
     assert runner.main(["--workers", "4"]) == expected
@@ -381,3 +381,28 @@ def test_python_shards_accept_relative_test_directory(tmp_path, monkeypatch):
     assert runner.main(["--tests-dir", "tests"]) == 0
     with pytest.raises(SystemExit, match="2"):
         runner.main(["--tests-dir", ".."])
+
+
+@pytest.mark.parametrize(("code", "expected"), [(0, 0), (5, 5), (2, 1)])
+def test_python_shards_keep_statistics_separate_from_stderr(tmp_path, monkeypatch, capsys, code, expected):
+    from types import SimpleNamespace
+
+    runner = load_script("run_python_tests")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_one.py").touch()
+    summary = {0: "1 passed", 5: "1 deselected", 2: "1 error"}[code]
+    stdout = f"progress\n\x1b[32m{summary} in 0.01s\x1b[0m\n\x1b[0m\n"
+    stderr = "server warning\nlate diagnostic\n"
+    result = subprocess.CompletedProcess([], code, stdout, stderr)
+    monkeypatch.setattr(runner, "subprocess", SimpleNamespace(run=lambda *args, **kwargs: result))
+
+    assert runner.main([]) == expected
+    output = capsys.readouterr()
+    assert f" — {summary} in 0.01s\n" in output.out
+    assert "late diagnostic" not in output.out
+    if code == 2:
+        assert stdout in output.err and output.err.count(stderr) == 1
+    else:
+        assert "[shard 1/1] stderr (2 line(s)) — late diagnostic" in output.err
+        assert "server warning" not in output.err

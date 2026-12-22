@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -68,7 +69,7 @@ def _run_shard(
     python: str,
     basetemp_root: Path,
     coverage_dir: Path | None,
-) -> tuple[int, int, float, str]:
+) -> tuple[int, float, subprocess.CompletedProcess[str]]:
     basetemp = basetemp_root / f"shard-{idx}"
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -102,10 +103,16 @@ def _run_shard(
     t0 = time.monotonic()
     proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
     elapsed = time.monotonic() - t0
-    output = proc.stdout
-    if proc.stderr:
-        output = f"{output}\n{proc.stderr}" if output else proc.stderr
-    return idx, proc.returncode, elapsed, output
+    return idx, elapsed, proc
+
+
+def _summary(stdout: str) -> str:
+    # Pytest writes counts to stdout. Ignore blank lines and trailing color resets.
+    for line in reversed(stdout.splitlines()):
+        text = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+        if text:
+            return f" — {text}"
+    return ""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -159,18 +166,26 @@ def main(argv: list[str] | None = None) -> int:
             for idx, shard in enumerate(shards, start=1)
         ]
         for fut in concurrent.futures.as_completed(futures):
-            idx, code, elapsed, out = fut.result()
-            summary = next((line.strip() for line in reversed(out.splitlines()) if line.strip()), "")
+            idx, elapsed, proc = fut.result()
+            code = proc.returncode
             # A selector such as -k can match just one shard. Judge an empty selection across the suite.
             if code == NO_TESTS_COLLECTED:
                 empty += 1
                 status = "EMPTY"
             elif code:
+                out = proc.stdout
+                if proc.stderr:
+                    out = f"{out}\n{proc.stderr}" if out else proc.stderr
                 failed.append((idx, code, out))
                 status = f"FAIL (exit {code})"
             else:
                 status = "PASS"
-            print(f"  [shard {idx}/{len(shards)}] {status} in {elapsed:.1f}s — {summary}", flush=True)
+            print(f"  [shard {idx}/{len(shards)}] {status} in {elapsed:.1f}s{_summary(proc.stdout)}", flush=True)
+            if code in (0, NO_TESTS_COLLECTED) and proc.stderr.strip():
+                # Keep the same last stderr line visible without exposing earlier diagnostics.
+                lines = proc.stderr.rstrip().splitlines()
+                label = f"  [shard {idx}/{len(shards)}] stderr ({len(lines)} line(s))"
+                print(f"{label} — {lines[-1].strip()}", file=sys.stderr, flush=True)
 
     wall = time.monotonic() - t0
     if failed:
