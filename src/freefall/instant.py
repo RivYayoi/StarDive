@@ -52,6 +52,13 @@ _TASKY = re.compile(
     r"\b(and|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if)\b|[,;:!?]", re.I
 )
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
+# A UI description ends in an object ("the first Gmail message"). Let the
+# planner find it. Keep paths, file extensions and explicit app/folder names.
+_OPEN_UI_OBJECT = re.compile(
+    r"(?:^|\s)(?:messages?|emails?|threads?|inbox|post|link|result|item|row|card|"
+    r"menu|sidebar|dialog|modal|dropdown|button|video|report)$",
+    re.I,
+)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
 _POLITE = re.compile(
     r"^(?:please\s+|(?:hey\s+)?(?:star ?dive|seed ?dive|freefall)[,，\s]+|can you\s+|could you\s+)+", re.I
@@ -480,6 +487,7 @@ def match(
         return Intent("type", text=body)
 
     if verb == "open" and rest:
+        named_kind = re.search(r"\s(?:app|application|folder)$", rest, re.I)
         name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
         name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
         name = re.sub(r"\sfolder$", "", name, flags=re.I).strip()
@@ -491,6 +499,14 @@ def match(
             or _ARTICLE.match(name)
             or _TASKY.search(name)
             or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
+        ):
+            return None
+        if (
+            not named_kind
+            and "/" not in name
+            and not name.startswith("~")
+            and " ".join(name.lower().split()) not in {"messages", "phone link"}
+            and _OPEN_UI_OBJECT.search(name)
         ):
             return None
         return Intent("open", text=name)
