@@ -63,10 +63,28 @@ public struct Envelope: Codable, Equatable, Sendable {
         "evt_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(20).lowercased()
     }
 
-    public func encoded() throws -> String {
+    private static func encoder() -> JSONEncoder {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return String(decoding: try enc.encode(self), as: UTF8.self)
+        return enc
+    }
+
+    public func encoded() throws -> String {
+        String(decoding: try Self.encoder().encode(self), as: UTF8.self)
+    }
+
+    // Full tables can contain 150 controls. Encode them directly in the v1
+    // envelope without decoding each row into JSONValue on the main queue.
+    package static func encodedElements(_ elements: AXElements, session: String?, ts: Double) throws -> String {
+        struct TableEvent: Encodable {
+            let type = EventType.axElements
+            let id = Envelope.newID()
+            let session: String?
+            let ts: Double
+            let data: AXElements
+        }
+        let event = TableEvent(session: session, ts: ts, data: elements)
+        return String(decoding: try encoder().encode(event), as: UTF8.self)
     }
 
     public static func decode(_ text: String) throws -> Envelope {

@@ -1401,8 +1401,10 @@ public final class ClientSession {
         }
         let id = tables.add(entries)
         lastTable = (id, entries, size, truncated)
-        send(EventType.axElements, AXElements(table: id, frameSeq: seq, frame: size, elements: entries.map(\.info),
-                                              truncated: truncated ? true : nil))
+        guard mayTalk else { return }
+        let table = AXElements(table: id, frameSeq: seq, frame: size, elements: entries.map(\.info),
+                               truncated: truncated ? true : nil)
+        connection.send(elements: table, session: sessionID, ts: clock.now())
     }
 
     /// The label the overlay shows for the brain's `label`. "Listening" is
