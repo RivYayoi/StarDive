@@ -158,23 +158,12 @@ to start it on loopback, and `stardive.cmd`, the Start menu entry. Only
 folder up: `stardive-brain.cmd` (arguments pass through, e.g. `--port 8799`)
 and `stardive-windows` both work by name in a new terminal (public #1105).
 
-- **Try the MSI with a simulated desktop.** `stardive.cmd` is interactive.
-  Passing arguments stops it before it checks for a brain. The `stardive run`
-  and `stardive doctor` commands require the separate Python CLI. For the MSI,
-  open two new PowerShell windows and choose a free port (here 8799) for both
-  commands. In the first window, start the brain.
-
-  ```powershell
-  stardive-brain.cmd --port 8799 --provider fake:demo --decider local --only-named-hosted
-  ```
-
-  Wait for `provider=fake:demo decider=local`. Stop if the brain exits or
-  reports an error. Leave it running and use `--fake` in the second window
-  to send a simulated screen. Press Ctrl+C in the first window when done.
-
-  ```powershell
-  stardive-windows.exe --brain ws://127.0.0.1:8799/v1/session --fake --mode dry-run --text hi
-  ```
+- **Start menu or terminal.** Open `stardive.cmd` without arguments for the
+  task prompt. With arguments it exits with code 2 before checking the
+  connection. In a new terminal, run `stardive-windows.exe --help` for client
+  options or `stardive-brain.cmd --help` for server options. The client's
+  `--fake` option simulates the desktop only. It does not select a model.
+  `run` and `doctor` are Python CLI commands.
 
 - **Started by hand.** `stardive-windows` run from a terminal, without
   `--fake`, starts the bundled brain itself when nothing listens at `--brain`

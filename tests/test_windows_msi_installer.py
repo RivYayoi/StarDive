@@ -205,10 +205,12 @@ def test_start_menu_rejects_arguments_before_the_connection_check():
     # Freefall #2555: the menu silently ignored a requested fake provider.
     before_probe, _ = START.split('if not exist "%CLIENT%"', 1)
     assert 'if not "%~1"=="" goto unsupported_args' in before_probe
+    assert 'if not "%1"=="" goto unsupported_args' in before_probe
     usage = START.split("\n:unsupported_args\n")[1]
     assert "%*" not in START and "%" not in usage
-    assert "stardive-brain.cmd --port 8799 --provider fake:demo --decider local --only-named-hosted" in usage
-    assert "stardive-windows.exe --brain ws://127.0.0.1:8799/v1/session --fake --mode dry-run --text hi" in usage
+    assert "echo   stardive-windows.exe --help" in usage
+    assert "echo   stardive-brain.cmd --help" in usage
+    assert "fake:demo" not in usage and "--self-test" not in usage
     assert usage.rstrip().endswith("exit /b 2")
 
 
@@ -318,7 +320,7 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
         code, out, probes, started = run([1, 0], args=args)
         assert code == 2 and probes == 0 and not started, out
         assert "PRIVATE TASK" not in out and "TASK-PROMPT" not in out, out
-        assert "stardive-brain.cmd" in out and "stardive-windows.exe" in out, out
+        assert "stardive-brain.cmd --help" in out and "stardive-windows.exe --help" in out, out
 
     client = "Free fall (x86) & co\\bin\\stardive-windows.cmd"
     stopped(run([], client=False), "client is missing", client)

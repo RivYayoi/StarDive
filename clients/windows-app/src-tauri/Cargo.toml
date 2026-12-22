@@ -1,0 +1,25 @@
+[package]
+name = "stardive-desktop"
+version = "0.0.14"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "StarDiveDesktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = "=2.8.1"
+
+[dependencies]
+# Keep the Windows desktop features without the Linux D-Bus integration.
+tauri = { version = "=2.13.1", default-features = false, features = [
+    "wry", "compression", "common-controls-v6", "dynamic-acl", "x11",
+    "tray-icon", "custom-protocol",
+] }
+tauri-plugin-global-shortcut = "=2.4.1"
+tauri-plugin-single-instance = "=2.5.5"
+serde_json = "=1.0.157"
+windows = { version = "=0.62.2", features = ["Win32_UI_WindowsAndMessaging"] }

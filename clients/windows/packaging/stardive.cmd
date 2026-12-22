@@ -122,11 +122,7 @@ goto ask
 :unsupported_args
 echo stardive.cmd takes no arguments. Open it without options for the task prompt.
 echo The run and doctor commands require the Python CLI.
-echo For a simulated desktop, open two new terminals and use a free port such as 8799.
-echo Start the brain in the first terminal.
-echo   stardive-brain.cmd --port 8799 --provider fake:demo --decider local --only-named-hosted
-echo Wait for provider=fake:demo decider=local. Stop if the brain exits or reports an error.
-echo Leave it running and run this in the second terminal.
-echo   stardive-windows.exe --brain ws://127.0.0.1:8799/v1/session --fake --mode dry-run --text hi
-echo Press Ctrl+C in the first terminal to stop the demo.
+echo For client and server options, run these commands in a new terminal.
+echo   stardive-windows.exe --help
+echo   stardive-brain.cmd --help
 exit /b 2
