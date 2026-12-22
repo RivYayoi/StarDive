@@ -1267,9 +1267,10 @@ class Session:
             case "computer.input.nack":
                 if isinstance(self.live, SeedRealtimeAgent):
                     await self.live.takeover("escape" if d.get("scope") == "escape" else "input")
-                else:
-                    nack_id = self._speech_event_id(event) if d.get("scope") == "escape" else None
+                elif d.get("scope") == "escape" and (nack_id := self._speech_event_id(event)):
                     await self.stop(nack_id=nack_id)
+                else:
+                    await self.stop()
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
             case "routines.set":
@@ -2824,7 +2825,10 @@ class Session:
                 try:
                     await self.publish_tasks()
                 finally:
-                    await self.label("Paused", nack_id=nack_id)
+                    if nack_id is None:
+                        await self.label("Paused")
+                    else:
+                        await self.label("Paused", nack_id=nack_id)
 
     def _capture_active(self) -> bool:
         return (
