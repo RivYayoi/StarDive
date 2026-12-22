@@ -24,7 +24,7 @@ from freefall.windows_pipe import lines
 ROOT = Path(__file__).resolve().parent
 CLI = [sys.executable, "-I", "-B", "-X", "utf8", "-u", "-m", "freefall.cli"]
 CLIENT = ROOT / "bin/stardive-windows.exe"
-RECIPIENT = "hosted services the brain sends screen, text or audio to: Raixis (Doubao Seed) (planner)"
+RECIPIENT = "hosted services the brain sends screen, text or audio to: Raixis (planner)"
 ARK_RECIPIENT = "hosted services the brain sends screen, text or audio to: Volcengine Ark (Doubao) (planner)"
 DEEPSEEK_RECIPIENT = "hosted services the brain sends screen, text or audio to: DeepSeek (planner)"
 DEEPSEEK_FLASH = "deepseek:deepseek-flash"
@@ -1039,7 +1039,7 @@ class Task:
             raise Failure("StarDive 仅支持锐识账号接入，不再支持自定义 API 或其他第三方模型。请先登录锐识账号。")
         emit("status", text="正在验证锐识账号")
         allowed_account()
-        spec, label, cost = RAIXIS_SEED, "锐识 · 豆包 Seed", "可能消耗锐识积分"
+        spec, label, cost = RAIXIS_SEED, "星图锐识", "可能消耗锐识积分"
         service_keys = {}
         self.record(self.provider)
         if self.live_id:
@@ -1324,7 +1324,7 @@ def transcribe_voice(req, timeline):
         raise Failure("没有识别到语音或声纹不匹配，请重试。")
     model = "sensevoice:small"
     if req.get("speech") == "raixis":
-        if not confirm("语音转写", "仅将本次录音发送给锐识 · 豆包 Seed 转为文字？可能消耗积分。"):
+        if not confirm("语音转写", "仅将本次录音发送给星图锐识转为文字？可能消耗积分。"):
             raise Failure("已取消转写")
         allowed_account()
         model = RAIXIS_SEED

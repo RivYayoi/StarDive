@@ -22,7 +22,7 @@ public enum Disclosure {
         case "raixis-realtime": return raixisRealtimeRecipient
         case "seed-realtime": return seedRealtimeRecipient
         case "ark": return "Volcengine Ark (Doubao)"
-        case "raixis": return "Raixis (Doubao Seed)"
+        case "raixis": return "Raixis"
         case "raixis-jev": return "Raixis (Jev)"
         case "vercel": return "Vercel"
         case "groq": return "Groq"  // speech-to-text
@@ -317,7 +317,10 @@ public enum Disclosure {
         /// install that accepted before the set existed agreed to what that
         /// screen named, `legacyRecipients`.
         public static func load(stored: [String]?, legacyAccepted: Bool, legacyRecipients: () -> [String]) -> Consent {
-            if let stored { return Consent(accepted: Set(stored)) }
+            if let stored {
+                let normalized = Set(stored.map { $0 == "Raixis (Doubao Seed)" ? "Raixis" : $0 })
+                return Consent(accepted: normalized)
+            }
             return legacyAccepted ? Consent(accepted: Set(legacyRecipients())) : Consent()
         }
     }
