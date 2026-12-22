@@ -34,7 +34,7 @@ def test_stalled_query_never_replays_locally(monkeypatch, windows, op, stall):
         # Expire at the first suspension, independent of the speed of the machine.
         monkeypatch.setattr(mcp, "QUERY_TIMEOUT_S", 0)
         bridge = mcp.Bridge()
-        bridge.local = AsyncMock()
+        bridge.local = AsyncMock(job=None, _capture_active=Mock(return_value=False))
         args = {"id": 1} if op == "task_status" else {}
         async with asyncio.timeout(2):
             with pytest.raises(ValueError, match="Brain control query timed out"):
