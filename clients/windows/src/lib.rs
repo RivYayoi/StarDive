@@ -82,8 +82,9 @@ pub fn main() -> i32 {
     if runner::local_help(&args, "stardive-windows", "Windows", None) {
         return 0;
     }
-    let mut a = match runner::parse_args(&args) {
-        Ok(a) => a,
+    let mut a = match runner::parse_cli(&args, "stardive-windows", "Windows", None) {
+        Ok(Some(a)) => a,
+        Ok(None) => return 0,
         Err(e) => {
             eprintln!("{e}");
             return 2;
