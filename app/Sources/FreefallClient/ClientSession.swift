@@ -332,6 +332,7 @@ public final class ClientSession {
     var capabilities: [String] {
         var c = StarDive.capabilities
         if supportsSingleWindow { c.append("input.single_window") }
+        if supportsScreenDirectory { c.append("ax.directory") }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
@@ -1022,7 +1023,66 @@ public final class ClientSession {
         flushVoice()
     }
 
+    private var screenDirectory: ScreenDirectory?
+    private var supportsScreenDirectory: Bool {
+        guard config.captureEnabled, config.linkedDisplays == nil else { return false }
+        switch config.captureMode {
+        case .screen:
+            return config.targetApp == nil && config.capture.targetApp == nil
+        case .app:
+            return config.targetApp?.isEmpty == false &&
+                (config.capture.targetApp == nil || config.capture.targetApp == config.targetApp)
+        }
+    }
+
+    private func directoryAnswer(_ q: AXQuery) {
+        let ticket = generation, surface = surfaceEpoch
+        func reply(_ status: String, _ match: ScreenDirectory? = nil) {
+            var result = AXResult(queryID: q.query_id, app: nil,
+                                  elements: status == "ready" ? match.map { [$0.wireRow] } ?? [] : [],
+                                  frame: latest.map { [$0.shotW, $0.shotH] })
+            result.directory_status = status
+            result.directory_token = match?.token
+            send(EventType.axResult, result)
+        }
+        guard supportsScreenDirectory, q.app == nil, !stopped, !seedActions,
+              let task = activeTaskID, let seq = q.directory_frame, let mapping = frames[seq],
+              mapping == latest, framesHeld == nil, invalidThrough.map({seq > $0}) ?? true else {
+            reply("stale")
+            return
+        }
+        let bound = config.isPrivate ? capturer?.bound : nil
+        guard !config.isPrivate || bound != nil else { reply("stale"); return }
+        let valid: () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.generation == ticket && self.surfaceEpoch == surface &&
+                (bound == nil || self.capturer?.bound == bound)
+        }
+        let prior = screenDirectory
+        let backend = executor
+        let readback = q.directory_token != nil
+        axWork.async { [weak self] in
+            let found: (ScreenDirectory?, String)
+            if let token = q.directory_token, let prior, token == prior.token, prior.mapping == mapping,
+               q.directory_names == nil, q.directory_gesture == nil {
+                found = (prior, prior.readback())
+            } else if !readback, let names = q.directory_names, let gesture = q.directory_gesture {
+                found = ScreenDirectory.find(names, gesture: gesture, mapping: mapping, backend: backend, bound: bound, valid: valid)
+            } else { found = (nil, "stale") }
+            DispatchQueue.main.async {
+                guard let self, valid(), !self.stopped, self.activeTaskID == task,
+                      self.framesHeld == nil, self.latest == mapping else { reply("stale"); return }
+                if !readback { self.screenDirectory = found.0 }
+                reply(found.1, found.0)
+            }
+        }
+    }
+
     func answerAX(_ q: AXQuery) {
+        if q.directory_frame != nil || q.directory_names != nil || q.directory_token != nil || q.directory_gesture != nil {
+            directoryAnswer(q)
+            return
+        }
         // A session with a target app answers about that target only (in
         // Private mode, the process the capture is bound to); the query's own
         // `app` is ignored.
@@ -1402,6 +1462,7 @@ public final class ClientSession {
             if let t = try? env.payload(TaskUpdated.self) {
                 if t.state == "active" {
                     if t.task_id != activeTaskID {
+                        screenDirectory = nil
                         if t.startedByUser { linkedCapture?.beginQuestion(t.title) }
                         else { linkedCapture?.endQuestion() }
                     }
@@ -1409,6 +1470,7 @@ public final class ClientSession {
                 } else if activeTaskID == t.task_id {
                     linkedCapture?.endQuestion()
                     activeTaskID = nil
+                    screenDirectory = nil
                     if skipsElementTables { retireElementTables() }
                 }
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
@@ -1502,7 +1564,9 @@ public final class ClientSession {
                 }
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
                 // A plain line that fits; the app puts the whole reason in the answer card.
-                overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
+                if overlay?.model.confirm == nil {
+                    overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
+                }
                 events.error(e)
             }
         default:
@@ -1908,7 +1972,21 @@ public final class ClientSession {
         // A bound directory gesture requires both a table entry and a
         // point. Never degrade a missing reference to a pixel double-click.
         let folder: ElementEntry<AXNode>?
-        if let ref = cmd.open_folder {
+        let scoped: ScreenDirectory?
+        if let ref = cmd.open_folder, ref.table.hasPrefix("dir_") {
+            guard let proof = screenDirectory, proof.token == ref.table, ref.n == 1,
+                  supportsScreenDirectory, !seedActions, activeTaskID != nil, cmd.mode == backend.mode.rawValue,
+                  proof.backend.mode == backend.mode, backend.held.isEmpty, framesHeld == nil,
+                  let original, original == latest, original == proof.mapping,
+                  let seq = cmd.frame_seq, invalidThrough.map({seq > $0}) ?? true,
+                  cmd.image == nil, cmd.element == nil, cmd.ax_only == nil, cmd.after_click == nil else {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
+            scoped = proof
+            folder = nil
+        } else if let ref = cmd.open_folder {
+            scoped = nil
             guard backend.mode == .background || (backend.mode == .drive && config.isPrivate),
                   !seedActions, !directPixels, linkedSelection == nil,
                   cmd.mode == backend.mode.rawValue, cmd.element == nil, cmd.after_click == nil,
@@ -1919,7 +1997,7 @@ public final class ClientSession {
                 return
             }
             folder = entry
-        } else { folder = nil }
+        } else { folder = nil; scoped = nil }
         if let prior = cmd.after_click {
             guard case .type = command, seedActions, backend.mode == .background,
                   prior == reports.command, framesHeld == nil, let original, original == latest,
@@ -1969,7 +2047,7 @@ public final class ClientSession {
             }
             return
         }
-        if command.isShow {
+        if command.isShow && scoped == nil {
             // The executor checks the mode and posts nothing.
             let out = backend.execute(command, mapping: mapping)
             if out.ok, case .draw(let d) = command {
@@ -1994,12 +2072,21 @@ public final class ClientSession {
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else {
                 guard self.generation == ticket else { return }
-                out = backend.execute(command, mapping: mapping, directPixels: directPixels,
+                if let scoped {
+                    guard self.surfaceEpoch == surface, self.displayStillShared(scoped.mapping.display) else {
+                        DispatchQueue.main.async { self.finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none")) }
+                        return
+                    }
+                    out = scoped.perform(command)
+                } else {
+                    out = backend.execute(command, mapping: mapping, directPixels: directPixels,
                                       commandID: liveID, afterClick: cmd.after_click,
                                       folder: folder, singleWindow: windowCheck)
+                }
             }
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
+                if out.ok, scoped != nil, command.isShow { self.show(command, mapping: mapping, outcome: out) }
                 self.finish(cmd, out)
             }
         }
@@ -2119,6 +2206,8 @@ public final class ClientSession {
         generation = UUID()
         windowProofs.removeAll()
         reports.discardRead()
+        screenDirectory?.backend.cancel()
+        screenDirectory = nil
         simulation.cancel()
         executor.cancel()
         let sem = DispatchSemaphore(value: 0)

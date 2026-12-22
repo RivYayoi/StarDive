@@ -27,7 +27,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.completion import FolderGoal, result_only_navigation
+from ..brain.completion import FolderGoal, navigation_target, result_only_navigation
 from ..open_links import SCHEME
 from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
@@ -1577,12 +1577,20 @@ class Session:
         if (
             intent is None
             or intent.kind != "open"
-            or not self.private_capture
             or resolve_platform(self.platform) != "macos"
             or SCHEME.match(intent.text)
             or not result_only_navigation(text)
         ):
             return False
+        if not self.private_capture:
+            # Keep the whole spoken name before instant.open strips an app
+            # suffix. Only a task-scoped directory query can resolve it.
+            return (
+                self.capture_mode == "screen"
+                and not self.target_app
+                and {"ax.query", "ax.directory"}.issubset(self.capabilities)
+                and navigation_target(text) != intent.text
+            )
         frame = self.ring.newest()
         if frame is None or not self._frame_ready(frame, self._fresh_cutoff):
             return False

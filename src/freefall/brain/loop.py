@@ -422,6 +422,7 @@ class Brain:
         self._trace_start = 0.0
         self._trace_turn = 0
         self._demo_lines: list[str] = []
+        self._directory_lines: list[str] = []
         self._planned_folder: FolderGoal | None = None
         self._folder_request = False
         self._named_folder = False
@@ -1919,7 +1920,13 @@ class Brain:
         )
         context = build_context(**parts, guide_points=points)
         self._demo_lines = []
-        if self._folder_request and table and table.frame_seq >= frame.seq and not self._actions_run:
+        if (
+            self._folder_request
+            and not self._directory_lines
+            and table
+            and table.frame_seq >= frame.seq
+            and not self._actions_run
+        ):
             goal = FolderGoal.from_table(self.task, table)
             if goal:
                 row = goal.row_id(table)
@@ -2047,11 +2054,11 @@ class Brain:
         # Local demonstrations still pass the ordinary parser, gate, mode
         # restrictions and client receipts. No simulated step may run live.
         async def demonstration():
-            yield "\n".join(self._demo_lines) + "\n"
+            yield "\n".join(self._directory_lines or self._demo_lines) + "\n"
 
         stream = (
             demonstration()
-            if self._demo_lines
+            if self._directory_lines or self._demo_lines
             else self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
         )
         line_start: float | None = None
@@ -2560,13 +2567,23 @@ class Brain:
         goal = self._folder_goal
         if self._named_folder and self._observing and goal is None:
             # Whole-screen sharing has no Finder row table. After an ACK,
-            # check the new view without giving the planner another click.
+            # Recheck a newer view without giving the planner another click.
             # A lost ACK is never treated as success from visual guesses.
             if self._stopping():
                 return False
             score = None
             if not self._verify_only and self._navigation_changed() and self.decider is not None:
-                score = await self._early_done()
+                for attempt in (1, 2):
+                    score = await self._early_done()
+                    self._progress(check="folder_visual", attempt=attempt, frame=self._last_check_seq, score=score)
+                    if self._stopping() or self._frames_held_now():
+                        score = None
+                        break
+                    # Selection, animations and a completed navigation can be
+                    # distinct frames. A changed view invalidates even a high score.
+                    if not any(f.changed and f.seq > self._last_check_seq for f in self.ring.latest(16)):
+                        break
+                    score = None
             if self._stopping():
                 return False
             threshold = self.cfg.early_done_threshold
@@ -2908,13 +2925,19 @@ class Brain:
                     self._progress(check="folder_no_input")
                     result.status, result.error = "unverified", "No evidence of opening the requested folder."
                     break
-            if self._demo_lines:
+            if self._directory_lines and self._asked():
+                result.status, result.summary = "asked", self.said[-1]
+                break
+            if self._directory_lines and self._navigation and not self._observing:
+                result.status, result.error = "unverified", "Could not confirm the directory gesture."
+                break
+            if self._demo_lines or (self._directory_lines and not self._navigation and not self._asked()):
                 # A preview is verified by acknowledgement, never by waiting
                 # for a change to an app we deliberately did not operate.
                 steps = [t for t in self.timings if t.turn == turn]
                 if (
                     self._stopping()
-                    or len(steps) != len(self._demo_lines)
+                    or len(steps) != len(self._directory_lines or self._demo_lines)
                     or any(
                         t.extra.get("error") or t.extra.get("skipped") or t.extra.get("verdict") == "deny"
                         for t in steps

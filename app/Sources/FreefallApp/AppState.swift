@@ -1813,6 +1813,7 @@ final class AppState: ObservableObject {
             // Retire the visible answer without deleting conversation history.
             if self.hostedVoice, line.role == "user", line.final == true {
                 partialReply = nil
+                self.clearTaskFeedback()
                 self.answer = nil
                 return
             }
@@ -1905,7 +1906,33 @@ final class AppState: ObservableObject {
         return CompanionNotice(short: short, full: full)
     }
 
+    private var taskFeedbackText: String?
+    private func clearTaskFeedback() {
+        guard let text = taskFeedbackText else { return }
+        taskFeedbackID = nil
+        taskFeedbackText = nil
+        if barDetail == text { barDetail = "" }
+        if overlay.model.confirm == nil, overlay.model.state == .error, overlay.model.labelText == text {
+            overlay.model.set(state: live ? .listening : .idle)
+        }
+    }
+
+    private var taskFeedbackID: UUID?
     private func onSessionError(_ e: ErrorEvent) {
+        taskFeedbackID = nil
+        if let text = CompanionNotice.taskFeedback(code: e.code, message: e.message) {
+            guard overlay.model.confirm == nil, !waitingForDecision, !answerIsProblem else { return }
+            let ticket = UUID()
+            taskFeedbackID = ticket
+            taskFeedbackText = text
+            if usesSeedModel { barDetail = text }
+            overlay.model.showError(text)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                guard let self, self.taskFeedbackID == ticket else { return }
+                self.clearTaskFeedback()
+            }
+            return
+        }
         if e.code == "insert" || e.code == "bad_event" { self.insertFinished(ok: false, dryRun: false) }
         let pane: SettingsView.Pane? = Self.voiceErrorCodes.contains(e.code) ? .voice : nil
         if let notice = voiceErrorNotice(for: e) {
@@ -2797,6 +2824,7 @@ final class AppState: ObservableObject {
         let key = TaskBook.run(session: brainSession, task: t.task_id)
         let wasCurrent = current?.run == key
         if t.state == "active" && !wasCurrent {
+            clearTaskFeedback()
             if hostedVoice && t.startedByUser && !answerIsProblem { answer = nil }
             userInitiatedStop = false
             if turnProgress != .working { progress(.thinking) }

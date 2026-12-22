@@ -349,3 +349,154 @@ def test_changed_scope_after_speech_refuses_submitted_task(monkeypatch, swap):
             s.start.assert_not_awaited()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["drive", "background", "guide", "dry-run"])
+@pytest.mark.parametrize("op", ["start", "supplement", "replace"])
+@pytest.mark.parametrize("draining", [True, False])
+def test_new_spoken_goal_after_completion(monkeypatch, mode, op, draining):
+    async def run():
+        async with hosted(monkeypatch, mode) as (s, peer, events):
+            release = asyncio.Event()
+            old = s.job = s.finishing_job = asyncio.create_task(release.wait())
+            entered = asyncio.Event()
+            wait = s.wait_finishing_job
+
+            async def draining_job():
+                entered.set()
+                await wait()
+
+            monkeypatch.setattr(s, "wait_finishing_job", draining_job)
+            monkeypatch.setattr(s, "start", AsyncMock(return_value={"task_id": 2}))
+            if not draining:
+                release.set()
+                await old
+            request(peer, "再打开项目文件夹。", op=op)
+            if draining:
+                await until(lambda: entered.is_set() or any(k == "error" for k, _ in events))
+                assert not s.start.called
+                release.set()
+            assert (await result(peer))["ok"]
+            s.start.assert_awaited_once()
+            assert s.start.await_args.args[0] == "再打开项目文件夹。"
+            assert s.start.await_args.kwargs["key"] is None
+            assert not old.cancelled()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("words", ["只看昨天的", "打开它", "打开了吗", "然后呢", "再试一次", "打开归档文件夹了吗？"])
+def test_late_fragment_does_not_replay_completed_task(monkeypatch, words):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, events):
+            monkeypatch.setattr(s, "start", AsyncMock())
+            request(peer, words, op="supplement")
+            assert (await result(peer))["error"] == "needs_clarification"
+            s.start.assert_not_awaited()
+            assert any(k == "say" for k, _ in events)
+            assert not any(k == "error" for k, _ in events)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["drive", "background", "guide", "dry-run"])
+@pytest.mark.parametrize("status", ["ready", "ambiguous", "stale", "pending", "shortcut"])
+@pytest.mark.parametrize("scope", ["app", "screen"])
+def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
+    from io import BytesIO
+    from PIL import Image
+    from brain_host import as_brain_host
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        async with hosted(monkeypatch, mode) as (s, peer, events):
+            s.platform = "macos"
+            s.capture_mode = scope
+            s.target_app = "Fixture" if scope == "app" else None
+            s.capabilities = set(s.capabilities) | {"ax.query", "ax.directory"}
+            s.consent = True
+            s.voice_context.restore("test-account", False)
+            model = FakeProvider(script=["double 300 210\n"] * 2)
+            monkeypatch.setattr("freefall.server.session.get_provider", lambda *args: model)
+            monkeypatch.setattr(s, "_require_key_async", AsyncMock())
+            from freefall.server.dispatch import SessionBrain
+
+            visual = AsyncMock(return_value=0.97)
+
+            async def check(brain):
+                brain._last_check_seq = brain.ring.newest().seq
+                return await visual()
+
+            monkeypatch.setattr(SessionBrain, "_early_done", check)
+            actions, queries = [], []
+
+            def frame_at(at):
+                jpg = BytesIO()
+                Image.new("RGB", (1280, 831), "white" if at == 1 else "blue").save(jpg, "JPEG")
+                s.ring.push(
+                    Frame(
+                        jpg.getvalue(), 1280, 831, s.clock.now(), meta={"captured": at, "client_ts": at, "display": 1}
+                    )
+                )
+
+            frame_at(1.0)
+
+            async def desktop(key, kind, timeout, **data):
+                if kind == "ax.query":
+                    queries.append(data)
+                    if actions:
+                        assert data["directory_token"] == "dir_fixture"
+                        return dict(
+                            directory_status="pending" if status == "pending" else "opened",
+                            directory_token="dir_fixture",
+                            elements=[],
+                            frame=[1280, 831],
+                        )
+                    assert "归档" in data["directory_names"]
+                    if status == "shortcut":
+                        assert data["directory_gesture"] == "shortcut"
+                    elif mode == "background":
+                        assert data["directory_gesture"] == "double"
+                    return dict(
+                        directory_status="ready" if status in ("pending", "shortcut") else status,
+                        directory_token="dir_fixture",
+                        frame=[1280, 831],
+                        elements=[dict(n=1, role="AXTextField", value="归档", x=150, y=110, w=40, h=16)],
+                    )
+                cmd = data["cmds"][0]
+                if cmd["line"].startswith(("say ", "done ")):
+                    return dict(ok=True, observed={"via": "noop"})
+                actions.append(cmd)
+                if not cmd["line"].startswith("click "):
+                    frame_at(3.0)
+                return dict(ok=True, observed={"via": "hid-events"}, at=2.0)
+
+            s.request = desktop
+            request(peer, "选中归档文件夹，然后按 Command+O" if status == "shortcut" else "打开归档文件夹。")
+            assert (await result(peer))["ok"]
+            await asyncio.wait_for(s.job, 5)
+            assert queries and not model.calls
+            updates = [d for k, d in events if k == "task.updated"]
+            if status == "pending" and mode in ("drive", "background"):
+                visual.assert_awaited_once()
+            else:
+                visual.assert_not_awaited()
+            if status == "shortcut":
+                verbs = [cmd["line"].split()[0] for cmd in actions]
+                assert verbs == (["point"] if mode == "guide" else ["click", "press"])
+                assert all(cmd["open_folder"] == {"table": "dir_fixture", "n": 1} for cmd in actions)
+                assert updates[-1]["state"] == "done"
+            elif status in ("pending", "ready"):
+                assert len(actions) == 1
+                assert actions[0]["open_folder"] == {"table": "dir_fixture", "n": 1}
+                assert actions[0]["line"].startswith("point " if mode == "guide" else "double ")
+                assert updates[-1]["state"] == "done"
+                assert len(queries) == (1 if mode in ("guide", "dry-run") else 2)
+            else:
+                assert not actions
+                assert updates[-1]["needs_input"] is True
+
+    asyncio.run(run())

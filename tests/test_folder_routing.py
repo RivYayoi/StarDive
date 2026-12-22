@@ -52,3 +52,36 @@ def test_open_route_uses_the_original_request(monkeypatch, mode, task, rows, pla
             await s.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["guide", "dry-run", "drive", "background"])
+def test_directory_capable_screen_keeps_full_app_like_folder_name(monkeypatch, mode):
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await session()
+        try:
+            s.mode, s.modes, s.platform, s.consent = mode, {mode}, "macos", True
+            s.capture_mode, s.target_app = "screen", None
+            s.capabilities = set(s.capabilities) | {"ax.query", "ax.directory"}
+            s.ring.push(Frame(b"finder", 1280, 831, s.clock.now()))
+            s.start_instant, s.plan = Mock(), AsyncMock()
+            monkeypatch.setattr("freefall.server.session.scripted", lambda _: False)
+            await s.start("打开蚯蚓 APP")
+            s.start_instant.assert_not_called()
+            await s.job
+            assert s.plan.await_args.args[1].title == "打开蚯蚓 APP"
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_explicit_followup_open_is_independent_but_sequences_are_not():
+    from freefall.brain.completion import result_only_navigation
+    from freefall.server.screen_directory import names_for
+
+    assert names_for("再打开归档文件夹。")[0] == "归档"
+    assert result_only_navigation("再打开归档文件夹。")
+    assert not names_for("打开归档文件夹再打开其他文件夹")
+    assert not names_for("再试一次")

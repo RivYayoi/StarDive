@@ -13,7 +13,9 @@ from ..elements import ElementTable
 def navigation_target(task: str) -> str | None:
     # Opt in only for simple requests. A delay, condition or second step is
     # part of the user's instructions, never an optional observation wait.
-    m = re.fullmatch(r"(?:请帮我|请|帮我)?(?:打开|双击|进入|open\s+|double[- ]click\s+)(.+?)。?", task.strip(), re.I)
+    m = re.fullmatch(
+        r"(?:请帮我|请|帮我)?(?:再)?(?:打开|双击|进入|open\s+|double[- ]click\s+)(.+?)。?", task.strip(), re.I
+    )
     if not m:
         m = re.fullmatch(
             r"(?:选中|选择|select\s+)(.+?)(?:[，, ]*然后按|,? then press)\s*(?:command|cmd|⌘)\s*\+?\s*o[。.]?",
@@ -36,7 +38,7 @@ def navigation_target(task: str) -> str | None:
 def result_only_navigation(task: str) -> bool:
     """Only plain open/enter requests allow a native equivalent gesture."""
     return navigation_target(task) is not None and bool(
-        re.match(r"(?:请帮我|请|帮我)?(?:打开|进入|open\s+)", task.strip(), re.I)
+        re.match(r"(?:请帮我|请|帮我)?(?:再)?(?:打开|进入|open\s+)", task.strip(), re.I)
     )
 
 

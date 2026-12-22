@@ -1317,10 +1317,32 @@ class SeedRealtimeAgent(LiveAgent):
             self._feedback.pending.remove(ev.call_id)
             if result.get("ok") is not True or effect == "unknown" or result.get("needs_replan"):
                 await self._report_unconfirmed(result)
+        if self.hosted and ev.name == SUBMIT.name:
+            from ..server.session import log
+
+            op = ev.args.get("op")
+            outcome = result.get("error")
+            if outcome not in (
+                "busy",
+                "task_changed",
+                "unconfirmed_input",
+                "no_current_request",
+                "needs_clarification",
+            ):
+                outcome = "submitted" if result.get("ok") else "rejected"
+            operation = op if op in ("start", "supplement", "replace") else "invalid"
+            log(f"voice_submit op={operation} result={outcome} active={int(self.s.current is not None)}")
         if self.hosted and ev.name == SUBMIT.name and not result.get("ok"):
             self.hosted.resume.set()
-            if not self.closed and result.get("error") != "no_current_request":
-                await self.s.emit("error", code="voice_task", message="本次请求未提交，请核对当前任务。")
+            if not self.closed and outcome == "needs_clarification":
+                await self.s.emit("say", text="上一个任务已结束。请告诉我接下来要做什么。")
+            elif not self.closed and outcome != "no_current_request":
+                message = {
+                    "busy": "当前任务还在进行，请说明要补充还是改做其他任务。",
+                    "unconfirmed_input": "上一步的操作结果还不确定，请先确认画面。",
+                    "task_changed": "当前任务已变化，请重新说明需求。",
+                }.get(outcome, "本次请求未提交，请核对当前任务。")
+                await self.s.emit("error", code="voice_task", message=message)
         await super()._reply(ev, result)
 
     async def tool_act(self, *, view=None, commands=None, line=None, lines=None):

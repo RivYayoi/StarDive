@@ -419,3 +419,48 @@ def test_drive_screen_checks_a_fresh_folder_view_before_finishing(score, expecte
     assert result.status == expected
     assert len(provider.calls) == 1
     assert [t.command for t in result.timings] == ["double 170 118"]
+
+
+@pytest.mark.parametrize("background", [True, False])
+@pytest.mark.parametrize("opened", [True, False])
+def test_screen_navigation_rechecks_changed_view_without_new_input(background, opened):
+    from freefall.decide.fake import FakeDecider
+    from freefall.types import Frame
+
+    judge = FakeDecider({"risk": 0})
+    brain, *_ = make(
+        ["double 170 118\n"],
+        dry_run=False,
+        platform="macos",
+        app_client=True,
+        background=background,
+        app_response_timeout_s=0.05,
+        decider=judge,
+    )
+    execute = brain.executor.execute
+    decide = judge.decide
+    checked = []
+
+    def push(view):
+        brain.ring.push(Frame(view, 1280, 831, brain.clock.now()))
+
+    async def act(cmd, frame):
+        result = await execute(cmd, frame)
+        push(b"selected")
+        return result
+
+    async def check(questions, **kwargs):
+        if any(q.name == "step_done" for q in questions):
+            view = kwargs["images"][-1].jpeg
+            checked.append(view)
+            if view == b"selected":
+                push(b"opened" if opened else b"wrong")
+            judge.answers["step_done"] = 0.95 if view == b"opened" else 0.1
+        return await decide(questions, **kwargs)
+
+    brain.executor.execute = act
+    judge.decide = check
+    result = asyncio.run(brain.run("打开归档文件夹。"))
+    assert checked == [b"selected", b"opened" if opened else b"wrong"]
+    assert result.status == ("done" if opened else "unverified")
+    assert len(result.timings) == 1

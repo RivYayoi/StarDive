@@ -195,6 +195,8 @@ fn client_payloads_fit_the_spec() {
         &s,
         "AXResult",
         &AxResult {
+            directory_status: None,
+            directory_token: None,
             query_id: "q".into(),
             app: None,
             elements: els,

@@ -3,7 +3,31 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass
+
+
+def standalone_request(text: str) -> bool:
+    """Only reclassify an explicit, independent instruction, never an anaphoric fragment."""
+    words = text.strip().rstrip("。.!！").strip()
+    if re.search(
+        r"[？?]|(?:吗|么|呢|了吗|没有|没|了)$|(?:刚才|上次|之前|重试|再试|继续|同样|还是|一次|它|这个|那个|上一个|下一个)",
+        words,
+    ):
+        return False
+    match = re.fullmatch(
+        r"(?:(?:请|帮我|麻烦|你|再|然后|现在|接着|，|,|\s)*)"
+        r"(?:打开|进入|双击|单击|点击|搜索|查找|查看|切换到|展示|演示|标注|教我|"
+        r"(?:please\s+)?(?:open|double[- ]click|click|show|find|search for)\s+)(.+)",
+        words,
+        re.I,
+    )
+    if not match:
+        return False
+    target = match[1].strip().lower()
+    return target not in {"", "了", "一下", "文件夹", "它", "it", "this", "that", "again"} and not re.search(
+        r"\b(it|that|this|again|same|previous)\b", target
+    )
 
 
 @dataclass(frozen=True)
@@ -72,6 +96,11 @@ class HostedTasks:
         self.responding = True
         try:
             revision = None
+            # The UI can already show a terminal state while the final task
+            # list is draining. Never cancel that job or steal another turn.
+            await s.wait_finishing_job()
+            if not self.current(turn):
+                return {"ok": False, "error": "no_current_request"}
             if s.turn_busy():
                 if op == "start" or turn.task_id is None or turn.task_id != s.current:
                     return {"ok": False, "error": "busy"}
@@ -87,7 +116,8 @@ class HostedTasks:
                 if unconfirmed:
                     return {"ok": False, "error": "unconfirmed_input"}
             elif op != "start":
-                return {"ok": False, "error": "task_changed"}
+                if not standalone_request(turn.text) or s.sent_cmd_id in s.pending:
+                    return {"ok": False, "error": "needs_clarification"}
             if not self.current(turn):
                 return {"ok": False, "error": "task_changed"}
             s.request_pointer = None

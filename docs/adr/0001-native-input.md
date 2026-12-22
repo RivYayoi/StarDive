@@ -45,3 +45,13 @@
 - [实时会话测试](../../tests/test_seed_control.py)检查模型入口、静音、续答、防重、直接执行和接管。[坐标测试](../../tests/test_seed_view.py)验证纯桌面图像到原始捕获像素的映射。[客户端测试](../../app/Tests/FreefallClientTests/ClientTests.swift)核对单击、双击的派发坐标和次数。[音频测试](../../app/Tests/FreefallClientTests/HeadlessLiveTests.swift)覆盖合成回声和插话。
 - [输入测试](../../app/Tests/FreefallClientTests/ClientTests.swift)检查文字回退和重复写入，[鼠标测试](../../app/Tests/FreefallClientTests/BackgroundMouseTests.swift)检查按压次数、窗口绑定和中断释放，[接管测试](../../app/Tests/FreefallClientTests/PlanningTakeoverTests.swift)检查共享范围变化后的排队动作。
 - 离线测试无法证明第三方应用实际接受了输入。派发回执只说明请求已送出，实际效果另看控件回读或后续画面。
+
+## 整屏和单应用共享时的文件夹操作
+
+Mac 客户端在单屏共享或指定应用共享时声明 `ax.directory`。单应用共享先验证捕获进程的身份，缺少绑定就拒绝查询，不读取其他应用的控件。简单目录请求仅在任务有效、画面仍可用时发起。客户端在共享显示器上的标准窗口列表中查找名称匹配、提供目录 URL 和打开动作的可见行，核对真实接收点击的窗口与命中控件。只向本次任务返回不含文件名的命中位置和短期引用。命中多项、控件被遮挡、进程变化或前台目标不一致时停止，不降级为裸坐标输入。
+
+所有方式复用原有安全检查。前台执行真实双击，后台将双击发给已绑定的进程，避免多窗口共用菜单，用户明确要求快捷键时再单独核对选中项，指导只标注，预演只模拟。任务切换、共享变化或停止后，旧引用无效。已派发的动作不因核验失败而重发。
+
+新画面到达后复核原进程和窗口。优先核对文档目录。缺少文档属性时，要求新标题与目标同名，并从可见列表项的父目录核对完整路径。仅当有效窗口持续返回待确认且有派发回执与画面变化时，才允许对明确的文件夹请求做视觉复核。仍无法确认时，用中文短提示说明结果。真正的授权和安全确认保持原有交互。
+
+[目录手势与身份检查](../../app/Tests/FreefallClientTests/FolderOpenTests.swift)、[语音任务和回执](../../tests/test_hosted_tasks.py)、[画面复核](../../tests/test_completion_feedback.py)与[错误提示生命周期](../../app/Tests/FreefallAppTests/CompanionRecoveryTests.swift)覆盖这些边界。真机范围见[联测记录](../tech-backlog/ledger/2026-12-21-continuous-voice-session.md)。未对每一种第三方文件管理器和图标布局做真机验证。

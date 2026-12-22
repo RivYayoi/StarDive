@@ -1071,3 +1071,22 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
 }
+
+#[test]
+fn unsupported_directory_queries_do_not_expand_to_a_private_tree() {
+    assert!(!CAPABILITIES.contains(&"ax.directory"));
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    brain.expect(ev::AX_ELEMENTS);
+    let count = h.ax_reads.borrow().len();
+    brain.say(
+        "ax.query",
+        json!({"query_id":"q2", "directory_frame":1, "directory_names":["Folder"], "directory_gesture":"open"}),
+    );
+    c.pump(T).unwrap();
+    let reply = brain.expect("ax.result");
+    assert_eq!(reply["elements"], json!([]));
+    assert_eq!(h.ax_reads.borrow().len(), count);
+}
