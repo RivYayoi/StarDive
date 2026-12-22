@@ -345,7 +345,7 @@ pub fn run_with_output(
         // A brain on another machine receives the screen itself.
         let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
         recipients.extend(disclosure::brain_recipient(&a.brain));
-        gate.check(&recipients, &mut output)?;
+        c.during_consent(|prompt| gate.check_with_prompt(&recipients, &mut output, prompt))?;
     }
     if desktop {
         println!("SD verified");
