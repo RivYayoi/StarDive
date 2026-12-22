@@ -33,20 +33,6 @@ WAIT_POLL_S = 0.5
 WAIT_MAX_S = 120.0
 
 
-def _task_id(value: object) -> int:
-    # Validate before FastMCP turns True, 1.0 or "+1" into task 1.
-    if isinstance(value, str) and value.isascii() and value.isdecimal():
-        digits = value.lstrip("0")
-        if 0 < len(digits) <= 19:
-            value = int(digits)
-    if type(value) is not int or not 0 < value < 2**63:
-        raise ValueError("expected a positive task id returned by freefall_run_task")
-    return value
-
-
-_TaskID = Annotated[int, BeforeValidator(_task_id)]
-
-
 class LocalHTTP(FastMCP):
     def streamable_http_app(self):
         token = os.environ.get("FREEFALL_MCP_TOKEN", "")
@@ -239,6 +225,20 @@ class Bridge:
                 self.local = Session(load_config(), task_ids=self.task_ids)
             local = self.local
         return local, await local.call(op, **args)
+
+
+def _task_id(value: object) -> int:
+    # Validate before FastMCP turns True, 1.0 or "+1" into task 1.
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        digits = value.lstrip("0")
+        if 0 < len(digits) <= 19:
+            value = int(digits)
+    if type(value) is not int or not 0 < value < 2**63:
+        raise ValueError("expected a positive task id returned by freefall_run_task")
+    return value
+
+
+_TaskID = Annotated[int, BeforeValidator(_task_id)]
 
 
 def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
