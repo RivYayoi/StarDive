@@ -1,13 +1,34 @@
 <h1 align="center"><img src="assets/stardive-og.jpg" width="100%" alt="StarDive · Mandarin voice control for Mac and Windows"></h1>
 
 <p align="center"><strong>Control your Mac or Windows PC in Mandarin.</strong> Ask for a pointer, preview the steps, or let StarDive click and type.</p>
-<p align="center"><a href="README.md">中文</a> · <a href="https://www.starixs.com/downloads/stardive/en">Download</a> · <a href="MCP-CLIENTS.md">MCP clients</a> · <a href="docs/design/README.md">Design</a> · <a href="NOTICE.md">License and credits</a></p>
+<p align="center"><a href="README.md">中文</a> · <a href="https://www.starixs.com/downloads/stardive/en">Download</a> · <a href="#contribute">Contribute</a> · <a href="MCP-CLIENTS.md">MCP clients</a> · <a href="docs/design/README.md">Design</a> · <a href="NOTICE.md">License and credits</a></p>
 
 <p align="center"><img width="348" src="assets/stardive-island-en.png" alt="Agent Island on macOS listening, with a Stop button"></p>
 
 [Starixs](https://github.com/starixs/StarDive) built **StarDive** on [Freefall](https://github.com/walidboulanouar/freefall) and optimized it for Mandarin voice control on macOS and Windows. Speak or type a request to find a button, preview the steps or authorize a click or keystroke.
 
 In the official release, Raixis routes screen interpretation and planning to ByteDance’s Doubao Seed 2.2 Turbo. To keep recordings on your device, you can choose Alibaba’s Qwen3-ASR for local transcription.
+
+<a id="contribute"></a>
+
+## An invitation to developers
+
+We started by [contributing to Freefall’s Doubao integration](https://github.com/walidboulanouar/freefall/pull/396). We launched StarDive to help models developed in China understand spoken Mandarin, interpret what’s on screen and carry out everyday tasks with the user’s permission.
+
+At Starixs, we make four commitments to everyone who contributes.
+
+1. **All StarDive source code will always be public.**
+2. We’ll dedicate people and resources to maintaining, updating and improving StarDive for the long term.
+3. We’ll review every pull request, give timely feedback and merge valuable improvements.
+4. We’ll keep integrating models developed in China and make speech recognition, screen understanding and desktop actions more reliable.
+
+We’ll also share our techniques, algorithms and engineering experience with all developers and offer technical support.
+
+Got stuck during setup? Clarifying that step makes a great first pull request. You could also add an offline test for a command StarDive often mishears or integrate a model you use.
+
+**We believe good technology should serve society.** Come build StarDive with us!
+
+[Read the contributing guide](CONTRIBUTING.md) · [Pick an issue](https://github.com/starixs/StarDive/issues) · **[Open a pull request](https://github.com/starixs/StarDive/compare)**
 
 <a id="install"></a>
 

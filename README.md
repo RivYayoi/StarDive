@@ -1,13 +1,34 @@
 <h1 align="center"><img src="assets/stardive-og.jpg" width="100%" alt="StarDive · Mac 和 Windows 中文语音助手"></h1>
 
 <p align="center"><strong>用中文语音控制 Mac 和 Windows。</strong> 先让它指给你看，再决定哪一步交给它。</p>
-<p align="center"><a href="README.en.md">English</a>　·　<a href="https://www.starixs.com/downloads/stardive">下载桌面版</a>　·　<a href="DOUBAO.zh-CN.md">首次设置</a>　·　<a href="docs/design/README.md">设计规范</a>　·　<a href="MCP-CLIENTS.md">MCP 接入</a>　·　<a href="NOTICE.md">许可与致谢</a></p>
+<p align="center"><a href="README.en.md">English</a>　·　<a href="https://www.starixs.com/downloads/stardive">下载桌面版</a>　·　<a href="DOUBAO.zh-CN.md">首次设置</a>　·　<a href="#contribute">一起提 PR</a>　·　<a href="docs/design/README.md">设计规范</a>　·　<a href="MCP-CLIENTS.md">MCP 接入</a>　·　<a href="NOTICE.md">许可与致谢</a></p>
 
 <p align="center"><img width="348" src="assets/stardive-island-zh.png" alt="macOS 上的 Agent Island 正在听，可随时开口打断"></p>
 
 **StarDive** 由 [Starixs](https://github.com/starixs/StarDive) 基于 [Freefall](https://github.com/walidboulanouar/freefall) 独立开发，针对 macOS 和 Windows 上的中文语音操作做了优化。你可以用语音或文字让它指出按钮、预演步骤，也可以授权它帮你点击和输入。
 
 官方发行版通过锐识调用字节跳动的豆包 Seed 2.2 Turbo 理解你共享的画面并规划操作。想把录音留在本机，可以选用阿里通义千问 Qwen3-ASR 转写语音。
+
+<a id="contribute"></a>
+
+## 致开发者的倡议书
+
+从[为 Freefall 适配豆包](https://github.com/walidboulanouar/freefall/pull/396)到发起 StarDive，我们一直在探索怎样让国产大模型听懂中文、看懂屏幕，在用户授权下完成日常电脑操作。
+
+这是 Starixs 对每一位参与者的四项承诺。
+
+1. **Stardive项目源码永久全部公开。**
+2. 我们将长期投入人力和资源，负责项目的维护、更新与优化。
+3. 我们会认真审阅每一个 PR，及时反馈，持续合并有价值的改进。
+4. 我们将持续适配国产大模型，让语音识别、屏幕理解和操作执行更可靠。
+
+我们也会向所有开发者分享技术、算法和工程经验，并提供技术支持。
+
+安装时在哪一步卡住过？把那一步写清楚，就可以是你的第一个 PR。也欢迎你为一句容易听错的指令补一个离线测试，或接入你常用的国产大模型。
+
+**我们相信，好的技术应当服务于社会。** 欢迎一起建设 StarDive！
+
+[阅读贡献指南](CONTRIBUTING.md)　·　[挑一个想解决的问题](https://github.com/starixs/StarDive/issues)　·　**[一起提 PR](https://github.com/starixs/StarDive/compare)**
 
 <a id="install"></a>
 
