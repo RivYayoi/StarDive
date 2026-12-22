@@ -38,7 +38,6 @@ from ..commands import (
     coordinate_space,
     element_name,
     element_describe,
-    element_role,
     parse_line,
     quote,
 )
@@ -302,6 +301,13 @@ def chord_keys(keys: list[str]) -> set[str]:
     return out - {"fn", "globe"}
 
 
+def opens_by_double_click(cmd: Command) -> bool:
+    """Both spellings produce the same two left clicks on the client."""
+    return cmd.verb == "double" or (
+        cmd.verb == "click" and cmd.args.get("button") == "left" and cmd.args.get("count") == 2
+    )
+
+
 def private_drive_shortcut(cmd: Command, platform: str | None = None) -> bool:
     """True for a `press` Private Drive refuses: a system-wide shortcut, or
     on macOS a screenshot chord."""
@@ -418,6 +424,7 @@ class Brain:
         self._observing = False
         self._last_check_seq = -1
         self._folder_goal: FolderGoal | None = None
+        self._verify_only = False
         self.provider = provider
         # (reason, brain time the hold was reported) while the client holds
         # screen frames, else None (server/session.py). No turn plans on, and
@@ -1560,10 +1567,12 @@ class Brain:
             if res.error is None:
                 self._copied_this_turn |= cmd.verb == "copy" and not self.cfg.dry_run
             # A clipboard write cannot confirm an earlier click.
-            if res.error is None and cmd.verb != "copy":
-                self._observing = self._navigation and (
-                    cmd.verb == "double" or (cmd.verb == "press" and chord_keys(cmd.args["keys"]) == {"cmd", "o"})
-                )
+            navigation = self._navigation and (
+                opens_by_double_click(cmd) or (cmd.verb == "press" and chord_keys(cmd.args["keys"]) == {"cmd", "o"})
+            )
+            uncertain = navigation and res.error in ("press_unverified", "no acknowledgement")
+            if (res.error is None or uncertain) and cmd.verb != "copy":
+                self._observing = navigation
                 self._folder_goal = (
                     FolderGoal.from_table(self.task, self.table)
                     if self._observing and self.table and self.table.frame_seq >= frame.seq
@@ -1574,6 +1583,13 @@ class Brain:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
+                if uncertain:
+                    self._verify_only = True
+                    timing.extra["verify_only"] = True
+                    timing.extra["error"] = res.error
+                    self._progress(check="pending_navigation", baseline=seq0)
+                    self._finish_timing(timing)
+                    return
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -1803,6 +1819,10 @@ class Brain:
             or (self.frame_ready and frame is not None and not self.frame_ready(frame))
         )
 
+    async def _frame_hints(self, frame: Frame) -> list[str]:
+        """Optional local landmarks, valid only for this exact planner image."""
+        return []
+
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         frames = self.ring.latest(self.cfg.frames_per_turn)
@@ -1878,6 +1898,9 @@ class Brain:
                 "If the target is on another screen, ask the user to select it for input. "
                 "If more than one screen matches, ask which. Screens may have different capture times."
             )
+        landmarks = await self._frame_hints(frame)
+        if landmarks and (self.killswitch.stopped or (self.frame_ready and not self.frame_ready(frame))):
+            return 0, False
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         parts = dict(
@@ -1892,7 +1915,7 @@ class Brain:
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
             transcript=self.transcript,
             cursor_px=cursor_px,
-            hints=self.hints,
+            hints=[*self.hints, *landmarks],
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=table.lines(self.space) if table else None,
@@ -1904,15 +1927,10 @@ class Brain:
         if self._navigation and table and table.frame_seq >= frame.seq and not self._actions_run:
             goal = FolderGoal.from_table(self.task, table)
             if goal:
-                row = next(
-                    n
-                    for n, el in table.elements.items()
-                    if element_role(el) == "textfield" and el.get("value") == goal.name
-                )
+                row = goal.row_id(table)
                 shortcut = bool(re.match(r"(?:选中|选择|select\s+)", self.task.strip(), re.I))
-                context = build_context(
-                    **{**parts, "hints": [*self.hints, folder_hint(row, shortcut)]}, guide_points=points
-                )
+                hint = folder_hint(row, shortcut, table.center(row, self.space))
+                context = build_context(**{**parts, "hints": [*self.hints, hint]}, guide_points=points)
                 self._progress(hint="shortcut" if shortcut else "folder", row=row)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
@@ -1977,6 +1995,11 @@ class Brain:
                 # completion should let a queued line through.
                 if reader.done() and (reader.cancelled() or reader.exception() is not None):
                     return
+                # A single identified folder has already received its open
+                # gesture. Do not act again on the old list while it changes.
+                if self._verify_only or (self._observing and self._folder_goal and cmd.verb in MUTATING):
+                    assessment.cancel()
+                    continue
                 if cmd.verb == "wait" and self._observing and not self._stopping():
                     # Only trailing waits may be folded into _settle. A wait
                     # before another action must keep its original ordering.
@@ -1998,7 +2021,7 @@ class Brain:
                         skipped=int(
                             bool(
                                 timing.extra.get("skipped")
-                                or timing.extra.get("error")
+                                or (timing.extra.get("error") and not timing.extra.get("verify_only"))
                                 or timing.extra.get("verdict") == "deny"
                             )
                         ),
@@ -2546,7 +2569,9 @@ class Brain:
         if self._stopping() or self._frames_held_now() or self._refused_turn:
             return False
         frame = self.ring.newest()
-        if not frame or frame.seq <= self._seq_at_mutation or not self._navigation_changed():
+        if not frame or (
+            not self._verify_only and (frame.seq <= self._seq_at_mutation or not self._navigation_changed())
+        ):
             result.status = "unverified"
             result.error = (
                 "No new screen frame after the input."
@@ -2557,11 +2582,18 @@ class Brain:
             return True
         # A frame can precede the AX read, and a navigation animation can
         # produce another frame while that read is in flight.
-        deadline = self.clock.now() + 0.6
+        # Selection may be visible before navigation. Use one observation
+        # budget; a heartbeat never renews it.
+        deadline = self.clock.now() + (self.cfg.app_response_timeout_s if self._verify_only else 0.6)
         while not self._stopping() and not self._frames_held_now():
             remaining = deadline - self.clock.now()
             if remaining <= 0:
                 break
+            if self._verify_only and (frame.seq <= self._seq_at_mutation or not self._navigation_changed()):
+                frame = await self.ring.wait_for(lambda f, seq=frame.seq: f.seq > seq, remaining)
+                if frame is None:
+                    break
+                continue
             table = await self.elements.wait_for(frame.seq, frame.width, frame.height, timeout=remaining)
             latest = self.ring.newest()
             if latest is None or self._stopping() or self._frames_held_now():
@@ -2571,7 +2603,7 @@ class Brain:
             if latest.seq > frame.seq and (not table or table.frame_seq < latest.seq):
                 frame = latest
                 continue
-            if table and table.frame_seq == latest.seq and goal.matches(table):
+            if table and table.frame_seq == latest.seq and self._navigation_changed() and goal.matches(table):
                 self._progress(check="folder_transition", frame=latest.seq)
                 result.status = "done"
                 chinese = self.cfg.language.startswith("zh") or re.search(r"[一-鿿]", self.task)
@@ -2722,6 +2754,7 @@ class Brain:
 
     async def _run(self, task: str, result: RunResult) -> RunResult:
         self.task = task
+        self._verify_only = False
         self._observing = False
         self._navigation = (
             self.cfg.app_client
@@ -2885,6 +2918,14 @@ class Brain:
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                break
+            if self._verify_only:
+                # Never ask the planner to replay an input whose effect is unknown.
+                if not await self._folder_result(result):
+                    if self._stopping():
+                        result.status, result.summary = "stopped", self.killswitch.reason or "interrupted"
+                    else:
+                        result.status, result.error = "unverified", "Could not verify the requested directory."
                 break
             # A note, wait or clear may run even when the answer cannot be shown.
             showed = self._guide_reply if self._answer_refused else self._showed

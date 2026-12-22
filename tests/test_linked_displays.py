@@ -1013,7 +1013,21 @@ def test_only_reference_views_are_labelled_in_selected_order(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "change", ["rounding", "small_but_clear", "whole", "size", "missing", "write", "stop", "lost_during_compare"]
+    "change",
+    [
+        "rounding",
+        "small_but_clear",
+        "whole",
+        "size",
+        "missing",
+        "write",
+        "stop",
+        "lost_during_compare",
+        "hold_queued",
+        "stop_queued",
+        "identical_hold_queued",
+        "identical_stop_queued",
+    ],
 )
 def test_small_codec_variation_can_never_reauthorize_a_command(monkeypatch, change):
     from freefall.commands import parse_line
@@ -1044,9 +1058,10 @@ def test_small_codec_variation_can_never_reauthorize_a_command(monkeypatch, chan
         versions = sink.display_versions.copy()
         s.note_frames_held("privacy")
         s.note_frames_held(None)
-        for packet in capture(3, 7, "rounding") + capture(4, 3, change):
+        identical = change.startswith("identical_")
+        for packet in capture(3, 7, "base" if identical else "rounding") + capture(4, 3, change):
             s.media(packet)
-        assert before.jpeg != s.ring.newest().jpeg
+        assert (before.jpeg == s.ring.newest().jpeg) == identical
         if change == "missing":
             references.clear()
         if change == "stop":
@@ -1059,10 +1074,28 @@ def test_small_codec_variation_can_never_reauthorize_a_command(monkeypatch, chan
                 return True
 
             monkeypatch.setattr("freefall.server.display_stream._same_for_reading", interrupted)
+        if change in ("hold_queued", "stop_queued"):
+            # A worker may have completed before the event loop awaits it.
+            # Model that order directly, without depending on thread timing.
+            async def already_done(check, pairs):
+                loop = asyncio.get_running_loop()
+                if change == "hold_queued":
+                    loop.call_soon(s.note_frames_held, "privacy")
+                else:
+                    loop.call_soon(setattr, s, "fresh_after", s.clock.now())
+                return check(pairs)
+
+            monkeypatch.setattr(asyncio, "to_thread", already_done)
         monkeypatch.setattr(s, "request", AsyncMock(return_value={"ok": True}))
         monkeypatch.setattr(s, "label", AsyncMock())
         s.cmd_id = "c_1"
         line = 'type "test"' if change == "write" else 'say "test"'
+        if identical:
+            loop = asyncio.get_running_loop()
+            if change == "identical_hold_queued":
+                loop.call_soon(s.note_frames_held, "privacy")
+            else:
+                loop.call_soon(setattr, s, "fresh_after", s.clock.now())
         out = await sink.execute(parse_line(line), before)
         assert (out.error is None) == (change == "rounding")
         assert s.request.await_count == int(change == "rounding")
