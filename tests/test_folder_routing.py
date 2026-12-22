@@ -52,3 +52,70 @@ def test_open_route_uses_the_original_request(monkeypatch, mode, task, rows, pla
             await s.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "text,target,kind,expected",
+    [
+        ("打开蚯蚓 APP", "蚯蚓APP", "Folder", True),
+        ("打开Safari应用", "Safari", "Folder", False),
+        ("打开蚯蚓 APP", "蚯蚓APP.txt", "Folder", False),
+        ("打开Archive", "Archive", "Document", False),
+    ],
+)
+def test_truncated_list_never_proves_a_shorter_app_name(monkeypatch, text, target, kind, expected):
+    from freefall import instant
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await session()
+        try:
+            s.platform = "macos"
+            f = s.ring.push(Frame(b"list", 1280, 831, s.clock.now()))
+            source = listing(f.seq, "Home", [target])
+            source.truncated = True
+            source.elements[5]["value"] = kind
+            s.elements.put(source)
+            intent = instant.match(text, platform=s.platform, app=s.target_app)
+            assert intent and intent.kind == "open"
+            assert await s._needs_screen_open(text, intent) is expected
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "kind, header, expected", [("Folder", True, True), ("Text", True, False), ("Folder", False, False)]
+)
+def test_full_truncated_table_may_lose_the_status_bar(monkeypatch, kind, header, expected):
+    from freefall import instant
+    from freefall.elements import MAX_ELEMENTS
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await session()
+        try:
+            s.platform = "macos"
+            f = s.ring.push(Frame(b"list", 1280, 831, s.clock.now()))
+            source = listing(f.seq, "Home", ["蚯蚓APP"])
+            # Actionable controls sort before labels. The status bar at the
+            # bottom can be outside the first MAX_ELEMENTS of a real table.
+            del source.elements[3]
+            if not header:
+                source.elements[1]["role"] = source.elements[2]["role"] = "AXGroup"
+            source.truncated = True
+            source.elements[5]["value"] = kind
+            for n in range(6, MAX_ELEMENTS + 2):
+                source.elements[n] = dict(role="AXStaticText", value="Other", x=700, y=120, w=50, h=16)
+            assert len(source) == MAX_ELEMENTS
+            s.elements.put(source)
+            text = "打开蚯蚓 APP"
+            intent = instant.match(text, platform=s.platform, app=s.target_app)
+            assert await s._needs_screen_open(text, intent) is expected
+        finally:
+            await s.close()
+
+    asyncio.run(run())

@@ -61,7 +61,7 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
-from .completion import FolderGoal, folder_demo, folder_shortcut, navigation_target
+from .completion import FolderGoal, folder_demo, folder_shortcut, navigation_target, unresolved_folder
 from .prompt import NAVIGATION_CHECK, build_context, folder_hint, system_prompt
 from .stream_guard import StreamGuard
 
@@ -231,6 +231,7 @@ class BrainConfig:
     # the system, reach another app or copy the whole screen. Refused here
     # like Background's, with the rest of that turn.
     private_drive: bool = False
+    private_capture: bool = False
 
 
 # macOS chords loginwindow handles even when posted to one app's process
@@ -422,6 +423,7 @@ class Brain:
         self._trace_turn = 0
         self._demo_lines: list[str] = []
         self._planned_folder: FolderGoal | None = None
+        self._folder_issue = ""
         self._folder_request = False
         self._navigation = False
         self._observing = False
@@ -1913,8 +1915,15 @@ class Brain:
         )
         context = build_context(**parts, guide_points=points)
         self._demo_lines = []
+        self._folder_issue = ""
         if self._folder_request and table and table.frame_seq >= frame.seq and not self._actions_run:
-            goal = FolderGoal.from_table(self.task, table)
+            goal, issue = FolderGoal.resolve(self.task, table)
+            if issue and self.cfg.private_capture and unresolved_folder(self.task, table, issue):
+                # Do not turn an ambiguous folder request into unbound pixels
+                # or let a completion score substitute for a unique source row.
+                self._folder_issue = issue
+                self._progress(check="folder_unconfirmed", reason=issue)
+                return 0, True
             if goal:
                 row = goal.row_id(table)
                 shortcut = folder_shortcut(self.task)
@@ -2840,6 +2849,14 @@ class Brain:
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                break
+            if self._folder_issue:
+                result.status = "unverified"
+                result.error = (
+                    "The shared list is incomplete. Narrow the list and try again."
+                    if self._folder_issue == "table_truncated"
+                    else "More than one folder could match. Show a unique folder and try again."
+                )
                 break
             if self._navigation and self._planned_folder and not self._observing and not self._stopping():
                 # A preliminary click can select a row without entering it.
