@@ -258,7 +258,10 @@ def test_a_long_type_line_is_refused_by_the_brain_and_the_run_goes_on(monkeypatc
     brain, provider, backend, _ = make(scripts, platform="windows", early_done_threshold=None, verify_done=False)
     brain.cfg.dry_run = False
     backend.max_type_chars = 10
-    result = asyncio.run(brain.run("type the code and submit it"))
+    try:
+        result = asyncio.run(brain.run("type the code and submit it"))
+    finally:
+        brain.tasks.close()
 
     assert not brain.killswitch.stopped
     # The fake screen never changes, so the done check reports "unverified";
@@ -284,7 +287,10 @@ def _held_after_turn_one(monkeypatch, script: str, **cfg):
     )
     brain.cfg.dry_run = False
     backend.max_type_chars = 10
-    asyncio.run(brain.run("type it with shift held"))
+    try:
+        asyncio.run(brain.run("type it with shift held"))
+    finally:
+        brain.tasks.close()
     downs = [e.key for e in backend.posted if e.kind == "key_down"]
     ups = [e.key for e in backend.posted if e.kind == "key_up"]
     ctx2 = provider.calls[1]["messages"][1].content
