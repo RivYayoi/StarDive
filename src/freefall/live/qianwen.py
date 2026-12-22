@@ -102,6 +102,7 @@ class QwenOmniBackend:
         self._ws = None
         self._lock = asyncio.Lock()
         self.first_audio = asyncio.Event()
+        self._input_generation = 0
         self.frames_sent = 0
         self.reconnects = 0
         self._calls: set[str] = set()
@@ -149,7 +150,7 @@ class QwenOmniBackend:
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
         if self._ws is not None:
             raise ProviderError("Qwen Live already connected")
-        self.first_audio.clear()
+        self._reset_input()
         self._discard_turn()
         self._speaking = False
         self._retired.clear()
@@ -188,13 +189,23 @@ class QwenOmniBackend:
         if ev["type"] != kind:
             raise ProviderError(f"Qwen expected {kind}")
 
-    async def _send(self, *events: dict) -> None:
+    def _reset_input(self) -> None:
+        self._input_generation += 1
+        self.first_audio.clear()
+
+    async def _send(self, *events: dict, frame_generation: int | None = None) -> bool:
         async with self._lock:
+            if frame_generation is not None and frame_generation != self._input_generation:
+                return False
             if self._ws is None:
                 raise ProviderError("Qwen Live is not connected")
             try:
                 for event in events:
+                    generation = self._input_generation
                     await self._ws.send(json.dumps(event, ensure_ascii=False))
+                    if event["type"] == "input_audio_buffer.append" and generation == self._input_generation:
+                        self.first_audio.set()
+                return True
             except Exception as exc:
                 await self.close()
                 raise ProviderError(f"Qwen send failed ({type(exc).__name__})") from None
@@ -204,18 +215,20 @@ class QwenOmniBackend:
         if not data:
             return
         await self._send({"type": "input_audio_buffer.append", "audio": base64.b64encode(data).decode("ascii")})
-        self.first_audio.set()
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
         if not self.first_audio.is_set() or "crop" in frame.meta:
             return False
+        generation = self._input_generation
         try:
             data = await asyncio.to_thread(_jpeg, frame)
         except (ValueError, OSError, Image.DecompressionBombError):
             return False
-        if not self.first_audio.is_set():  # VAD may have committed during JPEG compression.
+        # A new audio append may already have followed a commit during
+        # compression. Recheck ownership under the shared writer lock.
+        event = {"type": "input_image_buffer.append", "image": base64.b64encode(data).decode("ascii")}
+        if not await self._send(event, frame_generation=generation):
             return False
-        await self._send({"type": "input_image_buffer.append", "image": base64.b64encode(data).decode("ascii")})
         self.frames_sent += 1
         return True
 
@@ -227,7 +240,8 @@ class QwenOmniBackend:
             self._retired.add(self._response_id)
         self._response_id = None
         self._calls.clear()
-        self._outputs.clear()
+        # A writer can still be awaiting the last output of the previous turn.
+        self._outputs = []
         self._responding = False
 
     async def _finish_calls(self) -> None:
@@ -239,9 +253,12 @@ class QwenOmniBackend:
             if not self._ws or not self._outputs or self._calls or self._speaking or self._responding:
                 return
             try:
-                while self._outputs:
-                    payload = self._outputs.pop(0)
+                outputs = self._outputs
+                while outputs:
+                    payload = outputs.pop(0)
                     await self._ws.send(json.dumps(payload, ensure_ascii=False))
+                    if outputs is not self._outputs:
+                        return  # Speech retired this turn while send() was suspended.
                 if not self._speaking and not self._responding:
                     await self._ws.send(json.dumps({"type": "response.create"}))
             except Exception as exc:
@@ -279,7 +296,7 @@ class QwenOmniBackend:
                 elif kind == "input_audio_buffer.committed":
                     # The audio and image buffers commit together. Don't put
                     # an image into the next turn before that turn has audio.
-                    self.first_audio.clear()
+                    self._reset_input()
                     self._speaking = False
                 elif kind == "response.created":
                     self._response_id = rid
@@ -324,13 +341,14 @@ class QwenOmniBackend:
                     response = ev["response"]
                     self._responding = False
                     status = response.get("status")
-                    if status in ("cancelled", "canceled"):
+                    if status in ("cancelled", "canceled", "failed", "incomplete"):
+                        # A terminal event can carry an ID even when response.created was missing.
+                        if isinstance(rid, str) and rid:
+                            self._retired.add(rid)
                         self._discard_turn()
                         yield LiveEvent("interrupted")
-                    elif status in ("failed", "incomplete"):
-                        self._discard_turn()
-                        yield LiveEvent("interrupted")
-                        yield LiveEvent("error", text="Qwen response was not completed")
+                        if status in ("failed", "incomplete"):
+                            yield LiveEvent("error", text="Qwen response was not completed")
                     else:
                         await self._finish_calls()
                     usage = response.get("usage")
@@ -372,7 +390,7 @@ class QwenOmniBackend:
 
     async def close(self) -> None:
         ws, self._ws = self._ws, None
-        self.first_audio.clear()
+        self._reset_input()
         self._discard_turn()
         if ws is not None:
             try:
