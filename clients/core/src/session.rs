@@ -326,10 +326,16 @@ impl<T: Transport> Client<T> {
         self.send(ev::LIVE_STOP, &json!({}))
     }
 
+    // A stop can arrive while the socket, capture or accessibility backend is
+    // busy. Process it through the usual release and NACK path before sharing.
+    pub(crate) fn sharing_stopped(&mut self) -> Result<bool, String> {
+        Ok(self.stopped || self.poll_user()? == Decision::KillAll)
+    }
+
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
-        if self.stopped || self.guard.tripped().is_some() {
+        if self.guard.tripped().is_some() || self.sharing_stopped()? {
             return Ok(false);
         }
         // Live layout first (#748): bounds, windows and input must agree
@@ -353,6 +359,9 @@ impl<T: Transport> Client<T> {
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
+            return Ok(false);
+        }
+        if self.sharing_stopped()? {
             return Ok(false);
         }
         self.seq += 1;
@@ -384,7 +393,11 @@ impl<T: Transport> Client<T> {
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
         }
-        if let Some(target) = self.binding() {
+        // Once the JPEG has gone out, finish its metadata before checking
+        // again. A stop here still prevents a private control read.
+        if !self.sharing_stopped()?
+            && let Some(target) = self.binding()
+        {
             self.send_table(target, seq, plan.region, size)?;
         }
         Ok(true)
@@ -392,6 +405,9 @@ impl<T: Transport> Client<T> {
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
+        if self.sharing_stopped()? {
+            return Ok(());
+        }
         if self.cfg.owner_token.is_some() && std::env::var("STARDIVE_DESKTOP_UI").as_deref() == Ok("1") {
             fn masks(nodes: &[privacy::AxNode], out: &mut Vec<[i64; 4]>) {
                 for node in nodes {
@@ -408,6 +424,9 @@ impl<T: Transport> Client<T> {
         }
         let (elements, truncated) = privacy::element_table(&tree, target, size);
         let sources: Vec<_> = elements.iter().map(|e| self.b.ax.element_source(e)).collect();
+        if self.sharing_stopped()? {
+            return Ok(());
+        }
         if let Some(last) = self.tables.back()
             && last.rows == elements
             && last.size == size
@@ -571,6 +590,7 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
+            BrainEvent::AxQuery(_) if self.sharing_stopped()? => return Ok(()),
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
@@ -584,6 +604,9 @@ impl<T: Transport> Client<T> {
                     CaptureScope::Private { name, .. } => Some(name.clone()),
                     CaptureScope::FullScreen { .. } => None,
                 };
+                if self.sharing_stopped()? {
+                    return Ok(());
+                }
                 self.send(
                     ev::AX_RESULT,
                     &AxResult {
