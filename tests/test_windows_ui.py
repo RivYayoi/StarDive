@@ -12,6 +12,23 @@ def test_unowned_sessions_cannot_use_window(monkeypatch):
     assert not ui.attach(SimpleNamespace(platform="linux", owner=True))
 
 
+def test_desktop_confirmations_default_on_and_owned_only(monkeypatch):
+    monkeypatch.setattr(ui, "_enabled", True)
+    monkeypatch.setattr(ui, "_loop", None)
+    monkeypatch.setattr(ui, "_session", None)
+    monkeypatch.delenv("STARDIVE_CONFIRM_RISKY", raising=False)
+
+    async def run():
+        owned = SimpleNamespace(platform="windows", owner=True, confirmations=True)
+        assert ui.attach(owned) and owned.confirmations
+        monkeypatch.setenv("STARDIVE_CONFIRM_RISKY", "0")
+        other = SimpleNamespace(platform="windows", owner=False, confirmations=True)
+        assert not ui.attach(other) and other.confirmations
+        assert ui.attach(owned) and not owned.confirmations
+
+    asyncio.run(run())
+
+
 def test_single_use_approval_and_stale_reply(monkeypatch):
     captured = []
     monkeypatch.setattr(ui, "send", lambda event, **data: captured.append((event, data)))
@@ -90,12 +107,55 @@ def test_transcription_uses_ark_24khz(monkeypatch):
     assert asyncio.run(ui.transcribe("doubao-seed-2-2-turbo-261215", bytes(48000))) == "ok"
 
 
+def test_transcription_uses_official_raixis_model(monkeypatch):
+    from freefall.audio.stt import ArkTranscription
+
+    monkeypatch.setenv("STARDIVE_SPEECH_LANGUAGE", "ja")
+
+    async def check(self, pcm, rate):
+        assert self.language == "ja"
+        assert self.name == "raixis:doubao-seed-2-2-turbo" and rate == 24000
+        return "ok"
+
+    monkeypatch.setattr(ArkTranscription, "transcribe", check)
+    assert asyncio.run(ui.transcribe("raixis:doubao-seed-2-2-turbo", bytes(48000))) == "ok"
+
+
 def test_transcription_supports_local_sensevoice_offline(monkeypatch):
     from freefall.audio.local_speech import LocalTranscription
 
+    monkeypatch.setenv("STARDIVE_SPEECH_LANGUAGE", "zh")
+
     async def check(self, pcm, rate):
+        assert self.language_hint == "zh"
         assert self.name == "sensevoice:small" and len(pcm) == 48000 and rate == 24000
         return "本地识别成功"
 
     monkeypatch.setattr(LocalTranscription, "transcribe", check)
     assert asyncio.run(ui.transcribe("sensevoice:small", bytes(48000))) == "本地识别成功"
+
+
+def test_windows_speech_reuses_clip_locally_once_after_cloud_failure(monkeypatch):
+    from freefall.audio import local_speech
+    from freefall.audio.stt import ArkTranscription
+    from freefall.providers.base import ProviderError
+
+    calls = []
+    clip = bytes(24000)
+
+    async def unavailable(self, pcm, rate):
+        calls.append(self.name)
+        raise ProviderError("Raixis HTTP 502", status=502)
+
+    async def fallback(self, pcm, rate):
+        calls.append(self.name)
+        assert pcm is clip and rate == 24000 and self.language_hint == "zh"
+        return "测试文字"
+
+    monkeypatch.setenv("STARDIVE_SPEECH_LANGUAGE", "zh")
+    monkeypatch.setattr(ArkTranscription, "transcribe", unavailable)
+    monkeypatch.setattr(local_speech, "downloaded", lambda exclude: "sensevoice:small")
+    monkeypatch.setattr(local_speech.LocalTranscription, "transcribe", fallback)
+    model = "raixis:doubao-seed-2-2-turbo"
+    assert asyncio.run(ui.transcribe(model, clip)) == "测试文字"
+    assert calls == [model, "sensevoice:small"]

@@ -2,7 +2,7 @@
 PY := .venv/bin/python
 CLI := $(PY) -m freefall.cli
 
-.PHONY: app app-debug app-stable app-adhoc app-signed forget-signing brain-only open brain doctor demo dmg dmg-signed dmg-check test test-python test-swift clean help
+.PHONY: app app-cn app-debug app-stable app-adhoc app-signed forget-signing brain-only open brain login doctor dmg dmg-fast dmg-cn dmg-signed dmg-signed-cn dmg-check hotfix-pack publish-oss release-cn test test-python test-swift clean help
 
 STARIXS_TEAM_ID := 2AR7MGAGB6
 STARIXS_SIGN_ID := Developer ID Application: beijing starixs technology co ltd ($(STARIXS_TEAM_ID))
@@ -10,21 +10,32 @@ STARIXS_SIGN_ID := Developer ID Application: beijing starixs technology co ltd (
 help:
 	@echo "make app         Python brain + StarDive.app in one go (scripts/install.sh), signed with a"
 	@echo "                 stable identity so rebuilds keep macOS permissions (the build says which)"
+	@echo "make app-cn      same as make app, using China PyPI mirror (mirrors.aliyun.com)"
 	@echo "make app-signed  same, signed with Starixs Developer ID Application ($(STARIXS_TEAM_ID))"
 	@echo "make app-debug   same, with a faster debug build of the app"
 	@echo "make app-adhoc   same as make app, ad-hoc signed (permissions drop on each rebuild)"
 	@echo "make forget-signing  delete the local signing identity make app created (its own keychain)"
 	@echo "make open        open app/build/StarDive.app"
-	@echo "make doctor      check permissions, keys and models, with fixes in plain words"
-	@echo "make demo        safe dry run in the terminal with the scripted demo model (no key)"
+	@echo "make doctor      check Raixis sign-in, permissions and voice setup, with fixes in plain words"
+	@echo "make login       sign in to your Raixis account in the browser"
 	@echo "make brain       run the brain on ws://127.0.0.1:8765 (the app starts one by itself)"
 	@echo "make dmg         dist/StarDive.dmg with the brain inside (scripts/build_dmg.sh)"
+	@echo "make dmg-fast    fast local ad-hoc DMG using warm cache + UDZO + check_dmg.sh"
+	@echo "make dmg-cn      same as make dmg, using China mirrors (npmmirror/Aliyun PyPI/hf-mirror, SHA-256 verified)"
 	@echo "make dmg-signed  Developer ID signed, notarized & Gatekeeper-verified DMG (scripts/build_signed_dmg.sh)"
+	@echo "make dmg-signed-cn  same as make dmg-signed, using China mirrors for build dependencies"
 	@echo "make dmg-check   mount it and prove the app runs its bundled brain (scripts/check_dmg.sh)"
+	@echo "make hotfix-pack build pure-Python brain hotfix tarball into dist-hotfix/ (no signing key required for dry pack)"
+	@echo "make publish-oss upload verified dist/ installers & signed manifest to China OSS mirror and verify public URLs"
+	@echo "make release-cn  build signed/notarized DMG via China mirrors and publish to China OSS mirror"
 	@echo "make bench-click   check first clicks on paired synthetic screens, offline (scripts/bench_click.py)"
 	@echo "make bench-speed end of speech to feedback, first action and written answer, offline (scripts/bench_speed.py)"
 	@echo "make bench-report  BENCHMARKS.md from the raw runs in benchmarks/ (scripts/bench_report.py)"
 	@echo "make bench-check   check archived trials and the published page offline"
+	@echo "make ui-check    capture one StarDive sample window and write a JSON report (macOS)"
+	@echo "make ui-log      stream StarDive panel events locally until Ctrl-C (macOS)"
+	@echo "make seed-trace  inspect the latest local Seed-Realtime timeline (read-only)"
+	@echo "make test-seed-trace  run synthetic Seed trace and interruption scenarios offline"
 	@echo "make test        Python tests and Swift tests"
 	@echo "make test-all    brain, macOS, Windows and Linux clients, protocol (clients/MONOREPO.md)"
 	@echo "make check-windows  type-check the real Windows backends from any OS (rustup target add x86_64-pc-windows-msvc)"
@@ -35,6 +46,9 @@ help:
 
 app:
 	FREEFALL_SIGNING=stable scripts/install.sh
+
+app-cn:
+	FREEFALL_CN_MIRROR=1 FREEFALL_SIGNING=stable scripts/install.sh
 
 app-debug:
 	FREEFALL_SIGNING=stable scripts/install.sh --debug
@@ -67,20 +81,37 @@ $(PY):
 brain: $(PY)
 	$(CLI) serve
 
+login: $(PY)
+	$(CLI) login
+
 doctor: $(PY)
 	$(CLI) doctor
-
-demo: $(PY)
-	$(CLI) run --provider fake:demo --decider local --text "show me a dry run"
 
 dmg:
 	scripts/build_dmg.sh
 
+dmg-fast:
+	FREEFALL_DMG_FORMAT=UDZO scripts/build_dmg.sh && scripts/check_dmg.sh
+
+dmg-cn:
+	FREEFALL_CN_MIRROR=1 scripts/build_dmg.sh
+
 dmg-signed:
 	scripts/build_signed_dmg.sh
 
+dmg-signed-cn:
+	FREEFALL_CN_MIRROR=1 scripts/build_signed_dmg.sh
+
 dmg-check:
 	scripts/check_dmg.sh
+
+hotfix-pack: $(PY)
+	$(PY) scripts/sign_update_manifest.py pack-brain --out-dir dist-hotfix
+
+publish-oss:
+	scripts/publish_oss.sh
+
+release-cn: dmg-signed-cn publish-oss
 
 test: test-python test-swift
 
@@ -121,6 +152,20 @@ test-all: test-brain test-macos test-clients
 
 test-brain: venv
 	$(PY) -m pytest -p no:cacheprovider
+
+.PHONY: ui-check ui-log
+ui-check:
+	@app/scripts/ui-shots.sh check
+
+ui-log:
+	@/usr/bin/log stream --style compact --level debug --predicate 'subsystem == "com.starixs.StarDive" AND category == "Island"'
+
+.PHONY: seed-trace test-seed-trace
+seed-trace:
+	$(PY) -m freefall.live.trace_report
+
+test-seed-trace:
+	$(PY) -m pytest -p no:cacheprovider -rx tests/test_seed_scenarios.py tests/test_seed_trace.py tests/test_trace_store.py
 
 test-protocol: venv
 	$(PY) -m pytest -p no:cacheprovider tests/test_protocol_spec.py
@@ -243,13 +288,12 @@ ci-types: tools-python venv
 # and the brain's frames match it (tests/test_protocol_spec.py).
 ci-schema: venv
 	@mkdir -p .scratch  # --basetemp's parent: a fresh checkout has no .scratch yet
+	$(PY) scripts/ci/gate.py package-data
 	$(PY) -m pytest $(PYTEST_ARGS) tests/test_protocol_spec.py
 
 ci-python: venv
 	@mkdir -p .scratch/coverage  # also --basetemp's parent (.scratch)
-	$(PY) -m coverage run -m pytest $(PYTEST_ARGS)
-	@echo "line coverage (%), floor $(COV_FAIL_UNDER):"
-	$(PY) -m coverage report --format=total --fail-under=$(COV_FAIL_UNDER)
+	$(PY) scripts/ci/run_python_tests.py --coverage --fail-under $(COV_FAIL_UNDER)
 
 # Clippy with warnings as errors (also for the Windows backends from macOS and
 # Linux), then every client test, end to end against the real brain.
@@ -274,9 +318,10 @@ ci-swift-lint:
 	@if grep -rnE '@(SwiftUI\.)?State([^A-Za-z0-9_]|$$)' app/Sources app/Tests | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then \
 		echo "bare @State found: use @ViewState instead (#386)"; exit 1; fi
 
+# UI suites share the main actor. Keep unrelated work out of timing-sensitive dispatch tests.
 ci-swift: ci-swift-lint
 	@if [ "$$(uname -s)" = Darwin ]; then \
-		swift build --package-path app && app/scripts/test.sh; \
+		swift build --package-path app && app/scripts/test.sh --no-parallel; \
 	else echo "swift: macOS only, skipped on $$(uname -s)"; fi
 
 ci-security: ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
@@ -288,11 +333,15 @@ ci-secrets: tools-gitleaks
 # Known vulnerabilities: every exact Python pin (pyproject.toml, all platforms
 # and extras), the DMG's hashed brain lock, the CI tools' lock; then RustSec
 # advisories, licenses and sources (crates.io only) with cargo-deny.
+# Temporary ignore: CVE-2026-137940 (Pillow 13.0.0 ImageMath int-div SIGFPE) has
+# no upstream PyPI fix yet; StarDive never calls PIL.ImageMath and dmg_brain.py
+# strips ImageMath/_imagingmath from the bundled wheel. Remove once Pillow fixes it.
+PIP_AUDIT_IGNORES := --ignore-vuln CVE-2026-137940
 ci-deps: tools-python tools-cargo-deny
 	$(TPY)/python scripts/ci/gate.py pins --out .scratch/ci/pins.txt
-	$(TPY)/pip-audit --strict --progress-spinner off --no-deps --disable-pip -r .scratch/ci/pins.txt
+	$(TPY)/pip-audit --strict --progress-spinner off --no-deps --disable-pip $(PIP_AUDIT_IGNORES) -r .scratch/ci/pins.txt
 	@if [ -f scripts/brain-lock.txt ]; then \
-		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/brain-lock.txt; fi
+		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip $(PIP_AUDIT_IGNORES) -r scripts/brain-lock.txt; fi
 	$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/ci/requirements-tools.txt
 	PATH="$(TOOLCHAIN_BIN):$$PATH" $(TOOLS_BIN)/cargo-deny --manifest-path $(CLIENTS) --locked check
 

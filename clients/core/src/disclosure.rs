@@ -37,6 +37,7 @@ fn company(vendor: &str) -> Option<&'static str> {
         "deepseek" => "DeepSeek",
         "bailian" | "dashscope" | "qwen" | "qwen-omni" => "Alibaba Cloud",
         "ark" => "Volcengine Ark (Doubao)",
+        "raixis" => "Raixis",
         "vercel" => "Vercel",
         "groq" => "Groq",
         "jev" | "typesafe" => "TypeSafe",
@@ -216,6 +217,7 @@ mod tests {
         SessionCreated {
             session: "s".into(),
             brain: "freefall/0.2".into(),
+            display_segments: None,
             provider: Some(provider.into()),
             decider: Some(decider.into()),
             stt: Some(stt.into()),
@@ -294,6 +296,10 @@ mod tests {
     #[test]
     fn specs_name_their_company_like_the_app() {
         assert_eq!(recipient("openai:gpt-6-luna", &none).as_deref(), Some("OpenAI"));
+        assert_eq!(
+            recipient("raixis:doubao-seed-2-2-turbo", &none).as_deref(),
+            Some("Raixis")
+        );
         assert_eq!(
             recipient("structured:openrouter:google/gemini-2.5-flash", &none).as_deref(),
             Some("OpenRouter (Google model)")
