@@ -1,68 +1,53 @@
 import Foundation
 
-/// Distinguishes open-source source builds from official Starixs release packages.
+/// Build edition metadata for `StarDive.app`.
 ///
-/// Open-source builds default to `.openSource` and keep every upstream capability
-/// (including the ChatGPT plan / Codex CLI, OpenAI provider and speech options, and
-/// local third-party CLI detection). Official release packaging stamps
-/// `StarDiveEdition = official` into the signed `StarDive.app/Contents/Info.plist`,
-/// which disables ChatGPT/OpenAI entries and third-party CLI probing while keeping
-/// the underlying source code intact for open-source contributors.
+/// User-facing StarDive builds default to `.official` (Raixis-only): users
+/// register/sign in with a Raixis account and consume Raixis credits without
+/// third-party API keys or other providers. Underlying multi-provider code is
+/// retained in the repository for internal/library tests under `.openSource`.
 public enum AppEdition: String, Equatable, Sendable {
     case openSource = "opensource"
     case official = "official"
 
-    /// Key written into `StarDive.app/Contents/Info.plist` when packaging an official build.
+    /// Legacy `Info.plist` key retained for compatibility with older bundles.
     public static let infoPlistKey = "StarDiveEdition"
 
-    /// Resolves the edition from a bundle's `Info.plist` dictionary.
-    /// Defaults to `.openSource` when absent or unrecognised.
+    /// Resolves the edition marker from a bundle's `Info.plist` dictionary.
+    /// Defaults to `.official` (Raixis-only) when absent or unrecognised.
     public static func from(infoDictionary: [String: Any]?) -> AppEdition {
         guard let raw = (infoDictionary?[infoPlistKey] as? String)
-                ?? (infoDictionary?["SeedDiveEdition"] as? String) else { return .openSource }
+                ?? (infoDictionary?["SeedDiveEdition"] as? String) else { return .official }
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "official", "starixs", "packaged": return .official
-        default: return .openSource
+        case "opensource", "open-source", "oss": return .openSource
+        default: return .official
         }
     }
 
-    /// Edition of the currently running process bundle. Source builds and tests default to `.openSource`.
+    /// Edition of the currently running process bundle.
     public static let current: AppEdition = from(infoDictionary: Bundle.main.infoDictionary)
 
-    /// Whether the ChatGPT subscription ("订阅账号" / Codex CLI) is exposed or probed.
+    /// Official (default) builds are Raixis-only and hide third-party subscriptions.
     public var supportsChatGPTPlan: Bool { self == .openSource }
 
-    /// Whether OpenAI (GPT) planner, `OPENAI_API_KEY`, OpenAI cloud TTS, and OpenAI Realtime are exposed.
+    /// Official (default) builds are Raixis-only and hide OpenAI planner/TTS/Realtime.
     public var supportsOpenAI: Bool { self == .openSource }
 
-    /// Whether onboarding scans for third-party local agent CLIs (Codex / Claude / Antigravity).
+    /// Official (default) builds are Raixis-only and do not probe local agent CLIs.
     public var supportsLocalAgentAccounts: Bool { self == .openSource }
 
-    /// Whether a provider in `BrainLaunch.providers` is enabled in this edition.
+    /// Official (default) builds expose only the Raixis provider.
     public func allows(provider: BrainLaunch.Provider) -> Bool {
-        if !supportsChatGPTPlan && (provider.vendor == "chatgpt" || provider.name == ChatGPTPlan.providerName) {
-            return false
-        }
-        if !supportsOpenAI && (provider.vendor == "openai" || provider.name == "OpenAI") {
-            return false
-        }
-        return true
+        self == .openSource || provider.vendor == "raixis"
     }
 
-    /// Whether a provider name (case-insensitive) is enabled in this edition.
+    /// Official (default) builds expose only the Raixis provider.
     public func allows(providerName: String) -> Bool {
-        let lower = providerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !supportsChatGPTPlan && (lower == ChatGPTPlan.providerName.lowercased() || lower == "chatgpt" || lower == "codex") {
-            return false
-        }
-        if !supportsOpenAI && lower == "openai" {
-            return false
-        }
-        return true
+        self == .openSource || providerName.lowercased() == RaixisAccount.providerName.lowercased()
     }
 
-    /// Fallback provider when a stored or requested provider is unavailable in this edition.
+    /// Fallback provider when a saved provider is unavailable or retired.
     public var fallbackProvider: String {
-        self == .official ? Doubao.name : ModelChoice.defaultProvider
+        self == .official ? RaixisAccount.providerName : ModelChoice.defaultProvider
     }
 }

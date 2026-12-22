@@ -21,9 +21,9 @@ from mcp.types import ImageContent, TextContent
 from starlette.responses import Response
 from pydantic import BaseModel, Field
 
-from .. import raixis_auth
-from ..config import load_config
-from ..server import Session, _task_id_start, active_control_path, socket_path
+from freefall import raixis_auth
+from freefall.config import Config, load_config
+from freefall.server import Session, _task_id_start, active_control_path, socket_path
 
 Mode = Literal["dry-run", "background", "drive", "guide"]
 QUERY_TIMEOUT_S = 10.0
@@ -31,6 +31,19 @@ QUERY_TIMEOUT_S = 10.0
 # freefall_wait_task: how often it asks the brain, and the longest one call waits.
 WAIT_POLL_S = 0.5
 WAIT_MAX_S = 120.0
+
+
+def require_raixis_login() -> None:
+    """Require a signed-in Raixis account before invoking operational MCP tools."""
+    if not raixis_auth.is_logged_in():
+        raise ValueError(
+            "请先运行 `stardive login` 注册或登录锐识账号后再通过 MCP 使用 StarDive"
+            "（模型任务消耗锐识积分，本地看屏与原子操作需登录锐识账号后可用）。"
+        )
+
+
+async def _check_raixis_login() -> None:
+    await _to_thread(require_raixis_login)
 
 
 class LocalHTTP(FastMCP):
@@ -222,33 +235,12 @@ class Bridge:
             )
         async with self._local_lock():
             if not self.local:
-                self.local = Session(load_config(), task_ids=self.task_ids)
+                cfg = load_config()
+                if isinstance(cfg, Config):
+                    cfg = raixis_auth.enforce_raixis_config(cfg)
+                self.local = Session(cfg, task_ids=self.task_ids)
             local = self.local
         return local, await local.call(op, **args)
-
-
-def _allow_anon_local() -> bool:
-    primary = os.environ.get("STARDIVE_ALLOW_ANON_LOCAL")
-    if primary is not None:
-        return primary == "1"
-    return os.environ.get("SEEDDIVE_ALLOW_ANON_LOCAL") == "1"
-
-
-def require_raixis_login() -> None:
-    """Require a local Raixis login for MCP tools unless explicitly opted out for local dev.
-
-    Local atomic tools (observe, act, point, status) do not call the cloud model and cost 0 credits.
-    """
-    if _allow_anon_local():
-        return
-    if not raixis_auth.is_logged_in():
-        raise ValueError(
-            "请先运行 `stardive login` 登录锐识账号后再通过 MCP 使用 StarDive（本地看屏与原子操作免费不扣积分）。"
-        )
-
-
-async def _check_raixis_login() -> None:
-    await _to_thread(require_raixis_login)
 
 
 def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
@@ -276,7 +268,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     async def freefall_observe():
         """Return the latest JPEG, frame sequence, mode, label, task states and the
         accessibility element table (`#N role "name" @x,y` — the ids freefall_act's
-        element commands take in modes that need them)."""
+        element commands take in modes that need them). Requires a Raixis login (`stardive login`)."""
         await _check_raixis_login()
         data = await bridge.call("observe")
         jpeg = data.pop("jpeg")
@@ -293,8 +285,13 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         decider: str | None = None,
     ) -> dict:
         """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
-        without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
+        without the app). Uses your signed-in Raixis account and consumes Raixis credits
+        (`raixis:*` only). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
         await _check_raixis_login()
+        if provider is not None and not raixis_auth.is_raixis_provider(provider):
+            raise ValueError(f"{raixis_auth.RAIXIS_ONLY_ERROR}（不支持 provider={provider!r}）")
+        if decider is not None and not raixis_auth.is_raixis_decider(decider):
+            raise ValueError(f"{raixis_auth.RAIXIS_ONLY_ERROR}（不支持 decider={decider!r}）")
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
 
     @m.tool()

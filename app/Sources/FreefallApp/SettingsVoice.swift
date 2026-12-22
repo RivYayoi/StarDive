@@ -14,6 +14,25 @@ extension SettingsView {
         return tr(Locale(identifier: "zh-Hans").localizedString(forLanguageCode: state.voiceLanguage) ?? name, name)
     }
 
+    @ViewBuilder private var jevGateway: some View {
+        PreferenceRow(RaixisAccount.testGateway ? tr("JEV · 锐识测试网关", "JEV · Raixis test gateway")
+                      : tr("JEV 判断与定位", "JEV decisions and targeting")) {
+            if state.raixisStatus == .signingIn {
+                Button(tr("取消登录", "Cancel sign-in")) { state.cancelRaixisSignIn() }
+            } else if state.usesHostedJev {
+                Text(tr("锐识网关", "Raixis gateway")).foregroundStyle(P.accent)
+                Button(tr("退出账号", "Sign out")) { state.signOutRaixis() }
+            } else if state.raixisStatus.isSignedIn {
+                Text(tr("网关尚未启用", "Gateway unavailable")).foregroundStyle(P.hold)
+                Button(tr("刷新", "Refresh")) { state.refreshRaixisAccount(showError: true) }
+            } else {
+                Button(tr("登录锐识网关", "Sign in to Raixis")) { state.signInRaixis(forJev: true) }
+            }
+        }
+        .disabled(state.live || state.listening || state.current != nil || state.raixisSigningOut)
+        if case .failed(let error) = state.raixisStatus { PreferenceHint(error, color: P.hold) }
+    }
+
     @ViewBuilder var voice: some View {
         PreferenceGroup(tr("声音输入", "Audio input"), icon: "mic") {
             PreferenceRow(tr("麦克风", "Microphone")) {
@@ -61,10 +80,10 @@ extension SettingsView {
             let clips = state.usesSeedModel
             let ark = state.usesArk
             let stream = state.selectedLiveProvider
-            PreferenceGroup(clips ? tr("豆包连续语音", "Doubao Live") : tr("连续语音", "Live voice"), icon: "waveform.and.mic") {
-                if state.usesRaixis || RaixisAccount.officialRaixisOnly {
+            PreferenceGroup(state.usesRaixis ? tr("连续语音", "Hands-free voice") : clips ? tr("豆包连续语音", "Doubao Live") : tr("连续语音", "Live voice"), icon: "waveform.and.mic") {
+                if state.usesRaixis {
                     PreferenceRow(tr("连续语音引擎", "Hands-free voice")) {
-                        StatusTag(text: tr("星图锐识 · 豆包 Seed", "Raixis · Doubao Seed"), color: P.accent, symbol: "waveform")
+                        StatusTag(text: tr("星图锐识", "Raixis"), color: P.accent, symbol: "waveform")
                     }
                     PreferenceHint(tr("唤起小岛时自动开启连续语音，停顿后按句发给星图锐识。点停止或连按两次 Esc 关麦，回复由本机朗读。",
                                       "Summoning the island starts hands-free voice and sends clips to Raixis on pause. Stop or press Esc twice to mute. Replies use the system voice."))
@@ -80,6 +99,7 @@ extension SettingsView {
                         }
                         .disabled(state.listening || state.current != nil || state.status == .connecting)
                         if state.seedRealtime {
+                            jevGateway
                             PreferenceHint(tr("在「模型与服务 → API 密钥 → 密钥归属」选择「豆包语音（Seed-Realtime）」，单独保存语音密钥。",
                                               "In Models → API keys → Key for, select Doubao Voice (Seed-Realtime) and save its separate key."))
                         }
@@ -102,9 +122,9 @@ extension SettingsView {
                 if state.voiceKeptLocal || state.voiceStaysLocal {
                     PreferenceHint(tr("当前使用本机转写，连续语音已关闭。",
                                       "Live is unavailable while transcription stays on this Mac."))
-                } else if !state.usesRaixis && !RaixisAccount.officialRaixisOnly && state.status == .connecting {
+                } else if !state.usesRaixis && state.status == .connecting {
                     PreferenceHint(tr("连接完成后可更改此项。", "Wait for the connection to finish before changing this setting."))
-                } else if !state.usesRaixis && !RaixisAccount.officialRaixisOnly && (state.live || state.wantsLive || state.listening || state.current != nil) {
+                } else if !state.usesRaixis && (state.live || state.wantsLive || state.listening || state.current != nil) {
                     PreferenceHint(tr("停止收音并结束当前任务后可更改此项。", "Stop listening and finish the current task to change this setting."))
                 }
             }
@@ -119,6 +139,10 @@ extension SettingsView {
                       "Live sessions play audio from Doubao Voice. The settings below apply to other replies.")
         }
         if state.usesDoubaoLive {
+            if state.usesRaixis {
+                return tr("连续语音由本机系统语音朗读回复。",
+                          "Hands-free voice uses On this Mac for spoken replies.")
+            }
             return tr("豆包连续语音由本机朗读，不会把回复发给 OpenAI。",
                       "Doubao Live uses On this Mac for spoken replies and never sends them to OpenAI.")
         }
