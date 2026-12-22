@@ -115,7 +115,7 @@ def test_stalled_close_cannot_hold_up_cancellation(monkeypatch, verified):
 
 
 @pytest.mark.parametrize("rotate", [False, True])
-@pytest.mark.parametrize("stage", ["reading", "consumed", "closing"])
+@pytest.mark.parametrize("stage", ["reading", "consumed", "closing", "sse-closing", "sse-consumed", "sse-tail"])
 def test_interrupted_close_retires_only_its_own_pool(monkeypatch, rotate, stage):
     async def run():
         opening, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -126,12 +126,14 @@ def test_interrupted_close_retires_only_its_own_pool(monkeypatch, rotate, stage)
         class Waiting(httpx.AsyncByteStream):
             async def __aiter__(self):
                 yield b"unused"
+                if stage == "sse-tail":
+                    await asyncio.Future()
                 if stage == "reading":
                     closing.set()
                     await release.wait()
 
             async def aclose(self):
-                if stage == "closing":
+                if stage in ("closing", "sse-closing"):
                     closing.set()
                     await release.wait()
 
@@ -155,9 +157,13 @@ def test_interrupted_close_retires_only_its_own_pool(monkeypatch, rotate, stage)
 
         async def first():
             async with client.stream("GET", url + "/old") as response:
-                if stage != "closing":
+                if stage == "sse-tail":
+                    await _http._finish_buffered_reply(response, _http._sse_lines(response), response=True)
+                elif stage in ("sse-closing", "sse-consumed"):
+                    assert [line async for line in _http._sse_lines(response)] == ["unused"]
+                elif stage != "closing":
                     await response.aread()
-                if stage == "consumed":
+                if stage in ("consumed", "sse-consumed", "sse-tail"):
                     closing.set()
                     await release.wait()
 
@@ -173,7 +179,7 @@ def test_interrupted_close_retires_only_its_own_pool(monkeypatch, rotate, stage)
                 await old
             assert not clients[-1].is_closed
             assert (await client.get(url + "/next")).status_code == 200
-            assert len(clients) == (2 if rotate or stage == "closing" else 1)
+            assert len(clients) == (2 if rotate or stage in ("closing", "sse-closing") else 1)
         finally:
             release.set()
             await asyncio.gather(old, peer, return_exceptions=True)

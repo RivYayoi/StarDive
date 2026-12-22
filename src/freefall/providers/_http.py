@@ -53,6 +53,7 @@ def _proxy_fingerprint() -> int:
 
 
 _closing: set[asyncio.Task[None]] = set()
+_READ_CANCELLED = "stardive.read_cancelled"
 
 
 def _retire(http: httpx.AsyncClient) -> None:
@@ -119,6 +120,8 @@ class _PooledClient:
                     try:
                         yield response
                     except asyncio.CancelledError as exc:
+                        if owner is self._pool and response.extensions.get(_READ_CANCELLED):
+                            self._pool = None
                         cancelled = exc
                         raise
             except asyncio.CancelledError as exc:
@@ -129,10 +132,6 @@ class _PooledClient:
                 # Never drop a replacement pool or interrupt another active request.
                 if owner is self._pool:
                     self._pool = None
-                if owner is not None and owner.users == 1:
-                    with suppress(Exception, asyncio.CancelledError):
-                        async with asyncio.timeout(0):
-                            await c.aclose()
                 if cancelled is not None:
                     raise cancelled from None
                 raise
@@ -181,6 +180,10 @@ async def _http_error_text(
     """Keep a refusal even if the server disconnects while sending the explanation."""
     try:
         body = await resp.aread()
+    except asyncio.CancelledError:
+        # At EOF HTTPX marks the response closed before it releases the transport.
+        resp.extensions[_READ_CANCELLED] = True
+        raise
     except httpx.RequestError:
         if resp.status_code not in (401, 402, 403):
             raise
@@ -253,6 +256,9 @@ async def _finish_buffered_reply(resp: httpx.Response, lines: AsyncIterator[str]
             except Exception:
                 if resp.is_closed:  # A close error, not a read past [DONE].
                     raise
+        if reading.cancelled_caught:
+            # Dropping an optional tail is not a cancellation by the caller.
+            resp.extensions.pop(_READ_CANCELLED, None)
         if not response:
             await resp.aclose()
 
@@ -291,7 +297,16 @@ async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
     pending_lf = False
     buffer: list[str] = []
 
-    async for text in resp.aiter_text():
+    chunks = resp.aiter_text()
+    while True:
+        try:
+            text = await anext(chunks, None)
+        except asyncio.CancelledError:
+            # As for error bodies, HTTPX may be releasing the connection at EOF.
+            resp.extensions[_READ_CANCELLED] = True
+            raise
+        if text is None:
+            break
         start = 0
         i = 0
         n = len(text)
