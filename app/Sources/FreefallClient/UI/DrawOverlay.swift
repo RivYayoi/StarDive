@@ -15,6 +15,11 @@ public final class DrawingStore: ObservableObject {
     var onEmpty: (() -> Void)?
     /// Elements drawings follow (`box #N`), re-read by the tracker.
     var elements: [String: AXNode] = [:]
+    // Anonymous dismissals decrement the current brain's count. Only drawings
+    // added since its last halt can have reserved a slot in that count.
+    private var anonymousKeeps: Set<String> = []
+    // Without a task the brain would save this replacement as feedback for the next planner.
+    var hasDrawingTask: () -> Bool = { false }
     /// What the brain should hear: cleared, dismissed, moved, paused.
     public var onEvent: ((DrawEvent) -> Void)?
 
@@ -27,14 +32,18 @@ public final class DrawingStore: ObservableObject {
         if paused { throw DrawError.limit("draw_paused: the user turned drawing off") }
         // Unanchored replies share the same reading position. Keep named
         // answers, anchored cards and all other ink independently editable.
-        if item.isReadingAnswer, let old = items.first(where: { $0.isReadingAnswer }) {
-            board.dismiss(id: old.id)
-            forget(old.id)
+        var released = false
+        if item.isReadingAnswer, let old = items.first(where: { $0.isReadingAnswer }),
+           let removed = board.dismiss(id: old.id) {
+            released = anonymousKeeps.contains(removed.id)
+            forget(removed.id)
         }
         let evicted = try board.add(item)
         for id in evicted { forget(id) }
+        if item.spec.keep && item.name == nil { anonymousKeeps.insert(item.id) }
         if let element { elements[item.id] = element }
         now = BuddyModel.now
+        if released && hasDrawingTask() { onEvent?(DrawEvent(kind: .dismissed, byUser: false)) }
     }
 
     /// A verifier can ask the planner for another turn. Keep the same readable
@@ -55,11 +64,16 @@ public final class DrawingStore: ObservableObject {
     }
 
     func forget(_ id: String) {
+        anonymousKeeps.remove(id)
         elements[id] = nil
         cardFrames[id] = nil
         lastMoved[id] = nil
         if hover == id { hover = nil }
         if items.isEmpty { onEmpty?() }
+    }
+
+    func endDrawingRun() {
+        anonymousKeeps.removeAll()
     }
 
     /// `erase @id`: true when there was one.
@@ -74,7 +88,15 @@ public final class DrawingStore: ObservableObject {
     @discardableResult
     public func erase(touching r: CGRect) -> Int {
         let gone = board.erase(touching: r)
+        let anonymous = gone.filter { anonymousKeeps.contains($0.id) }.count
         gone.forEach { forget($0.id) }
+        // Only explicit `keep` uses a slot in the brain's budget. Answer
+        // cards can stay on screen without occupying one of those slots.
+        let names = gone.filter { $0.spec.keep }.compactMap(\.name)
+        if !names.isEmpty { onEvent?(DrawEvent(kind: .dismissed, ids: names, byUser: false)) }
+        for _ in 0..<anonymous {
+            onEvent?(DrawEvent(kind: .dismissed, byUser: false))
+        }
         return gone.count
     }
 
@@ -82,6 +104,7 @@ public final class DrawingStore: ObservableObject {
     public func clear(byUser: Bool) {
         let names = board.items.compactMap(\.name)
         guard board.clear() > 0 else { return }
+        anonymousKeeps.removeAll()
         elements.removeAll()
         cardFrames.removeAll()
         lastMoved.removeAll()

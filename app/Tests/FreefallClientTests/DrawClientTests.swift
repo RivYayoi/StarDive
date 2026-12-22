@@ -280,6 +280,48 @@ import Testing
         #expect(!OwnWindows.snapshot().takingClicks.contains(rect))
     }
 
+    @Test func regionEraseReportsOnlyExplicitlyKeptDrawingsThatItRemoved() throws {
+        let store = DrawingStore()
+        var events: [DrawEvent] = []
+        store.onEvent = { events.append($0) }
+        let region = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let inside = DrawPlacement(rect: CGRect(x: 10, y: 10, width: 20, height: 20))
+        let outside = DrawPlacement(rect: CGRect(x: 200, y: 200, width: 20, height: 20))
+        try store.add(DrawItem(spec: DrawSpec(shape: .box, id: "named", keep: true), place: inside, start: 0))
+        for _ in 0..<2 {
+            try store.add(DrawItem(spec: DrawSpec(shape: .box, keep: true), place: inside, start: 0))
+        }
+        try store.add(DrawItem(spec: DrawSpec(shape: .box), place: inside, start: 0))
+        try store.add(DrawItem(spec: DrawSpec(shape: .answer, text: "Answer"), place: inside, start: 0))
+        try store.add(DrawItem(spec: DrawSpec(shape: .box, id: "outside", keep: true), place: outside, start: 0))
+
+        #expect(store.erase(touching: region) == 5)
+        #expect(store.items.compactMap(\.name) == ["outside"])
+        #expect(events == [
+            DrawEvent(kind: .dismissed, ids: ["named"], byUser: false),
+            DrawEvent(kind: .dismissed, byUser: false),
+            DrawEvent(kind: .dismissed, byUser: false),
+        ])
+        #expect(store.erase(touching: region) == 0)
+        #expect(events.count == 3)
+    }
+
+    @Test func regionEraseDoesNotReleaseAnotherRunsAnonymousKeep() async throws {
+        let (s, done, events) = session()
+        let store = try #require(s.overlay?.drawing.store)
+        try await run(s, done, ["box 20 20 20 20 keep"])
+        s.halt(nack: nil)  // The Listening label at the end of the first run.
+        try await run(s, done, ["box 200 20 20 20 keep", "erase 10 10 50 50"])
+        #expect(done.value.count == 3 && done.value.allSatisfy { $0.1.ok })
+        #expect(store.items.count == 1)
+        #expect(events.value.isEmpty)
+
+        try await run(s, done, ["erase 190 10 50 50"])
+        #expect(done.value.count == 4 && done.value.allSatisfy { $0.1.ok })
+        #expect(store.items.isEmpty)
+        #expect(events.value == [DrawEvent(kind: .dismissed, byUser: false)])
+    }
+
     @Test func answerCardMarkdownHasNoLiveLinks() {
         let a = AnswerCard.attributed("**Open** [the docs](https://evil.example/x) or <https://evil.example/y>")
         #expect(!a.runs.contains { $0.link != nil })
@@ -295,6 +337,33 @@ import Testing
         let text = "Sends to the whole team."
         let body = DrawMetrics.textSize(text, font: DrawMetrics.cardFont, width: DrawMetrics.cardWidth - 36).height
         #expect(DrawMetrics.cardSize(text, icon: nil).height == body + 22 + DrawMetrics.cardHeader)
+    }
+
+    @Test func replacingAReadingCardReleasesOnlyThisRunsExplicitKeep() throws {
+        let store = DrawingStore()
+        var active = true
+        store.hasDrawingTask = { active }
+        let place = DrawPlacement(rect: CGRect(x: 120, y: 80, width: 0, height: 0))
+        var events: [DrawEvent] = []
+        store.onEvent = { events.append($0) }
+        func show(_ text: String, keep: Bool = false) throws {
+            let spec = DrawSpec(shape: .answer, text: text, keep: keep)
+            try store.add(DrawItem(spec: spec, place: place, start: 1))
+        }
+        try show("Earlier", keep: true)
+        store.endDrawingRun()
+        try show("Current", keep: true)
+        #expect(events.isEmpty)
+        try show("Replacement", keep: true)
+        #expect(events == [DrawEvent(kind: .dismissed, byUser: false)])
+        try show("Ordinary")
+        try show("Another")
+        #expect(events == Array(repeating: DrawEvent(kind: .dismissed, byUser: false), count: 2))
+        #expect(store.items.map { $0.spec.text } == ["Another"])
+        active = false
+        try show("Unbound", keep: true)
+        try show("Spoken")
+        #expect(events.count == 2)
     }
 
     @Test func movedIsSentOncePerDrawingAfterItSettles() throws {
