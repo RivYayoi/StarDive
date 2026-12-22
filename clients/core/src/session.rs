@@ -603,9 +603,15 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::AxQuery(_) if self.sharing_stopped()? => return Ok(()),
             BrainEvent::AxQuery(q) => {
+                // A directory query cannot be satisfied by a general AX tree.
+                let directory = q.directory_frame.is_some()
+                    || q.directory_names.is_some()
+                    || q.directory_token.is_some()
+                    || q.directory_gesture.is_some();
                 if let Some(id) = &q.open_cmd_id {
                     // Never fall through to a control-tree read on a missing or stale receipt.
                     let state = if self.last_open_id.as_ref() == Some(id)
+                        && !directory
                         && !self.stopped
                         && self.cfg.platform.as_deref() == Some("windows")
                         && self.cfg.owner_token.is_some()
@@ -623,6 +629,8 @@ impl<T: Transport> Client<T> {
                         &AxResult {
                             query_id: q.query_id.clone(),
                             open_state: Some(state.into()),
+                            directory_status: None,
+                            directory_token: None,
                             app: None,
                             elements: vec![],
                             windows: vec![],
@@ -631,7 +639,11 @@ impl<T: Transport> Client<T> {
                     );
                 }
                 let binding = self.binding();
-                let mapping = self.frames.back().map(|(_, m)| *m);
+                let mapping = if directory {
+                    None
+                } else {
+                    self.frames.back().map(|(_, m)| *m)
+                };
                 let frame = mapping.map(|m| m.frame);
                 let inspection = if let Some(m) = mapping
                     && (binding.is_some()
@@ -655,6 +667,8 @@ impl<T: Transport> Client<T> {
                 self.send(
                     ev::AX_RESULT,
                     &AxResult {
+                        directory_status: None,
+                        directory_token: None,
                         open_state: None,
                         query_id: q.query_id.clone(),
                         app,

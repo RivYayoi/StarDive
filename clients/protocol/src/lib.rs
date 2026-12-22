@@ -358,6 +358,10 @@ pub struct AxElements {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct AxResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_state: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<[i64; 4]>,
@@ -483,6 +487,14 @@ pub struct ErrorEvent {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct AxQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_frame: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_names: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_gesture: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_cmd_id: Option<String>,
     pub query_id: String,
