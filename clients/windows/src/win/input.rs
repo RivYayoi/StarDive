@@ -23,16 +23,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
-use super::{monitor, probe};
+use super::{landing, monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::winlist;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetPhysicalCursorPos, WindowFromPhysicalPoint};
 
 /// Holds what the agent holds down in drive mode, so the modifier guard
 /// skips it and `release_all` lets go of it.
 #[derive(Default)]
 pub struct WinInput {
     held: Held,
+    landing: landing::Probe,
+    // Full-screen background typing stays bound to the last successful click.
+    clicked: Option<(TargetBinding, isize)>,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
 }
@@ -83,9 +90,66 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
-fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+pub(super) fn in_scope(h: HWND) -> bool {
+    scoped(h, None)
+}
+
+// For clicks check the actual pixel. MonitorFromWindow only identifies the
+// largest intersection, which can be on the other side of a monitor seam.
+fn scoped(h: HWND, point: Option<POINT>) -> bool {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindowVisible};
+    // SAFETY: read-only window queries. A destroyed window fails closed.
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    if root.0.is_null() || !unsafe { IsWindowVisible(h) }.as_bool() {
+        return false;
+    }
+    let pid = probe::pid_of(root);
+    if pid == std::process::id()
+        || probe::image_path(pid).is_none_or(|path| path.to_ascii_lowercase().ends_with("\\stardivedesktop.exe"))
+    {
+        return false;
+    }
+    let Ok(spec) = std::env::var("STARDIVE_DISPLAY") else {
+        return true;
+    };
+    // SAFETY: monitor lookup does not access the target's memory.
+    let actual = unsafe {
+        match point {
+            Some(p) => windows::Win32::Graphics::Gdi::MonitorFromPoint(p, MONITOR_DEFAULTTONULL),
+            None => MonitorFromWindow(root, MONITOR_DEFAULTTONULL),
+        }
+    };
+    !actual.0.is_null() && spec.split(',').next().and_then(|s| s.parse::<isize>().ok()) == Some(actual.0 as isize)
+}
+
+// Keep the sender in physical pixels all the way to PostMessageW. Windows
+// virtualizes mouse messages for legacy receivers. Pre-scaling the point
+// as well moves it twice on a scaled display.
+fn message_point(h: HWND, mut point: POINT, client: bool) -> Result<isize, String> {
+    // SAFETY: hit-tested HWND and writable stack storage.
+    if client && !unsafe { ScreenToClient(h, &mut point) }.as_bool() {
+        return Err("off_target_window".into());
+    }
+    background::checked_point(point.x, point.y)
+}
+
+fn background(events: &[PlannedEvent], target: TargetBinding, clicked: Option<isize>) -> Result<&'static str, String> {
+    // An optional, restrictive allow-list for local fixture runs. It cannot
+    // authorize input, change a binding or relax the normal ownership checks.
+    if let Some(allowed) = std::env::var_os("STARDIVE_BACKGROUND_LIMIT") {
+        let id = format!("{}:{}", target.pid, target.start_time);
+        if !allowed.to_string_lossy().split(',').any(|item| item == id) {
+            return Err("off_target_window".into());
+        }
+    }
     let msgs = background::messages(events)?;
-    let mut focus: Option<HWND> = None;
+    let mut focus = clicked.map(probe::hwnd);
+    if let Some(h) = focus
+        && (!owned_by(h, target) || !in_scope(h))
+    {
+        return Err("off_target_window".into());
+    }
     for m in msgs {
         match m {
             Msg::Mouse { msg, x, y, wparam } => {
@@ -95,15 +159,10 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                 };
                 // SAFETY: plain queries; the result is checked before use.
                 let h = unsafe { WindowFromPoint(screen) };
-                if !owned_by(h, target) {
+                if !owned_by(h, target) || clicked.is_some_and(|id| h.0 as isize != id) {
                     return Err("off_target_window".into());
                 }
-                let mut client = screen;
-                // SAFETY: valid window and out pointer.
-                unsafe {
-                    let _ = ScreenToClient(h, &mut client);
-                }
-                post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
+                post(h, msg, wparam, message_point(h, screen, true)?)?;
             }
             Msg::Wheel { msg, x, y, delta } => {
                 let screen = POINT {
@@ -112,14 +171,14 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                 };
                 // SAFETY: as above.
                 let h = unsafe { WindowFromPoint(screen) };
-                if !owned_by(h, target) {
+                if !owned_by(h, target) || clicked.is_some_and(|id| h.0 as isize != id || !in_scope(h)) {
                     return Err("off_target_window".into());
                 }
                 post(
                     h,
                     msg,
                     ((delta as u16) as usize) << 16,
-                    background::point_lparam(screen.x, screen.y),
+                    message_point(h, screen, false)?,
                 )?;
             }
             Msg::Key { msg, vk } => {
@@ -127,6 +186,9 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                     Some(h) => h,
                     None => *focus.insert(focus_window(target)?),
                 };
+                if !owned_by(h, target) || (clicked.is_some() && !in_scope(h)) {
+                    return Err("off_target_window".into());
+                }
                 // SAFETY: a pure mapping call.
                 let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
                 let extended = keys::EXTENDED_VKS.contains(&vk);
@@ -137,6 +199,9 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                     Some(h) => h,
                     None => *focus.insert(focus_window(target)?),
                 };
+                if !owned_by(h, target) || (clicked.is_some() && !in_scope(h)) {
+                    return Err("off_target_window".into());
+                }
                 post(h, background::WM_CHAR, unit as usize, 1)?;
             }
             Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
@@ -183,7 +248,25 @@ fn send(records: &[Record]) -> usize {
         return records.len();
     }
     // SAFETY: a slice of fully initialized INPUT records.
-    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
+    let accepted = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize };
+    for r in records
+        .iter()
+        .filter(|r| !matches!(r, Record::Sleep { .. }))
+        .take(accepted)
+    {
+        if let Record::Mouse { flags, .. } = r {
+            if flags & (0x02 | 0x08 | 0x20) != 0 {
+                freefall_client_core::timing::mark("button_down_posted");
+            }
+            if flags & (0x04 | 0x10 | 0x40) != 0 {
+                freefall_client_core::timing::mark("button_up_posted");
+            }
+        }
+    }
+    if accepted < inputs.len() {
+        freefall_client_core::timing::mark("sendinput_partial");
+    }
+    accepted
 }
 
 /// The virtual screen and the foreground thread's keyboard layout.
@@ -209,6 +292,237 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
     }
 }
 
+type Pixel = (i32, i32);
+
+// Interior samples only. The original tagged batch still owns the exact
+// endpoint, button transitions and double-click timing.
+fn glide_budget(from: Pixel, to: Pixel) -> Duration {
+    let distance = (to.0 as f64 - from.0 as f64).hypot(to.1 as f64 - from.1 as f64);
+    Duration::from_millis((2.5 * distance.sqrt()).round().clamp(24.0, 96.0) as u64)
+}
+
+// Interior samples only. The original plan owns the exact endpoint.
+fn glide_path(from: Pixel, to: Pixel) -> Vec<Pixel> {
+    let dx = to.0 as f64 - from.0 as f64;
+    let dy = to.1 as f64 - from.1 as f64;
+    let distance = dx.hypot(dy);
+    if distance < 8.0 {
+        return vec![];
+    }
+    let count = (13.0 + distance.sqrt() * 0.52).min(32.0).round() as usize;
+    let mut points = Vec::with_capacity(count);
+    for i in 1..count {
+        let t = i as f64 / count as f64;
+        let s = t * t * (3.0 - 2.0 * t);
+        let p = (from.0 + (dx * s).round() as i32, from.1 + (dy * s).round() as i32);
+        if p != from && p != to && points.last() != Some(&p) {
+            points.push(p);
+        }
+    }
+    points
+}
+
+fn play_glide(
+    path: &[Pixel],
+    mut allowed: impl FnMut(Pixel) -> bool,
+    mut post: impl FnMut(Pixel) -> Result<(), String>,
+) -> Result<(), String> {
+    // Do not introduce hover events in unrelated windows. An obstructed
+    // path before the first sample leaves the normal direct route intact.
+    if !path.iter().copied().all(&mut allowed) {
+        return Ok(());
+    }
+    for &p in path {
+        if !allowed(p) {
+            return Err("off_target_window".into());
+        }
+        post(p)?;
+    }
+    Ok(())
+}
+
+struct Physical(DPI_AWARENESS_CONTEXT);
+impl Physical {
+    fn enter() -> Result<Self, String> {
+        // SAFETY: the previous context is restored on every return path.
+        let old = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if old.0.is_null() {
+            return Err("input: dpi".into());
+        }
+        Ok(Self(old))
+    }
+}
+impl Drop for Physical {
+    fn drop(&mut self) {
+        // SAFETY: a non-null previous context on the same input thread.
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(self.0);
+        }
+    }
+}
+
+fn physical_cursor() -> Result<POINT, String> {
+    let mut point = POINT::default();
+    // SAFETY: writable local buffer.
+    unsafe { GetPhysicalCursorPos(&mut point) }.map_err(err("physical cursor"))?;
+    Ok(point)
+}
+
+fn hit_at(point: POINT, target: Option<TargetBinding>) -> Result<HWND, String> {
+    // SAFETY: the hit handle is queried, never retained as authority.
+    let h = unsafe { WindowFromPhysicalPoint(point) };
+    if h.0.is_null() || !target.map_or_else(|| scoped(h, Some(point)), |t| owned_by(h, t)) {
+        return Err("off_target_window: hit".into());
+    }
+    Ok(h)
+}
+
+// A successful SendInput enqueues the move. The low-level mouse hook may
+// still be processing it when the first cursor read returns. Poll only: no
+// second move, no pixel tolerance and no retry of a button transition.
+fn await_landing(mut sample: impl FnMut() -> Result<bool, String>) -> Result<bool, String> {
+    let start = std::time::Instant::now();
+    let mut delayed = false;
+    loop {
+        if sample()? {
+            return Ok(delayed);
+        }
+        if start.elapsed() >= Duration::from_millis(48) {
+            return Err("off_target_window: landing".into());
+        }
+        delayed = true;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+// Split at each down, including the second half of double click. Return the
+// precise accepted prefix so keys::drive can release even a partial drag.
+fn guarded_send(
+    records: &[Record],
+    mut post: impl FnMut(&[Record]) -> usize,
+    mut check: impl FnMut() -> Result<(), String>,
+    reason: &mut Option<String>,
+) -> usize {
+    let mut start = 0;
+    for (i, r) in records.iter().enumerate() {
+        const BUTTON_DOWN: u32 = 0x02 | 0x08 | 0x20; // left, right, middle
+        if !matches!(r, Record::Mouse { flags, .. } if flags & BUTTON_DOWN != 0) {
+            continue;
+        }
+        if i > start {
+            let sent = post(&records[start..i]);
+            if sent != i - start {
+                return start + sent;
+            }
+        }
+        if let Err(e) = check() {
+            freefall_client_core::timing::mark("landing_refused");
+            *reason = Some(e);
+            return i;
+        }
+        freefall_client_core::timing::mark("landing_ok");
+        start = i;
+    }
+    start + post(&records[start..])
+}
+
+fn glide(events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<(), String> {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
+    let [PlannedEvent::MouseMove { x, y }, rest @ ..] = events else {
+        return Ok(());
+    };
+    if !rest
+        .chunks(2)
+        .all(|pair| matches!(pair, [PlannedEvent::MouseDown { .. }, PlannedEvent::MouseUp { .. }]))
+        || std::env::var("STARDIVE_GLIDE").as_deref() != Ok("1")
+    {
+        return Ok(());
+    }
+    let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
+    let mut start = POINT::default();
+    // SAFETY: read-only OS queries, with a stack buffer for GetCursorPos.
+    let front = unsafe {
+        GetCursorPos(&mut start).map_err(err("cursor"))?;
+        GetForegroundWindow()
+    };
+    let from = (start.x, start.y);
+    let to = (x.floor() as i32, y.floor() as i32);
+    let path = glide_path(from, to);
+    if path.is_empty() {
+        return Ok(());
+    }
+    let screen = screen_and_layout().0;
+    let dest = POINT { x: to.0, y: to.1 };
+    // SAFETY: window/monitor handles are used solely for immediate comparisons.
+    let (hit, display) = unsafe {
+        (
+            WindowFromPhysicalPoint(dest),
+            MonitorFromPoint(dest, MONITOR_DEFAULTTONULL),
+        )
+    };
+    if hit.0.is_null() || display.0.is_null() || !target.map_or_else(|| scoped(hit, Some(dest)), |t| owned_by(hit, t)) {
+        return Err("off_target_window".into());
+    }
+    let belongs = |h| target.map_or_else(|| probe::pid_of(h) == probe::pid_of(hit), |t| owned_by(h, t));
+    let allowed = |(x, y): Pixel| {
+        let p = POINT { x, y };
+        // SAFETY: read-only hit testing. Only glide within the foreground root.
+        unsafe {
+            let h = WindowFromPhysicalPoint(p);
+            MonitorFromPoint(p, MONITOR_DEFAULTTONULL) == display
+                && !front.0.is_null()
+                && GetAncestor(h, GA_ROOT) == front
+                && GetAncestor(hit, GA_ROOT) == front
+                && belongs(h)
+        }
+    };
+    let guard = || {
+        // SAFETY: no writes, abort if user takes over or the target changes.
+        if monitor::motion_epoch() != Some(epoch)
+            || screen_and_layout().0 != screen
+            || unsafe {
+                GetForegroundWindow() != front
+                    || WindowFromPhysicalPoint(dest) != hit
+                    || MonitorFromPoint(dest, MONITOR_DEFAULTTONULL) != display
+            }
+            || [1, 2, 4, 5, 6].iter().any(|&vk| unsafe { GetAsyncKeyState(vk) } < 0)
+        {
+            return Err("input: interrupted".to_string());
+        }
+        keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &[])
+    };
+    if allowed(from) {
+        freefall_client_core::timing::mark("glide_start");
+        let begin = std::time::Instant::now();
+        let budget = glide_budget(from, to);
+        let mut n = 0;
+        play_glide(&path, allowed, |(x, y)| {
+            guard()?;
+            let event = PlannedEvent::MouseMove {
+                x: x as f64 + 0.5,
+                y: y as f64 + 0.5,
+            };
+            let records = keys::records(&[event], screen)?;
+            if send(&records) != 1 {
+                return Err("input: move failed".into());
+            }
+            n += 1;
+            let due = budget * n / path.len() as u32;
+            if let Some(left) = due.checked_sub(begin.elapsed()) {
+                std::thread::sleep(left);
+            }
+            Ok(())
+        })?;
+        freefall_client_core::timing::mark("glide_end");
+    }
+    guard()?;
+    if !target.map_or_else(|| scoped(hit, Some(dest)), |t| owned_by(hit, t)) {
+        return Err("off_target_window".into());
+    }
+    Ok(())
+}
+
 impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
         // SAFETY: GetAsyncKeyState only reads key state.
@@ -216,33 +530,67 @@ impl WinInput {
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
             &keys::held_vks(&self.held),
         )?;
-        if let Some(target) = target {
+        let _physical = Physical::enter()?;
+        let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
+        let cursor = physical_cursor()?;
+        let mut at = cursor;
+        let mut down = None;
+        for e in events {
+            match e {
+                PlannedEvent::MouseMove { x, y } => {
+                    at = POINT {
+                        x: x.floor() as i32,
+                        y: y.floor() as i32,
+                    }
+                }
+                PlannedEvent::MouseDown { .. } if down.is_none() => down = Some((at, hit_at(at, target)?)),
+                _ => {}
+            }
+        }
+        if target.is_some() || std::env::var_os("STARDIVE_DISPLAY").is_some() {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.
-            let mut cursor = POINT::default();
-            // SAFETY: plain reads; results are checked before use.
-            let (cursor, front) = unsafe {
-                let _ = GetCursorPos(&mut cursor);
-                (cursor, GetForegroundWindow())
-            };
+            // SAFETY: plain foreground query.
+            let front = unsafe { GetForegroundWindow() };
             let on_target = |x: f64, y: f64| {
-                // SAFETY: a plain query; the window is checked against the target.
-                owned_by(
-                    unsafe {
-                        WindowFromPoint(POINT {
-                            x: x.floor() as i32,
-                            y: y.floor() as i32,
-                        })
+                hit_at(
+                    POINT {
+                        x: x.floor() as i32,
+                        y: y.floor() as i32,
                     },
                     target,
                 )
+                .is_ok()
             };
             keys::require_on_target(
                 events,
                 (cursor.x as f64, cursor.y as f64),
                 &on_target,
-                owned_by(front, target),
+                target.map_or_else(|| in_scope(front), |t| owned_by(front, t)),
             )?;
+        }
+        #[cfg(test)]
+        if let (Some((_, h)), Ok(pid)) = (down, std::env::var("STARDIVE_TEST_PID")) {
+            assert_eq!(probe::pid_of(h).to_string(), pid);
+        }
+        let inspect = down.filter(|_| {
+            target.is_none()
+                && std::env::var_os("STARDIVE_DISPLAY").is_some()
+                && matches!(
+                    events,
+                    [
+                        PlannedEvent::MouseMove { .. },
+                        PlannedEvent::MouseDown { .. },
+                        PlannedEvent::MouseUp { .. }
+                    ]
+                )
+        });
+        let control = inspect.and_then(|(p, h)| self.landing.at(p, probe::pid_of(h)));
+        if control == Some(landing::State::Disabled) {
+            return Err("element_disabled".into());
+        }
+        if self.held.is_empty() {
+            glide(events, target)?;
         }
         let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_batch(front_layout);
@@ -255,14 +603,32 @@ impl WinInput {
             |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
         // SAFETY: a plain read.
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
-        let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
+        let on_target =
+            |w: isize| target.map_or_else(|| in_scope(HWND(w as *mut _)), |t| owned_by(HWND(w as *mut _), t));
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
+        let mut refused = None;
+        let delayed = std::cell::Cell::new(false);
+        let check = || {
+            let (point, expected) = down.ok_or("input: no point")?;
+            let waited = await_landing(|| {
+                if monitor::motion_epoch() != Some(epoch) || screen_and_layout().0 != screen {
+                    return Err("input: interrupted".into());
+                }
+                if hit_at(point, target)? != expected {
+                    return Err("off_target_window: changed".into());
+                }
+                let actual = physical_cursor()?;
+                Ok((actual.x, actual.y) == (point.x, point.y))
+            })?;
+            delayed.set(delayed.get() || waited);
+            Ok(())
+        };
         let driven = keys::drive(
             events,
             screen,
             &layout_fn(layout),
             &mut self.held,
-            &mut send,
+            &mut |batch| guarded_send(batch, send, check, &mut refused),
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             &mut |ms, held| {
                 std::thread::sleep(Duration::from_millis(ms));
@@ -270,12 +636,42 @@ impl WinInput {
             },
         );
         self.held_layout.after_batch(&self.held, layout);
+        if let Some(reason) = refused {
+            return Err(reason);
+        }
         driven?;
+        if delayed.get() && std::env::var("STARDIVE_RESULT").as_deref() == Ok("1") {
+            println!("SD landing settled");
+        }
+        if let Some((point, h)) = inspect {
+            // A focus readback is evidence about focus only. The new frame is
+            // still required to verify any effect. Keep observed.via unchanged.
+            let signal = if control.is_some() && hit_at(point, target) == Ok(h) {
+                if self.landing.at(point, probe::pid_of(h)) == Some(landing::State::Focused) {
+                    "uia_focus"
+                } else {
+                    "uia_hit"
+                }
+            } else {
+                "visual_hit"
+            };
+            if std::env::var("STARDIVE_RESULT").as_deref() == Ok("1") {
+                println!("SD landing {signal}");
+            }
+        }
         Ok("hid-events")
     }
 }
 
 impl Input for WinInput {
+    fn open_app(&mut self, name: &str) -> Result<(), String> {
+        super::launch::activate(name)
+    }
+
+    fn screen_background(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "win32"
     }
@@ -287,7 +683,38 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         match mode {
-            Mode::Background => background(events, target.ok_or("no_target_app")?),
+            Mode::Background if target.is_some() => background(events, target.unwrap(), None),
+            Mode::Background => {
+                if std::env::var_os("STARDIVE_DISPLAY").is_none() {
+                    return Err("no_target_app".into());
+                }
+                let previous = self.clicked.take();
+                let msgs = background::messages(events)?;
+                let first = msgs.iter().find(|m| !matches!(m, Msg::Sleep { .. }));
+                let (binding, id) = match first {
+                    Some(Msg::Mouse { x, y, .. } | Msg::Wheel { x, y, .. }) => {
+                        // SAFETY: hit test only. background rechecks scope and owner before posting.
+                        let h = unsafe {
+                            WindowFromPoint(POINT {
+                                x: x.floor() as i32,
+                                y: y.floor() as i32,
+                            })
+                        };
+                        if !in_scope(h) {
+                            return Err("off_target_window".into());
+                        }
+                        let pid = probe::pid_of(h);
+                        let start_time = probe::start_time(pid).ok_or("off_target_window")?;
+                        (TargetBinding { pid, start_time }, h.0 as isize)
+                    }
+                    _ => previous.ok_or("off_target_window")?,
+                };
+                let result = background(events, binding, Some(id))?;
+                if !matches!(first, Some(Msg::Wheel { .. })) {
+                    self.clicked = Some((binding, id));
+                }
+                Ok(result)
+            }
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
@@ -323,5 +750,204 @@ impl WinInput {
             return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
         }
         Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+
+    #[test]
+    fn delayed_move_may_settle_but_a_takeover_or_wrong_pixel_never_passes() {
+        assert_eq!(await_landing(|| Ok(true)), Ok(false));
+        let mut checks = 0;
+        assert_eq!(
+            await_landing(|| {
+                checks += 1;
+                Ok(checks == 2)
+            }),
+            Ok(true)
+        );
+        assert_eq!(checks, 2);
+        assert_eq!(await_landing(|| Err("interrupted".into())), Err("interrupted".into()));
+        assert_eq!(await_landing(|| Ok(false)), Err("off_target_window: landing".into()));
+    }
+
+    #[test]
+    fn each_press_is_checked_after_the_move_and_before_any_down() {
+        use std::cell::Cell;
+        let mouse = |flags| Record::Mouse {
+            dx: 0,
+            dy: 0,
+            data: 0,
+            flags,
+        };
+        let records = [mouse(1), mouse(2), mouse(4), mouse(2), mouse(4)];
+        for (fail, expected) in [(1, 1), (2, 3), (3, 5)] {
+            let posted = Cell::new(0);
+            let mut calls = 0;
+            let mut refusal = None;
+            let sent = guarded_send(
+                &records,
+                |batch| {
+                    posted.set(posted.get() + batch.len());
+                    batch.len()
+                },
+                || {
+                    calls += 1;
+                    assert_eq!(posted.get(), 2 * calls - 1);
+                    if calls == fail {
+                        Err("off_target_window: landing".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                &mut refusal,
+            );
+            assert_eq!((sent, posted.get()), (expected, expected));
+            assert_eq!(refusal.is_some(), fail <= 2);
+        }
+        assert_eq!(guarded_send(&records, |_| 1, || Ok(()), &mut None), 2);
+        assert_eq!(
+            guarded_send(&records[4..], |r| r.len(), || panic!("release"), &mut None),
+            1
+        );
+        assert_eq!(guarded_send(&records, |_| 0, || panic!("failed move"), &mut None), 0);
+    }
+
+    #[test]
+    #[ignore = "interactive, requires the opt-in foreground FocusLab test fixture"]
+    fn physical_fixture() {
+        use freefall_client_core::lines::Button;
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let _com = super::super::init().unwrap();
+        let pid = std::env::var("STARDIVE_TEST_PID").unwrap().parse::<u32>().unwrap();
+        let _monitor = monitor::Monitor::start().unwrap();
+        // SAFETY: read only handles and rectangle, never choose another window.
+        let front = unsafe { GetForegroundWindow() };
+        let window = if let Ok(id) = std::env::var("STARDIVE_TEST_BEHIND") {
+            assert_eq!(probe::class_name(front), "FocusLab");
+            assert_ne!(probe::pid_of(front), pid);
+            HWND(id.parse::<isize>().unwrap() as *mut _)
+        } else {
+            front
+        };
+        assert_eq!(probe::pid_of(window), pid);
+        assert_eq!(probe::class_name(window), "FocusLab");
+        assert!(probe::image_path(pid).unwrap().ends_with(r"\FocusLab.exe"));
+        let mut r = Default::default();
+        // SAFETY: valid local rect.
+        unsafe { GetWindowRect(window, &mut r) }.unwrap();
+        let point = POINT {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        };
+        let h = hit_at(point, None).unwrap();
+        if std::env::var_os("STARDIVE_TEST_OCCLUDED").is_some() {
+            assert_eq!(probe::pid_of(h), probe::pid_of(front));
+            assert_ne!(probe::pid_of(h), pid);
+            let binding = TargetBinding {
+                pid,
+                start_time: probe::start_time(pid).unwrap(),
+            };
+            assert_eq!(hit_at(point, Some(binding)), Err("off_target_window: hit".into()));
+            return;
+        }
+        assert_eq!(probe::pid_of(h), pid);
+        let mut input = WinInput::default();
+        let state = input.landing.at(point, pid);
+        println!("fixture probe {state:?}");
+        if std::env::var_os("STARDIVE_TEST_CANVAS").is_some() {
+            assert_eq!(state, None);
+        }
+        let pressed = [
+            PlannedEvent::MouseMove {
+                x: point.x as f64 + 0.5,
+                y: point.y as f64 + 0.5,
+            },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        let binding = TargetBinding {
+            pid,
+            start_time: probe::start_time(pid).unwrap(),
+        };
+        assert_eq!(hit_at(point, Some(binding)).unwrap(), h);
+        assert!(hit_at(point, Some(TargetBinding { pid, start_time: 0 })).is_err());
+        let result = input.drive(&pressed, None);
+        if std::env::var_os("STARDIVE_TEST_DISABLED").is_some() {
+            assert_eq!(result, Err("element_disabled".into()));
+        } else {
+            assert_eq!(result, Ok("hid-events"));
+            let actual = physical_cursor().unwrap();
+            assert_eq!((actual.x, actual.y), (point.x, point.y));
+        }
+    }
+
+    #[test]
+    fn short_and_long_glides_have_one_total_deadline() {
+        let from = (0, 0);
+        for (x, ms) in [(16, 24), (400, 50), (1600, 96), (4000, 96)] {
+            let path = glide_path(from, (x, 0));
+            let total = glide_budget(from, (x, 0));
+            assert_eq!(total, Duration::from_millis(ms));
+            assert!(total < Duration::from_millis(16 * path.len() as u64));
+            assert!(path.last().is_some_and(|p| p.0 < x));
+        }
+        assert_eq!(glide_budget((-1600, 0), from), glide_budget(from, (1600, 0)));
+    }
+
+    #[test]
+    fn glide_eases_without_overshoot_or_extra_clicks() {
+        assert!(glide_path((0, 0), (4, 2)).is_empty());
+        let path = glide_path((-1800, -90), (-100, 890));
+        assert!((20..32).contains(&path.len()));
+        assert!(path.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1));
+        assert!(path[0].0 > -1800 && path.last().unwrap().0 < -100);
+        let mid = path.len() / 2;
+        assert!(path[1].0 - path[0].0 < path[mid].0 - path[mid - 1].0);
+        let mut seen = vec![];
+        play_glide(
+            &path,
+            |_| true,
+            |p| {
+                seen.push(p);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, path);
+    }
+
+    #[test]
+    fn glide_never_crosses_obstruction_or_continues_after_interruption() {
+        let path = [(1, 1), (2, 2), (3, 3)];
+        let mut seen = vec![];
+        play_glide(
+            &path,
+            |p| p.0 != 2,
+            |p| {
+                seen.push(p);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(seen.is_empty());
+        let mut checks = 0;
+        let result = play_glide(
+            &path,
+            |_| {
+                checks += 1;
+                checks < 5
+            },
+            |p| {
+                seen.push(p);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(seen, [(1, 1)]);
+        let result = play_glide(&path, |_| true, |_| Err("input: interrupted".to_string()));
+        assert!(result.is_err());
     }
 }
