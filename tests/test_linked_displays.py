@@ -946,7 +946,7 @@ def test_normalized_coordinates_belong_to_current_input_even_with_history_refere
     assert coordinate_frame(views) is current
     assert coordinate_frame([picture(480, 320), zoom]) is zoom
     part = {"functionCall": {"name": "click", "args": {"x": 500, "y": 250}}}
-    event = {"candidates": [{"content": {"parts": [part]}}]}
+    event = {"candidates": [{"content": {"parts": [part]}, "finishReason": "STOP"}]}
 
     async def run():
         provider = GeminiComputerUseProvider(api_key="offline")

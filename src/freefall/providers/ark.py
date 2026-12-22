@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable, Sequence
 from hashlib import sha256
 import os
-from typing import Any
+from typing import Any, TypedDict
 
 import httpx
 
@@ -15,6 +15,10 @@ from ..config import Config
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 from .openai_responses import inputs
+
+
+class _JournalArgs(TypedDict, total=False):
+    journal_request: tuple[str, int]
 
 
 class _TextPart:
@@ -150,7 +154,7 @@ class ArkProvider:
         )
         route = "asr" if transcript or audio_input else "assessment" if buffered is not None else "model"
         request = request_number()
-        trace = {"journal_request": (route, request)} if os.environ.get("STARDIVE_JOURNAL") == "1" else {}
+        trace: _JournalArgs = {"journal_request": (route, request)} if os.environ.get("STARDIVE_JOURNAL") == "1" else {}
         events = (sse or sse_json)(
             f"{self.base_url}/responses",
             headers=headers,

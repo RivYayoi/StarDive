@@ -83,6 +83,7 @@ def events(wire: str, scenario: str) -> list[dict]:
         else:
             parts = [{"text": x} for x in pieces]
         result = [{"candidates": [{"content": {"parts": [part]}}]} for part in parts]
+        result.append({"candidates": [{"finishReason": "STOP"}]})
         if usage:
             result.append({"usageMetadata": {"promptTokenCount": 17, "candidatesTokenCount": 5}})
         return result

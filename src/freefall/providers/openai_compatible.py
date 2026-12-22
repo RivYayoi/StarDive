@@ -112,6 +112,7 @@ class OpenAICompatibleProvider:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
         desktop_deepseek = self.vendor == "deepseek" and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
+        truncated = False
         self.timing = StreamTiming()
         received = False
         async for ev in sse_json(
@@ -119,6 +120,7 @@ class OpenAICompatibleProvider:
             headers=self.headers(),
             payload=self.payload(messages, images, max_tokens),
             timing=self.timing,
+            finish="finish_reason",
             base_url=self.base_url,
             model_spec=self.name,
             map_http_error=_deepseek_error if desktop_deepseek else None,
@@ -142,12 +144,13 @@ class OpenAICompatibleProvider:
                 if text:
                     self.timing.mark_token()
                     yield text
-                if choice.get("finish_reason") == "length":
-                    self.timing.truncated = True
+                if choice.get("finish_reason") in ("length", "max_tokens"):
+                    truncated = True
             usage = ev.get("usage")
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+        self.timing.truncated = truncated
         self.timing.mark_done()
 
 

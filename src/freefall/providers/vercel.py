@@ -96,6 +96,7 @@ class VercelProvider(OpenAICompatibleProvider):
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError("no base URL for vercel")
+        truncated = False
         self.timing = StreamTiming()
         calls: dict[int, dict[str, str]] = {}  # index -> {"name", "arguments"}
         received = False
@@ -104,6 +105,7 @@ class VercelProvider(OpenAICompatibleProvider):
             headers=self.headers(),
             payload=self.request(messages, images, tools, max_tokens),
             timing=self.timing,
+            finish="finish_reason",
             base_url=self.base_url,
             model_spec=self.name,
         ):
@@ -125,12 +127,15 @@ class VercelProvider(OpenAICompatibleProvider):
                     fn = tc.get("function") or {}
                     slot["name"] += fn.get("name") or ""
                     slot["arguments"] += fn.get("arguments") or ""
-                if choice.get("finish_reason") == "length":
-                    self.timing.truncated = True
+                if choice.get("finish_reason") in ("length", "max_tokens"):
+                    truncated = True
             usage = ev.get("usage")
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+        self.timing.truncated = truncated
+        if calls and truncated:
+            raise ProviderError("incomplete Vercel tool calls at the token limit")
         for _, call in sorted(calls.items()):
             if call["name"]:
                 self.timing.mark_token()

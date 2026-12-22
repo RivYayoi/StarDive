@@ -3154,6 +3154,10 @@ class Brain:
             try:
                 n, stopped = await turn_task
             except Exception as exc:
+                if self.killswitch.stopped and self._model_failed and isinstance(exc, ProviderError):
+                    # A stop can close the stream before its final marker arrives.
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    break
                 unreadable = self._model_failed and unreadable_reply(exc)
                 # Both failures spend the same turn's single retry.
                 may_retry = not (reread or blip_retried or self._turn_commands or self.killswitch.stopped)
