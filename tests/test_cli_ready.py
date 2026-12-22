@@ -35,11 +35,20 @@ def start(monkeypatch, capsys):
         @asynccontextmanager
         async def control():
             calls.append("enter")
-            asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
             try:
                 yield
             finally:
                 calls.append("exit")
+
+        serving = server._serving_control
+
+        @asynccontextmanager
+        async def stop_after_publication(hub, listener, port):
+            # Entering the listener now precedes asynchronous publication.
+            # A successful startup must reach on_ready before being cancelled.
+            async with serving(hub, listener, port):
+                asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+                yield
 
         async def start_control(handler, path):
             calls.append(("control", path))
@@ -59,6 +68,7 @@ def start(monkeypatch, capsys):
             calls.append("cancel")
 
         monkeypatch.setattr(server, "listen", listen)
+        monkeypatch.setattr(server, "_serving_control", stop_after_publication)
         monkeypatch.setattr(server, "_start_windows_control", start_control)
         monkeypatch.setattr(asyncio, "start_unix_server", start_control, raising=False)
         monkeypatch.setattr(server, "_write_active_control", publish)
@@ -105,4 +115,5 @@ def test_failed_startup_never_announces_readiness(start, failure):
     if failure == "empty":
         assert not calls
     elif failure == "publish":
-        assert calls[-3:] == ["cancel", "exit", ("remove", 48137)]
+        # An unsuccessful publisher owns no metadata to retire.
+        assert calls == [("control", 48137), "enter", ("publish", 48137), "cancel", "exit"]
