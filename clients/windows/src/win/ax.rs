@@ -18,16 +18,16 @@ use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
-    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_WindowIsModalPropertyId,
 };
-use windows::core::BSTR;
+use windows::core::{BSTR, Interface};
 
 use super::{monitor, probe};
 use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
@@ -67,7 +67,7 @@ unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
 }
 
 pub struct WinAx {
-    /// Background mode (#747): focus-stealing UIA actions are refused.
+    /// Background mode (#747) also refuses explicit focus actions in plan_act.
     background: bool,
     uia: IUIAutomation,
     cache: IUIAutomationCacheRequest,
@@ -80,8 +80,21 @@ impl WinAx {
     pub fn new(background: bool) -> Result<WinAx, String> {
         // SAFETY: COM is initialized (MTA) by win::init.
         unsafe {
-            let uia: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation"))?;
+            // UIA normally focuses the element before actions such as SetValue and Invoke.
+            // Adapted from @claudeYang-codex in https://github.com/walidboulanouar/freefall/pull/2584.
+            let (class, name) = if background {
+                (&CUIAutomation8, "CUIAutomation8")
+            } else {
+                (&CUIAutomation, "CUIAutomation")
+            };
+            let uia: IUIAutomation = CoCreateInstance(class, None, CLSCTX_INPROC_SERVER).map_err(err(name))?;
+            if background {
+                let options = uia.cast::<IUIAutomation2>().map_err(err("IUIAutomation2"))?;
+                options.SetAutoSetFocus(false).map_err(err("disable UIA auto-focus"))?;
+                if options.AutoSetFocus().map_err(err("read UIA auto-focus"))?.as_bool() {
+                    return Err("uia: automatic focus is still enabled in background mode".into());
+                }
+            }
             let cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
@@ -333,7 +346,8 @@ fn wait_for_field(mut read: impl FnMut() -> Result<bool, &'static str>) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::wait_for_field;
+    use super::{IUIAutomation2, Interface, WinAx, wait_for_field};
+
     #[test]
     fn read_until_ready_without_reposting() {
         let mut reads = 0;
@@ -345,5 +359,15 @@ mod tests {
         assert_eq!(reads, 2);
         assert_eq!(wait_for_field(|| Err("stopped")).unwrap_err(), "stopped");
         assert_eq!(wait_for_field(|| Ok(false)).unwrap_err(), "focus_unverified");
+    }
+
+    #[test]
+    fn background_disables_automatic_focus_before_pattern_actions() {
+        let _apartment = crate::win::initialize_com().unwrap();
+        let ax = WinAx::new(true).unwrap();
+        let client = ax.uia.cast::<IUIAutomation2>().unwrap();
+        // SAFETY: the COM apartment outlives both interfaces. No elements are queried.
+        let automatic = unsafe { client.AutoSetFocus() }.unwrap();
+        assert!(!automatic.as_bool());
     }
 }
