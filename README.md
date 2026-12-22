@@ -1,34 +1,26 @@
-<h1 align="center"><img src="assets/stardive-og.jpg" width="100%" alt="StarDive · 豆包桌面助手"></h1>
+<h1 align="center"><img src="assets/stardive-og.jpg" width="100%" alt="StarDive · Mac 和 Windows 中文语音助手"></h1>
 
-<p align="center">用中文语音操作 Mac。先让它指给你看，再决定哪一步交给它。</p>
-<p align="center"><a href="README.en.md">English</a>　·　<a href="DOUBAO.zh-CN.md">首次设置</a>　·　<a href="docs/design/README.md">设计规范</a>　·　<a href="MCP-CLIENTS.md">MCP 接入</a>　·　<a href="NOTICE.md">许可与致谢</a></p>
+<p align="center"><strong>用中文语音控制 Mac 和 Windows。</strong> 先让它指给你看，再决定哪一步交给它。</p>
+<p align="center"><a href="README.en.md">English</a>　·　<a href="https://www.starixs.com/downloads/stardive">下载桌面版</a>　·　<a href="DOUBAO.zh-CN.md">首次设置</a>　·　<a href="docs/design/README.md">设计规范</a>　·　<a href="MCP-CLIENTS.md">MCP 接入</a>　·　<a href="NOTICE.md">许可与致谢</a></p>
 
-<p align="center"><img width="348" src="assets/stardive-island-zh.png" alt="Agent Island 正在听，可随时开口打断"></p>
+<p align="center"><img width="348" src="assets/stardive-island-zh.png" alt="macOS 上的 Agent Island 正在听，可随时开口打断"></p>
 
-**StarDive 0.0.14** 由 [Starixs](https://github.com/starixs/StarDive) 维护。macOS 客户端支持中文按住说话、连续语音、屏幕指引和经授权的桌面操作；Windows 与 Linux 提供桌面与命令行客户端。桌面端安装包、CLI 和 MCP 均统一通过**星图锐识账号**登录，按积分计费，无需自行配置第三方 API 密钥。
+**StarDive** 由 [Starixs](https://github.com/starixs/StarDive) 基于 [Freefall](https://github.com/walidboulanouar/freefall) 独立开发，针对 macOS 和 Windows 上的中文语音操作做了优化。你可以用语音或文字让它指出按钮、预演步骤，也可以授权它帮你点击和输入。
 
-在「指导」模式下，等 Agent Island 显示「正在听」，试着说 **「搜索框在哪儿？指给我看。」** StarDive 会在共享画面上标出位置。它回答时，你可以直接插话，追问「那筛选按钮呢？」
-
-**点「停止」或连按两次 Esc 可以随时紧急停止。**
+StarDive 用字节跳动的豆包 Seed 2.2 Turbo 理解你共享的画面并规划操作。想把录音留在本机，可以选用阿里通义千问 Qwen3-ASR 转写语音。
 
 <a id="install"></a>
 
-## 在 Mac 上试用
+## 下载与首次使用
 
-推荐 Apple 芯片、macOS 14 及以上、Xcode 或命令行工具、Python 3.12 或 3.13。以下命令从当前 `main` 构建，生成 `app/build/StarDive.app`。旧发行包和网站录像使用早期界面。
+| 平台 | 下载 | 锐识账号登录 |
+|---|---|---|
+| macOS 14 及以上，Apple 芯片 | [下载 Mac 版（DMG）](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) | [登录星图锐识账号](DOUBAO.zh-CN.md)，按积分计费。按需允许屏幕录制、辅助功能和麦克风。 |
+| Windows 10 / 11 x64 | [Windows 桌面版（EXE）](https://www.starixs.com/downloads/stardive) | [主分支桌面版](clients/windows-app/README.md)支持锐识账号。下载前请核对版本，旧版 0.0.6 不支持账号登录。 |
 
-```sh
-git clone https://github.com/starixs/StarDive.git
-cd StarDive
-make app-adhoc
-make open
-```
+初次试用时，只共享一个不含敏感信息的应用。选「指导」，问 **「搜索框在哪儿？指给我看。」** 看清标注后，切到「预演」，说「在搜索框输入苹果并搜索」。这两种模式都不会点击或输入，但仍可能把共享画面发给模型。
 
-- **登录锐识账号**　在首次设置中点击「登录 / 注册锐识账号」，按浏览器提示完成注册并登录即可使用（按锐识积分计费，无需配置任何第三方 API 密钥）。需要长期重建时可参考[本机签名说明](DOUBAO.zh-CN.md#签名与升级)。
-- **限定范围**　用 `open -g app/build/FixtureApp.app` 打开测试窗口，选择「仅一个应用」并指定 FixtureApp。确认接收方和内容后再继续。全屏共享可能包括所有可见窗口。
-- **开始说话**　锐识账号默认开启连续语音，按 Shift + Command + 空格唤出 Agent Island 即可。看到「正在听」后直接说，停顿后自动处理，回复时可以插话；也可在「设置 → 语音」改用本机离线转写模型（SenseVoice / Qwen3-ASR / 本机 Whisper 服务）。单句提问仍可按住 Control + 空格，松开提交。快捷键冲突时可在设置的「快捷键」页更改。
-
-本项目原名 SeedDive。从旧版 SeedDive、0.5.x 或 `base` 升级时，应用名称、钥匙串服务和存储目录均已更换（`com.starixs.StarDive`）。请重新授权并配置密钥。新版不会自动复制旧密钥、同意记录或历史。先退出占用同一端口的旧版服务。
+**点「停止」或连按两次 Esc 可停止任务并关麦。** 已执行的操作不会自动撤销。Windows 管理员窗口可能拦截快捷键，此时请点浮窗上的「停止」。[了解数据去向](SECURITY.md)
 
 ## 选一种工作方式
 
@@ -39,7 +31,32 @@ make open
 | 后台 | 「在搜索框输入苹果，然后搜索。」 | 通过目标应用的控件实际执行，取决于其辅助功能支持。 |
 | 前台 | 「只点击一次搜索。」 | 需要单独允许前台控制并选中该模式，使用真实键盘和鼠标。 |
 
-连续语音开启时，StarDive 会在停顿后把录音片段发给星图锐识识别，确认是请求后再取当前画面和控件文字规划；如需语音完全留在本机，可在「设置 → 语音」切换本机离线转写模型或本机 Whisper 服务。直接说话可以打断，单独说「停一下」可取消当前任务。**要关麦，请点「停止」或连按两次 Esc。** 已经执行的操作不会自动撤销。语音识别无法核验说话人，请留意周围人声和外放。[了解数据去向](SECURITY.md)
+## 在 Windows 上试用
+
+1. **登录锐识账号**　[从主分支构建桌面版](clients/windows-app/README.md)，确保已安装 WebView2。在「模型与语音 → 模型与服务」点「登录 / 注册锐识账号」，按浏览器提示完成授权。和 Mac 一样按锐识积分计费，无需第三方 API 密钥。
+2. **选择共享应用**　在「隐私与安全」中选一个可见的应用，确认共享范围和接收方，先用「指导」或「预演」。
+3. **开始说话**　点小岛麦克风录音，再点一次结束，核对转写后按回车。连续语音支持指导、预演和前台模式，后台任务请用单次录音或文字。
+
+如果看到「模型与密钥」，请核对是否安装了[旧版 0.0.6](windows-ui/README.md)。[命令行版（MSI）](clients/windows/README.md)只提供终端入口，不含语音浮窗。
+
+## 在 Mac 上试用
+
+推荐 Apple 芯片、macOS 14 及以上、Xcode 或命令行工具、Python 3.12 或 3.13。以下命令从当前 `main` 构建，生成 `app/build/StarDive.app`。网站上的早期录像使用旧版界面。
+
+```sh
+git clone https://github.com/starixs/StarDive.git
+cd StarDive
+make app-adhoc
+make open
+```
+
+- **登录锐识账号**　在首次设置中点击「登录 / 注册锐识账号」，按浏览器提示完成登录，无需第三方 API 密钥。需要长期重建时可参考[本机签名说明](DOUBAO.zh-CN.md#签名与升级)。
+- **限定范围**　用 `open -g app/build/FixtureApp.app` 打开测试窗口，选择「仅一个应用」并指定 FixtureApp。确认接收方和内容后再继续。全屏共享可能包括所有可见窗口。
+- **开始说话**　按 Shift + Command + 空格唤出 Agent Island，看到「正在听」后直接说，回复时可以插话。单句提问仍可按住 Control + 空格，松开提交。快捷键冲突时可在设置的「快捷键」页更改。
+
+本项目原名 SeedDive。从旧版 SeedDive、0.5.x 或 `base` 升级时，应用名称、钥匙串服务和存储目录均已更换（`com.starixs.StarDive`）。请重新授权并登录。新版不会自动复制旧密钥、同意记录或历史。先退出占用同一端口的旧版服务。
+
+连续语音开启时，StarDive 会在停顿后把录音片段发给星图锐识识别，确认是请求后再取当前画面和控件文字规划。如需将录音留在本机，可在「设置 → 语音」切换到 SenseVoice、Qwen3-ASR 或本机 Whisper 服务。直接说话可以打断，单独说「停一下」可取消当前任务。取消任务后麦克风可能仍在收音。语音识别无法核验说话人，请留意周围人声和外放。
 
 任务记录可按标题、结果或应用搜索，支持复制结果、查看步骤和核对已批准的操作。旧记录缺失的应用或审批不会补写。下次保存历史时，旧步骤中的键入原文会替换为操作类别。
 
@@ -63,7 +80,7 @@ make open
 | 某个页面的深色外观 | `app/scripts/ui-shots.sh check privacy dark`。可选 `island`、`popover`、`settings`、`privacy`、`history` 和 `light`、`dark`。 |
 | 浮窗何时出现或消失 | 先在另一个终端运行 `make ui-log`，复现后按 Ctrl+C。只看浮窗创建和切换状态的 macOS 调试事件，不包含对话正文。 |
 | 界面布局或文案 | `app/scripts/render-stardive.sh` 从模拟数据渲染中英文界面，无需录屏权限。 |
-| 实时语音执行到了哪一步 | `make seed-trace` 在本机查看最近一次语音记录，`make test-seed-trace` 跑[离线场景](DOUBAO.zh-CN.md#复盘实时语音操作)。 |
+| 查看 Seed-Realtime 诊断记录 | `make seed-trace` 读取本机最近一次 Seed-Realtime 记录，按句语音不生成此记录，`make test-seed-trace` 跑[离线场景](DOUBAO.zh-CN.md#复盘实时语音操作)。 |
 
 交接给同事或 AI 时，附上预期与实际差异、命令打印的 `.scratch/ui-check-*/report.json` 和同目录的模拟截图。报告里的 `rerun` 可以复跑，`dirty` 为真时还要提供对应代码改动。失败先查 `failure_stage`。如果卡在 `capture`，检查终端的录屏权限和窗口共享属性，脚本不会退回全屏截图。布局要看图确认，模拟窗口不验证真实模型或键鼠操作。
 
@@ -72,10 +89,11 @@ make open
 | 平台 | 入口 | 支持范围 |
 |---|---|---|
 | macOS | `StarDive.app`、`stardive-client` | 菜单栏、浮窗、语音、设置、历史、屏幕标注和四种操作模式 |
-| Windows x64 | `stardive-windows.exe`、开始菜单 StarDive | 命令行预览、模拟客户端、指定应用的后台操作及 MSI 工程 |
+| Windows x64 桌面版 | [主分支桌面版](clients/windows-app/README.md)、[旧版 0.0.6](windows-ui/README.md) | 语音浮窗、文字指令、屏幕标注、指导、预演、后台和前台操作 |
+| Windows x64 命令行版 | [`stardive-windows.exe`（MSI）](clients/windows/README.md) | 默认预演，支持指导、指定应用的后台操作和模拟桌面 |
 | Linux x86_64 | `stardive-linux`、AppImage | 命令行预览、X11、Wayland、AT-SPI。功能受桌面环境和授权限制 |
 
-[Windows 安装与开发](clients/windows/README.md)　·　[Linux 与共用参数](clients/README.md)　·　[模型配置与试用步骤](DOUBAO.zh-CN.md)
+[Linux 与共用参数](clients/README.md)　·　[Mac 设置与试用步骤](DOUBAO.zh-CN.md)
 
 <a id="use-it-from-other-agents-mcp"></a>
 

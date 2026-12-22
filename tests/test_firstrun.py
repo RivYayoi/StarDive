@@ -97,6 +97,35 @@ def test_doctor_flags_local_server_override_in_raixis_only_mode(monkeypatch):
     assert len(fixes) == 1 and "no longer supported" in fixes[0]
 
 
+@pytest.mark.parametrize("local_voice", [False, True])
+def test_serve_skips_inapplicable_fallback_login_checks(monkeypatch, local_voice):
+    from unittest.mock import Mock
+
+    from freefall import raixis_auth
+
+    signed_in = Mock(return_value=True)
+    monkeypatch.setattr(raixis_auth, "is_logged_in", signed_in)
+    cfg = Config(stt="sensevoice:small", named=frozenset({"stt"})) if local_voice else Config()
+    before = cfg.decider, cfg.stt, cfg.provider
+    assert serve_notes(cfg) == [f"model {cfg.provider} uses saved Raixis session"]
+    assert (cfg.decider, cfg.stt, cfg.provider) == before
+    # Each hosted role still checks readiness. No lookup just to fall back to itself.
+    assert signed_in.call_count == (2 if local_voice else 3)
+
+
+def test_serve_checks_each_hosted_role_again_if_login_changes(monkeypatch):
+    from freefall import raixis_auth
+
+    states = iter([True, False, True])  # checker, speech, planner
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: next(states))
+    cfg = Config()
+    checker = cfg.decider
+    notes = serve_notes(cfg)
+    assert cfg.decider == checker and cfg.stt == "off"
+    assert any("push to talk is off" in note for note in notes)
+    assert f"model {cfg.provider} uses saved Raixis session" in notes
+
+
 def test_serve_falls_back_to_local_decider(monkeypatch):
     _clear_keys(monkeypatch)
     cfg = Config(provider="fake:demo", decider="openai:gpt-6-luna")

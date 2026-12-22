@@ -63,10 +63,28 @@ public struct Envelope: Codable, Equatable, Sendable {
         "evt_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(20).lowercased()
     }
 
-    public func encoded() throws -> String {
+    private static func encoder() -> JSONEncoder {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return String(decoding: try enc.encode(self), as: UTF8.self)
+        return enc
+    }
+
+    public func encoded() throws -> String {
+        String(decoding: try Self.encoder().encode(self), as: UTF8.self)
+    }
+
+    // Full tables can contain 150 controls. Encode them directly in the v1
+    // envelope without decoding each row into JSONValue on the main queue.
+    package static func encodedElements(_ elements: AXElements, session: String?, ts: Double) throws -> String {
+        struct TableEvent: Encodable {
+            let type = EventType.axElements
+            let id = Envelope.newID()
+            let session: String?
+            let ts: Double
+            let data: AXElements
+        }
+        let event = TableEvent(session: session, ts: ts, data: elements)
+        return String(decoding: try encoder().encode(event), as: UTF8.self)
     }
 
     public static func decode(_ text: String) throws -> Envelope {
@@ -524,6 +542,7 @@ public struct GuidePoints: Codable, Equatable, Sendable {
 public struct SessionCreated: Codable, Equatable, Sendable {
     public var display_segments: Bool? = nil
     public var discard_audio: Bool? = nil
+    public var speech_fallback_id: Bool? = nil
     public var guide_points: Bool? = nil
     public var routines: Bool? = nil
     public var session: String
@@ -551,6 +570,8 @@ public enum AgentLabel: String, Codable, CaseIterable, Sendable {
 public struct LabelUpdated: Codable, Equatable, Sendable {
     public var label: String
     public var detail: String?
+    /// A malformed optional acknowledgement must not prevent handling a pause.
+    public var nack_id: JSONValue?
     public init(label: String, detail: String? = nil) {
         self.label = label
         self.detail = detail
@@ -769,11 +790,13 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
     /// Push to talk only: the brain could not transcribe the recording, so the
     /// app may transcribe its own copy on device (docs/PROTOCOL.md).
     public var speech_fallback: Bool?
+    public var audio_end_id: String?
 
-    public init(code: String, message: String, speech_fallback: Bool? = nil) {
+    public init(code: String, message: String, speech_fallback: Bool? = nil, audio_end_id: String? = nil) {
         self.code = code
         self.message = message
         self.speech_fallback = speech_fallback
+        self.audio_end_id = audio_end_id
     }
 }
 

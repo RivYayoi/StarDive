@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Literal
 from urllib.request import getproxies
@@ -53,6 +53,7 @@ def _proxy_fingerprint() -> int:
 
 
 _closing: set[asyncio.Task[None]] = set()
+_READ_CANCELLED = "stardive.read_cancelled"
 
 
 def _retire(http: httpx.AsyncClient) -> None:
@@ -119,6 +120,8 @@ class _PooledClient:
                     try:
                         yield response
                     except asyncio.CancelledError as exc:
+                        if owner is self._pool and response.extensions.get(_READ_CANCELLED):
+                            self._pool = None
                         cancelled = exc
                         raise
             except asyncio.CancelledError as exc:
@@ -129,10 +132,6 @@ class _PooledClient:
                 # Never drop a replacement pool or interrupt another active request.
                 if owner is self._pool:
                     self._pool = None
-                if owner is not None and owner.users == 1:
-                    with suppress(Exception, asyncio.CancelledError):
-                        async with asyncio.timeout(0):
-                            await c.aclose()
                 if cancelled is not None:
                     raise cancelled from None
                 raise
@@ -181,6 +180,10 @@ async def _http_error_text(
     """Keep a refusal even if the server disconnects while sending the explanation."""
     try:
         body = await resp.aread()
+    except asyncio.CancelledError:
+        # At EOF HTTPX marks the response closed before it releases the transport.
+        resp.extensions[_READ_CANCELLED] = True
+        raise
     except httpx.RequestError:
         if resp.status_code not in (401, 402, 403):
             raise
@@ -253,6 +256,9 @@ async def _finish_buffered_reply(resp: httpx.Response, lines: AsyncIterator[str]
             except Exception:
                 if resp.is_closed:  # A close error, not a read past [DONE].
                     raise
+        if reading.cancelled_caught:
+            # Dropping an optional tail is not a cancellation by the caller.
+            resp.extensions.pop(_READ_CANCELLED, None)
         if not response:
             await resp.aclose()
 
@@ -263,7 +269,11 @@ async def _finish_buffered_reply(resp: httpx.Response, lines: AsyncIterator[str]
         return
 
     # Cancelling the caller must not leave an unfinished close in the pool.
-    tail = asyncio.create_task(finish())
+    await _finish_cleanup(asyncio.create_task(finish()))
+
+
+async def _finish_cleanup(tail: asyncio.Task[None]) -> None:
+    # Do not inject another cancellation into interrupted HTTP/1.1 cleanup.
     cancelled = None
     while not tail.done():
         try:
@@ -275,6 +285,20 @@ async def _finish_buffered_reply(resp: httpx.Response, lines: AsyncIterator[str]
             tail.exception()
         raise cancelled
     tail.result()
+
+
+async def _drain_refusal(stream: httpx.AsyncByteStream) -> None:
+    # Bound the work even if an in-memory stream keeps yielding without a checkpoint.
+    remaining = 64 * 1024
+    with suppress(httpx.RequestError), anyio.move_on_after(0):
+        chunks = aiter(stream)
+        for _ in range(4):
+            chunk = await anext(chunks, None)
+            if chunk is None:
+                return
+            remaining -= len(chunk)
+            if remaining <= 0:
+                return
 
 
 async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
@@ -291,7 +315,16 @@ async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
     pending_lf = False
     buffer: list[str] = []
 
-    async for text in resp.aiter_text():
+    chunks = resp.aiter_text()
+    while True:
+        try:
+            text = await anext(chunks, None)
+        except asyncio.CancelledError:
+            # As for error bodies, HTTPX may be releasing the connection at EOF.
+            resp.extensions[_READ_CANCELLED] = True
+            raise
+        if text is None:
+            break
         start = 0
         i = 0
         n = len(text)
@@ -401,6 +434,7 @@ async def sse_json(
     base_url: str = "",
     model_spec: str = "",
     read_responses_tail: bool = False,
+    status_only_refusals: bool = False,
     map_http_error: Callable[[httpx.Response], ProviderError | None] | None = None,
     journal_request: tuple[str, int] | None = None,
     finish: Literal["finish_reason", "finishReason"] | None = None,
@@ -425,13 +459,23 @@ async def sse_json(
                 mark(route + "_upload_complete", request=number)
 
         extra["extensions"] = {"trace": progress}
-    async with c.stream("POST", url, headers=headers, json=payload, **extra) as resp:
+    async with AsyncExitStack() as reply:
+        resp = await reply.enter_async_context(c.stream("POST", url, headers=headers, json=payload, **extra))
         if journal_request:
             mark(route + "_headers", request=number)
         if timing:
             timing.mark_headers()
         if resp.status_code >= 400:
-            reason = await _http_error_text(resp, map_http_error=map_http_error)
+            if status_only_refusals and resp.status_code in (401, 402, 403):
+                # Consume only ready bytes for HTTP/1.1 reuse. Leave close to the
+                # stream context so a cancelled close still retires its pool.
+                if not resp.is_stream_consumed and isinstance(resp.stream, httpx.AsyncByteStream):
+                    await _finish_cleanup(asyncio.create_task(_drain_refusal(resp.stream)))
+                with suppress(httpx.RequestError):
+                    await reply.aclose()
+                reason = "request refused"
+            else:
+                reason = await _http_error_text(resp, map_http_error=map_http_error)
             text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {reason}"
             if resp.status_code == 404 and model_spec:
                 text += model_not_found_hint(model_spec)
