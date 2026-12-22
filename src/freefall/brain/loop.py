@@ -429,6 +429,7 @@ class Brain:
         self._observing = False
         self._last_check_seq = -1
         self._folder_goal: FolderGoal | None = None
+        self._folder_response_until: float | None = None
         self._verify_only = False
         self.provider = provider
         # (reason, brain time the hold was reported) while the client holds
@@ -1568,6 +1569,13 @@ class Brain:
                     if self._observing and self.table and self.table.frame_seq >= frame.seq
                     else None
                 )
+                # A selection highlight can wake _settle before the directory
+                # opens. Keep the original response deadline, not a fresh wait.
+                self._folder_response_until = (
+                    timing.dispatched_t + self.cfg.app_response_timeout_s
+                    if self._folder_goal and not uncertain
+                    else None
+                )
                 if self._observing:
                     self._progress(folder_candidate=int(self._folder_goal is not None))
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
@@ -2537,7 +2545,10 @@ class Brain:
         goal = self._folder_goal
         if not (goal and self._observing and self.elements and self._seq_at_mutation is not None):
             return False
-        if self._stopping() or self._frames_held_now() or self._refused_turn:
+        if self._stopping():
+            result.status, result.summary = "stopped", self.killswitch.reason or "interrupted"
+            return True
+        if self._frames_held_now() or self._refused_turn:
             return False
         frame = self.ring.newest()
         if not frame or (
@@ -2556,6 +2567,9 @@ class Brain:
         # Selection may be visible before navigation. Use one observation
         # budget; a heartbeat never renews it.
         deadline = self.clock.now() + (self.cfg.app_response_timeout_s if self._verify_only else 0.6)
+        ax_deadline = deadline
+        if self._folder_response_until is not None and not self._verify_only:
+            deadline = min(max(deadline, self._folder_response_until), self._trace_start + self.cfg.max_seconds)
         while not self._stopping() and not self._frames_held_now():
             remaining = deadline - self.clock.now()
             if remaining <= 0:
@@ -2568,7 +2582,9 @@ class Brain:
             table = await self.elements.wait_for(frame.seq, frame.width, frame.height, timeout=remaining)
             latest = self.ring.newest()
             if latest is None or self._stopping() or self._frames_held_now():
-                return False
+                break
+            if self.clock.now() > deadline:
+                break
             # A newer frame can arrive during the AX read. Inspect it now,
             # even if the window settles and no further frame ever arrives.
             if latest.seq > frame.seq and (not table or table.frame_seq < latest.seq):
@@ -2580,12 +2596,25 @@ class Brain:
                 chinese = self.cfg.language.startswith("zh") or re.search(r"[一-鿿]", self.task)
                 result.summary = "已打开目标文件夹" if chinese else "Opened the requested folder."
                 return True
+            # Only a pending AX read or the same source row can use the
+            # remaining response time. A different view gets no extra wait.
+            if deadline > ax_deadline and not (
+                table
+                and table.frame_seq == latest.seq
+                and self.table
+                and FolderGoal.from_table(self.task, table) == goal
+                and goal.same_row(self.table, table)
+            ):
+                deadline = ax_deadline
             frame = await self.ring.wait_for(
                 lambda f, seq=latest.seq: f.seq > seq, max(0.0, deadline - self.clock.now())
             )
             if frame is None:
                 break
-        if self._stopping() or self._frames_held_now():
+        if self._stopping():
+            result.status, result.summary = "stopped", self.killswitch.reason or "interrupted"
+            return True
+        if self._frames_held_now():
             return False
         # Do not replay or let a model overrule missing evidence after
         # the exact named folder has already received an open command.
@@ -2679,6 +2708,7 @@ class Brain:
         self.task = task
         self._planned_folder = None
         self._verify_only = False
+        self._folder_response_until = None
         self._observing = False
         # Resolving a visible target is independent of permission to operate it.
         self._folder_request = (
