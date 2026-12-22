@@ -110,6 +110,9 @@ extension Executor {
     // Once selected, never switch channels or leave a shortcut proof behind.
     func openFolder(_ hit: FileRowHit, at point: CGPoint, target: ProcessIdentity,
                     menu: () -> FolderMenu) -> ExecOutcome {
+        func stillBound() -> Bool {
+            !cancelled && boundTarget() == target && targetAlive(target) && !cancelled
+        }
         func matches() -> Bool {
             !cancelled && hit.pid == target.pid && hit.enabled && hit.frame.contains(point)
                 && boundTarget() == target && targetAlive(target) && hit.stillMatches() && !cancelled
@@ -121,7 +124,7 @@ extension Executor {
         guard hit.listFocused(), !cancelled else { return refuse("selection_unverified", "list_not_focused") }
         guard hit.select() else { return refuse("selection_unverified", "selection_unverified", via: "ax-value") }
         guard matches() else { return refuse("stale_target", "row_changed", via: "ax-value") }
-        guard hit.readyForKeys(), boundTarget() == target, targetAlive(target), !cancelled else {
+        guard hit.readyForKeys(), stillBound() else {
             return refuse("selection_unverified", "selection_changed", via: "ax-value")
         }
         // This proves the selection at lookup, not delivery of the open command.
@@ -134,6 +137,10 @@ extension Executor {
             return ExecOutcome(ok: false, error: "selection_unverified", via: "ax-value",
                                observed: diagnostics, cursor: point)
         }
+        guard stillBound() else {
+            return refuse("stale_target", "row_changed", via: "ax-value")
+        }
+        let front: Bool
         let perform: () -> AXError
         switch menu() {
         case .readFailed(let code):
@@ -147,14 +154,15 @@ extension Executor {
             }
             return menuFailure(reason, state: state)
         case .available(let recheck, let press):
-            guard recheck() else { return menuFailure("menu_changed", state: "unknown") }
+            // Do not put a diagnostic read between the final target checks and AXPress.
+            front = frontmostPID() == target.pid
+            guard !cancelled, recheck() else { return menuFailure("menu_changed", state: "unknown") }
             perform = press
         }
         // Never press a menu item for a selection that changed during discovery.
-        guard matches(), hit.readyForKeys(), held.isEmpty, !cancelled else {
+        guard matches(), hit.readyForKeys(), held.isEmpty, stillBound() else {
             return refuse("selection_unverified", "selection_changed", via: "ax-value")
         }
-        let front = frontmostPID() == target.pid
         let time = clock.now()
         guard !cancelled else { return refuse("stale_target", "row_changed", via: "ax-value") }
         let result = perform()
