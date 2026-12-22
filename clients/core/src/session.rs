@@ -525,7 +525,8 @@ impl<T: Transport> Client<T> {
             if self.poll_user()? != Decision::Ignore {
                 break;
             }
-            if let Ok(Line::Wait { ms }) = lines::parse(&c.line)
+            if c.single_window.is_none()
+                && let Ok(Line::Wait { ms }) = lines::parse(&c.line)
                 && !self.stopped
             {
                 let now = Instant::now();
@@ -551,8 +552,14 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
+        #[cfg(windows)]
+        let trace = crate::timing::begin(&c.cmd_id);
         let outcome = self.run(c);
         let at = self.now();
+        #[cfg(windows)]
+        if let Some(start) = trace {
+            crate::timing::finish(&c.cmd_id, start, outcome.is_ok());
+        }
         match outcome {
             Ok(observed) => CommandResult {
                 cmd_id: c.cmd_id.clone(),
@@ -572,6 +579,11 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
+        if c.open_folder.is_some() || c.single_window.is_some() {
+            // Neither Rust client can verify the macOS directory row or
+            // the unique window and its keyboard focus.
+            return Err("stale_target".into());
+        }
         if c.after_click.is_some() {
             // This backend cannot prove which AX field received the click.
             return Err("focus_unverified".into());
