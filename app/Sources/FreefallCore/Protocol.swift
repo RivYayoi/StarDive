@@ -598,7 +598,7 @@ public struct WireCommand: Codable, Equatable, Sendable {
     public var ax_only: Bool?
     /// Require this specific click's text element, never the current keyboard destination alone.
     public var after_click: String?
-    /// A verified row for a result-only open request. Explicit gestures omit this.
+    /// A verified folder row. Drive always double-clicks. Background binds only result-only requests.
     public var open_folder: ElementRef?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
                 axOnly: Bool? = nil) {
