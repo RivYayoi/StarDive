@@ -158,6 +158,10 @@ class FolderGoal(ListRow):
         )
 
 
+def _explicit_folder(raw: str) -> bool:
+    return raw.endswith("文件夹") or bool(re.match(r"folder\s+", raw.removeprefix("名为"), re.I))
+
+
 def _requested_rows(raw: str, elements: list[dict]) -> tuple[str, list[dict], bool]:
     name = raw
     if name.endswith("文件夹"):
@@ -170,7 +174,7 @@ def _requested_rows(raw: str, elements: list[dict]) -> tuple[str, list[dict], bo
             quoted = True
             name = name[1:-1]
             break
-    if raw.endswith("文件夹") and not quoted and name.startswith(("那个", "这个")) and len(name) > 2:
+    if _explicit_folder(raw) and not quoted and name.startswith(("那个", "这个")) and len(name) > 2:
         # A demonstrative can be part of the actual name. Keep both spellings
         # for the uniqueness and truncated-list checks.
         candidates = {_spoken_name(name), _spoken_name(name[2:])}
@@ -228,7 +232,7 @@ def selection_target(task: str, table: ElementTable | None, *, allow_file: bool)
     raw = navigation_target(task)
     if not raw:
         return None, "not_navigation"
-    folder_required = raw.endswith("文件夹") or bool(re.match(r"folder\s+", raw.removeprefix("名为"), re.I))
+    folder_required = _explicit_folder(raw)
     elements, issue = _listing(table)
     if issue:
         return None, issue

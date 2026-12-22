@@ -552,3 +552,14 @@ def test_folder_observation_keeps_its_original_response_budget(monkeypatch, mode
             await s.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("task", ["open folder 那个归档", "打开 folder 那个归档", "open folder named 那个归档"])
+def test_mixed_language_directory_keeps_demonstrative_ambiguity(task):
+    from freefall.brain.completion import FolderGoal, unresolved_folder
+
+    assert FolderGoal.from_table(task, listing(1, "Home", ["归档"])).name == "归档"
+    ambiguous = listing(1, "Home", ["归档", "那个归档"])
+    assert FolderGoal.resolve(task, ambiguous) == (None, "target_ambiguous")
+    ambiguous.truncated = True
+    assert unresolved_folder(task, ambiguous, "table_truncated")

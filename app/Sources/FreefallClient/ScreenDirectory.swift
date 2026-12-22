@@ -161,6 +161,16 @@ final class ScreenDirectory {
         return info
     }
 
+    // A different concrete path can be a transient selection, or the wrong
+    // directory. Wait for navigation, but never override it with a visual guess.
+    static func readbackStatus(_ target: URL, document: URL?, title: String, children: [URL]) -> String {
+        if matches(target, document: document, title: title, children: children) { return "opened" }
+        if document != nil || !children.isEmpty || (!title.isEmpty && title != target.lastPathComponent) {
+            return "pending"
+        }
+        return "missing"
+    }
+
     func readback() -> String {
         guard backend.boundTarget() == target, let rect = window.frame,
               let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(number)) as? [[String: Any]],
@@ -171,7 +181,7 @@ final class ScreenDirectory {
         let doc = Self.document(window)
         let title = window.title
         let children = doc == nil && title == url.lastPathComponent ? Self.visibleChildren(window) : []
-        return Self.matches(url, document: doc, title: title, children: children) ? "opened" : "pending"
+        return Self.readbackStatus(url, document: doc, title: title, children: children)
     }
 
     /// Called on the serial input queue. A failed or unknown open is never retried.

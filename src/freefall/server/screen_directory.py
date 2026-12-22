@@ -106,18 +106,20 @@ class ScreenDirectory:
         self.lines = ["say " + quote(message)]
 
     async def opened(self) -> bool | None:
-        """None permits visual verification only after a valid, pending native read."""
-        pending = False
+        """Only missing evidence on the bound window permits visual verification."""
+        missing = False
+        contradicted = False
         b = self.brain
         deadline = b.clock.now() + b.cfg.app_response_timeout_s
         frame = b.ring.newest()
         while self.valid() and frame and (remaining := deadline - b.clock.now()) > 0:
             if b._seq_at_mutation is not None and frame.seq > b._seq_at_mutation and b._navigation_changed():
                 reply, status = await self.query(frame, remaining, directory_token=self.token)
-                if reply.get("directory_token") != self.token or status not in ("opened", "pending"):
+                if reply.get("directory_token") != self.token or status not in ("opened", "pending", "missing"):
                     return False
                 if status == "opened" and self.valid():
                     return True
-                pending = True
+                contradicted |= status == "pending"
+                missing |= status == "missing"
             frame = await b.ring.wait_for(lambda f, seq=frame.seq: f.seq > seq, max(0, deadline - b.clock.now()))
-        return None if pending and self.valid() else False
+        return None if missing and not contradicted and self.valid() else False
