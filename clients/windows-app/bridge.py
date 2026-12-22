@@ -22,7 +22,9 @@ from freefall.raixis_auth import _windows_session_bytes
 from freefall.windows_pipe import lines
 
 ROOT = Path(__file__).resolve().parent
-CLI = [sys.executable, "-I", "-B", "-X", "utf8", "-u", "-m", "freefall.cli"]
+BOOT = ROOT / "brain" / "boot.py"
+RAW_CLI = [sys.executable, "-I", "-B", "-X", "utf8", "-u", "-m", "freefall.cli"]
+CLI = [sys.executable, "-I", "-B", "-X", "utf8", "-u", str(BOOT), "-m", "freefall.cli"] if BOOT.is_file() else RAW_CLI
 CLIENT = ROOT / "bin/stardive-windows.exe"
 RECIPIENT = "hosted services the brain sends screen, text or audio to: Raixis (planner)"
 ARK_RECIPIENT = "hosted services the brain sends screen, text or audio to: Volcengine Ark (Doubao) (planner)"
@@ -40,9 +42,38 @@ class Failure(Exception):
     pass
 
 
+def _open_service_log():
+    try:
+        log_dir = Path.home() / ".stardive" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "desktop-service.log"
+        if log_path.is_file() and log_path.stat().st_size > 262_144:
+            backup = log_dir / "desktop-service.1.log"
+            backup.unlink(missing_ok=True)
+            log_path.replace(backup)
+        return log_path.open("ab")
+    except OSError:
+        return None
+
+
 def emit(event, **fields):
     with send_lock:
         print(json.dumps(dict(event=event, **fields), ensure_ascii=True), flush=True)
+
+
+def private_row(row):
+    if os.environ.get("STARDIVE_JOURNAL") == "1":
+        try:
+            emit("journal", row=row)
+        except (OSError, ValueError):
+            pass
+
+
+def conversation(role, text):
+    if not text or os.environ.get("STARDIVE_JOURNAL") != "1":
+        return
+    if role in ("user", "agent", "dictation", "error"):
+        private_row(dict(event="dialogue", role=role, unix_ms=time.time_ns() // 1_000_000))
 
 
 def confirm(title, text, seconds=60):
@@ -750,6 +781,8 @@ class Task:
                     emit("live", stream=self.live_id, kind=kind, pcm=msg["pcm"])
                 elif kind == "transcript" and msg.get("role") in ("agent", "user"):
                     final = msg.get("final") is True
+                    if final:
+                        conversation(msg["role"], text)
                     if not final and not self.partial_received:
                         self.partial_received = True
                         if self.timeline:
@@ -793,7 +826,7 @@ class Task:
             elif event in ("approval_pending", "ack"):
                 if event == "ack":
                     self.refusal = None
-                    if msg.get("channel") in ("uia", "postmessage", "sendinput"):
+                    if msg.get("channel") in ("uia", "postmessage", "sendinput", "native_open"):
                         self.record("via_" + msg["channel"])
                 verb = msg.get("verb")
                 if verb not in (
@@ -878,24 +911,28 @@ class Task:
                     if self.problem_code == "timeout":
                         self.record("live_turn_timeout")
                     self.failure = live_problem(self.problem_code, text, self.refusal)
+                    conversation("error", self.failure)
                     self.voice_answer = ""
                     emit("live", stream=self.live_id, kind="turn_error", text=self.failure)
                     if self.reply_voice and self.live_ready:
                         notice = REFUSAL_DETAILS.get(self.refusal, "这一步没有完成，请查看小岛提示。")
                         self.queue_reply(notice)
+                else:
+                    conversation("error", self.failure)
             elif event == "task":
                 self.needs_input = msg.get("needs_input") is True
                 if msg.get("state") in ("active", "done", "stopped"):
                     self.record("planner_" + msg["state"])
             elif event == "summary" and not self.live_id:
                 if text and not self.answers:
+                    conversation("agent", text)
                     self.answers.append(text)
                     self.record("summary_received")
             elif event == "say":
                 self.answer(text)
             elif event == "step":
                 verb = msg.get("verb")
-                known = ("click", "type", "press", "scroll", "move", "inspect", "drag", "wait", "do", "done")
+                known = ("open", "click", "type", "press", "scroll", "move", "inspect", "drag", "wait", "do", "done")
                 self.record(verb if verb in known else "step")
                 if self.timeline and msg.get("point") and msg.get("surface") and self.pointer and verb != "inspect":
                     self.timeline.add("overlay_requested", cmd_id=msg.get("cmd_id"), verb=verb)
@@ -954,6 +991,7 @@ class Task:
                 )
 
     def answer(self, text, *, drawing=False):
+        conversation("agent", text)
         if self.live_id and self.provider == "raixis":
             self.voice_answer = text.strip()[:400]
             self.record("live_agent")
@@ -966,6 +1004,10 @@ class Task:
     def run(self, req):
         self.pointer = req.get("pointer") is True
         self.timeline = Timeline("live" if req.get("op") == "live" else "task")
+        if os.environ.get("STARDIVE_JOURNAL") == "1":
+            self.timeline.observer = private_row
+            if req.get("op") == "task":
+                conversation("user", req.get("text"))
         try:
             return self._run(req)
         except Exception:
@@ -983,11 +1025,13 @@ class Task:
             route = (req.get("provider", "raixis"), req.get("speech"))
             if (
                 not island
-                or route != ("raixis", "raixis-live")
+                or route not in (("raixis", "raixis-live"), ("raixis", "local-live"))
                 or req.get("mode") not in ("drive", "guide", "dry-run")
                 or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(req.get("stream")))
             ):
                 raise Failure("StarDive 仅支持通过锐识网关使用连续语音，请从小岛使用前台、指导或预演模式。")
+            if req["speech"] == "local-live":
+                local_model(req)
             self.live_id = req["stream"]
             self.reply_voice = False
             self.record("voice_disabled")
@@ -1076,6 +1120,7 @@ class Task:
             STARDIVE_GATEWAY_MIC="1" if self.live_id and self.provider == "raixis" else "0",
             STARDIVE_TIMELINE="1",
             STARDIVE_FILTER_MIC="1" if self.live_id else "0",
+            STARDIVE_SPEECH_LANGUAGE=speech_language(req),
             FREEFALL_EXIT_WITH_APP="1",
             STARDIVE_CONFIRM_RISKY="1" if ask else "0",
             STARDIVE_PACE=str([0, 1, 2][int(req["pace"])]),
@@ -1088,6 +1133,8 @@ class Task:
             if speaker == "saved" and not (Path.home() / ".stardive" / "speaker-cam-v1.bin").is_file():
                 raise Failure("请先在语音设置里录入声纹，或改为仅本次通话。")
             env["STARDIVE_SPEAKER"] = speaker
+            if req.get("speech") == "local-live":
+                env["STARDIVE_WINDOWS_ASR"] = local_model(req)
         options = dict(creationflags=sp.CREATE_NO_WINDOW, stdout=sp.PIPE, stdin=sp.PIPE, stderr=sp.DEVNULL)
         emit("status", text="正在连接本机服务")
         previous = None
@@ -1096,25 +1143,31 @@ class Task:
             previous = req.get("_previous")
             if previous:
                 env["STARDIVE_CONTEXT_PIPE"] = "1"
-        self.service = sp.Popen(
-            [
-                *CLI,
-                "serve",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                port,
-                "--only-named-hosted",
-                "--config",
-                "desktop.toml",
-                "--stt",
-                "off",
-                "--provider",
-                spec,
-            ],
-            env={**env, **service_keys},
-            **options,
-        )
+        service_log = _open_service_log()
+        service_options = {**options, "stderr": service_log if service_log is not None else sp.DEVNULL}
+        try:
+            self.service = sp.Popen(
+                [
+                    *CLI,
+                    "serve",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    port,
+                    "--only-named-hosted",
+                    "--config",
+                    "desktop.toml",
+                    "--stt",
+                    "off",
+                    "--provider",
+                    spec,
+                ],
+                env={**env, **service_keys},
+                **service_options,
+            )
+        finally:
+            if service_log is not None:
+                service_log.close()
         if previous:
             with self.pipe:
                 self.service.stdin.write((json.dumps(previous, ensure_ascii=False) + "\n").encode())
@@ -1215,8 +1268,43 @@ class Task:
             self.service.wait()
 
 
+def local_model(req):
+    from freefall.audio import windows_asr as asr
+
+    spec = req.get("asrModel", asr.DEFAULT)
+    if spec != asr.DEFAULT:
+        if spec not in (asr.SMALL, asr.LARGE):
+            raise Failure("请选择支持的本机语音模型。")
+        if not asr.installed(spec):
+            raise Failure("请先在「模型与语音 → 语音」下载所选千问模型。")
+    return spec
+
+
 def run(req, extra=b""):
     op = req["op"]
+    if op == "asr_model":
+        from freefall.audio import windows_asr as asr
+
+        spec = req.get("asrModel")
+        last = -1
+
+        def progress(done, total):
+            nonlocal last
+            percent = min(99, done * 100 // total)
+            if percent != last:
+                emit("asr_progress", model=spec, percent=percent)
+                last = percent
+
+        try:
+            if req.get("action") == "install":
+                asr.install(spec, progress)
+            elif req.get("action") != "status":
+                raise Failure("未知语音模型操作。")
+            return dict(installed=asr.installed(spec))
+        except asr.ModelError as exc:
+            raise Failure(str(exc)) from None
+        except OSError:
+            raise Failure("模型文件读写失败，请检查磁盘空间和文件权限。") from None
     if op == "speaker":
         from freefall.audio.windows_speaker import enroll, profile_path
 
@@ -1285,6 +1373,65 @@ def run(req, extra=b""):
             return Memory("raixis").update(req)
         except (OSError, ValueError):
             raise Failure("未能更新本机记忆，请检查内容是否为空或包含敏感信息，以及本机存储权限。") from None
+    if op == "version_info":
+        from freefall import __version__, hotfix
+
+        st = hotfix.runtime_status(brain_dir=ROOT / "brain")
+        return dict(
+            version=st["effective_version"] or __version__,
+            bundled_version=st["bundled_version"] or __version__,
+            patch_version=st["patch_version"],
+            patch_healthy=st["patch_healthy"],
+        )
+    if op == "update_check":
+        from freefall import __version__, hotfix, update
+
+        st = hotfix.runtime_status(brain_dir=ROOT / "brain")
+        current = st["effective_version"] or __version__
+        shell = st["bundled_version"] or __version__
+        try:
+            out = update._pick_combined_update(
+                current,
+                "windows-x64",
+                shell_version=shell,
+                deps_sha256=st["deps_sha256"],
+                patch_root=None,
+            )
+        except update.UpdateError as exc:
+            raise Failure(f"检查更新失败：{exc}") from None
+        asset = out.get("asset") or {}
+        return dict(
+            status=out.get("status", "error"),
+            kind=out.get("kind", "installer"),
+            current=out.get("current", current),
+            version=out.get("version"),
+            size=asset.get("size"),
+            source=out.get("source"),
+            notes_url=out.get("notes_url"),
+            releases_url=out.get("releases_url"),
+            message=out.get("message") or "",
+        )
+    if op == "update_apply":
+        from freefall import __version__, hotfix, update
+
+        st = hotfix.runtime_status(brain_dir=ROOT / "brain")
+        current = st["effective_version"] or __version__
+        shell = st["bundled_version"] or __version__
+        try:
+            out = hotfix.download_and_apply(
+                current,
+                shell_version=shell,
+                deps_sha256=st["deps_sha256"],
+                platform="windows-x64",
+            )
+        except update.UpdateError as exc:
+            raise Failure(f"热更新失败：{exc}") from None
+        return dict(
+            status=out.get("status", "applied"),
+            version=out.get("version"),
+            current=current,
+            files=out.get("files", 0),
+        )
     if op == "screens":
         return screens()
     if op == "apps":
@@ -1293,6 +1440,8 @@ def run(req, extra=b""):
         return Task(extra).run(req)
     if op == "voice":
         timeline = Timeline("voice")
+        if os.environ.get("STARDIVE_JOURNAL") == "1":
+            timeline.observer = private_row
         try:
             timeline.add("recording_received")
             return transcribe_voice(req, timeline)
@@ -1302,6 +1451,11 @@ def run(req, extra=b""):
         finally:
             timeline.close()
     return account(op)
+
+
+def speech_language(req):
+    code = req.get("speechLanguage")
+    return code if code in ("zh", "yue", "en", "ja", "ko") else ""
 
 
 def transcribe_voice(req, timeline):
@@ -1322,17 +1476,34 @@ def transcribe_voice(req, timeline):
         raise Failure("本机语音过滤不可用，请检查模型与声纹设置。") from None
     if not pcm:
         raise Failure("没有识别到语音或声纹不匹配，请重试。")
-    model = "sensevoice:small"
+    model = "whisper-local" if req.get("speech") == "whisper-local" else "sensevoice:small"
+    if req.get("speech") == "local":
+        model = local_model(req)
+    if model == "whisper-local":
+        # The desktop switch names one specific local service. Ignore CLI overrides.
+        os.environ.pop("FREEFALL_WHISPER_LOCAL_BASE_URL", None)
     if req.get("speech") == "raixis":
         if not confirm("语音转写", "仅将本次录音发送给星图锐识转为文字？可能消耗积分。"):
             raise Failure("已取消转写")
         allowed_account()
         model = RAIXIS_SEED
-    timeline.add("local_asr_request" if model == "sensevoice:small" else "asr_request")
-    text = clean_transcript(asyncio.run(transcribe(model, pcm)))
+    timeline.add("asr_request" if model == RAIXIS_SEED else "local_asr_request")
+    os.environ["STARDIVE_SPEECH_LANGUAGE"] = speech_language(req) if model != RAIXIS_SEED else ""
+    try:
+        if model.startswith("qwen3-asr:"):
+            from freefall.audio.windows_asr import recognizer
+
+            text = clean_transcript(asyncio.run(recognizer(model).transcribe(pcm, 24000)))
+        else:
+            text = clean_transcript(asyncio.run(transcribe(model, pcm)))
+    except Exception:
+        if model == "whisper-local":
+            raise Failure("本机 Whisper 转写失败，请检查 127.0.0.1:8178 上的语音服务。") from None
+        raise
     if not text:
         raise Failure("没有识别到语音，请重试。")
     timeline.add("transcript_ready")
+    conversation("dictation", text)
     return dict(text=text)
 
 
@@ -1345,6 +1516,7 @@ if __name__ == "__main__":
             limit = 110 if request.get("speech") == "raixis" else 45
             threading.Thread(target=watch_voice, args=(limit, extra), daemon=True).start()
         elif request.get("op") in (
+            "asr_model",
             "logout",
             "seed_remove",
             "ark_remove",
@@ -1353,8 +1525,24 @@ if __name__ == "__main__":
             "deepseek_verify",
         ):
             threading.Thread(target=watch_shutdown, daemon=True).start()
+        if request.get("op") in ("task", "voice", "live"):
+            route = request.get("speech")
+            model = request.get("asrModel")
+            private_row(
+                dict(
+                    event="route",
+                    speech=route
+                    if route in ("local", "local-live", "whisper-local", "raixis", "raixis-live")
+                    else None,
+                    model=model
+                    if route in ("local", "local-live")
+                    and model in ("sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b")
+                    else None,
+                )
+            )
         emit("result", value=run(request, extra))
     except Failure as exc:
+        conversation("error", str(exc))
         emit("failure", text=str(exc))
     except sp.TimeoutExpired:
         emit("failure", text="等待服务超时，请重试。")

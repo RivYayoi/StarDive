@@ -22,6 +22,7 @@ from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
+from ..capture.ring import shows_after
 from ..clock import ActionTiming, SessionClock
 from .. import draw
 from ..commands import (
@@ -61,7 +62,7 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
-from .completion import FolderGoal, navigation_target
+from .completion import FolderGoal, folder_demo, folder_shortcut, navigation_target
 from .prompt import NAVIGATION_CHECK, build_context, folder_hint, system_prompt
 from .stream_guard import StreamGuard
 
@@ -420,6 +421,9 @@ class Brain:
         self.completion_trace: Callable[[str], None] | None = None
         self._trace_start = 0.0
         self._trace_turn = 0
+        self._demo_lines: list[str] = []
+        self._planned_folder: FolderGoal | None = None
+        self._folder_request = False
         self._navigation = False
         self._observing = False
         self._last_check_seq = -1
@@ -543,6 +547,7 @@ class Brain:
         # Repeated-step guard: the action lines of this turn and of the last
         # turn that acted, and how many turns in a row repeated them.
         self._turn_actions: list[str] = []
+        self._turn_arrows: list[str] = []  # successful plain arrow presses, with aliases normalized
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
         # Turns in a row that ran nothing because every line was refused, or
@@ -618,7 +623,8 @@ class Brain:
             self.task_from_partial = False
             if text.strip() != self.task.strip():
                 self.feedback.append(f"The user finished speaking; full request: {text!r}")
-                self._navigation = self._observing = False
+                self._planned_folder = None
+                self._folder_request = self._navigation = self._observing = False
                 self.task = text
 
     def _cursor_px(self, frame: Frame) -> tuple[int, int] | None:
@@ -1534,6 +1540,9 @@ class Brain:
             # and in dry-run nothing reaches the desktop (the app's Dry-run
             # client answers ok with no input posted).
             self._actions_run += 1
+            keys = cmd.args["keys"] if cmd.verb == "press" else []
+            if not held and len(keys) == 1 and keys[0] in {"left", "right", "up", "down"}:
+                self._turn_arrows.append(keys[0])
         if moves_focus(cmd):
             self._note_focus_moved()
         if res.error is None:
@@ -1908,13 +1917,25 @@ class Brain:
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )
         context = build_context(**parts, guide_points=points)
-        if self._navigation and table and table.frame_seq >= frame.seq and not self._actions_run:
+        self._demo_lines = []
+        if self._folder_request and table and table.frame_seq >= frame.seq and not self._actions_run:
             goal = FolderGoal.from_table(self.task, table)
             if goal:
                 row = goal.row_id(table)
-                shortcut = bool(re.match(r"(?:选中|选择|select\s+)", self.task.strip(), re.I))
-                hint = folder_hint(row, shortcut, table.center(row, self.space))
-                context = build_context(**{**parts, "hints": [*self.hints, hint]}, guide_points=points)
+                shortcut = folder_shortcut(self.task)
+                self._planned_folder = goal
+                point = table.center(row, self.space)
+                if self.cfg.guide or self.cfg.dry_run:
+                    self._demo_lines = folder_demo(
+                        row,
+                        point,
+                        guide=self.cfg.guide,
+                        shortcut=shortcut,
+                        chinese=self.cfg.language.startswith("zh") or bool(re.search(r"[一-鿿]", self.task)),
+                    )
+                else:
+                    hint = folder_hint(row, shortcut, point)
+                    context = build_context(**{**parts, "hints": [*self.hints, hint]}, guide_points=points)
                 self._progress(hint="shortcut" if shortcut else "folder", row=row)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
@@ -2019,7 +2040,17 @@ class Brain:
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+
+        # Local demonstrations still pass the ordinary parser, gate, mode
+        # restrictions and client receipts. No simulated step may run live.
+        async def demonstration():
+            yield "\n".join(self._demo_lines) + "\n"
+
+        stream = (
+            demonstration()
+            if self._demo_lines
+            else self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+        )
         line_start: float | None = None
         stopped = False
         text_parts: list[str] = []
@@ -2252,9 +2283,33 @@ class Brain:
                     return True
             return False  # a turn without actions (say, wait) neither repeats nor resets
         self._refused_streak = self._unread_streak = 0
+        latest = self.ring.newest() if len(self._turn_arrows) == len(acts) else None
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+        # A different order or number of arrows evades the exact repeat check.
+        # Report only an unchanged *whole* turn with evidence after its last
+        # press. This is planning feedback, never a reason to reject done.
+        if (
+            latest is not None
+            and changes0 is not None
+            and not moved
+            and not self._stopping()
+            and self._seq_at_mutation is not None
+            and latest.seq > self._seq_at_mutation
+            and self._last_dispatch_t is not None
+            # With a client post time, neither JPEG arrival nor the client's
+            # send time proves the pixels were captured after the key press.
+            and (self._last_dispatch_client_t is None or type(latest.meta.get("captured")) in (int, float))
+            and shows_after(latest, self._last_dispatch_t, self._last_dispatch_client_t)
+            and not self._frames_held_now()
+        ):
+            directions = ", ".join(dict.fromkeys(self._turn_arrows))
+            self.feedback.append(
+                f"No visible screen change after arrow keys ({directions}). "
+                "If you expected movement, avoid repeating those directions on this screen. "
+                "Check for a different direction that fits the request, or stop and explain the obstacle."
+            )
         if acts == self._prev_actions and not moved:
             self._repeat_streak += 1
         else:
@@ -2642,15 +2697,20 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        self._planned_folder = None
         self._verify_only = False
         self._observing = False
-        self._navigation = (
+        # Resolving a visible target is independent of permission to operate it.
+        self._folder_request = (
             self.cfg.app_client
-            and self.cfg.background
-            and not self.cfg.dry_run
-            and not self.cfg.guide
             and resolve_platform(self.cfg.platform) == "macos"
             and navigation_target(task) is not None
+        )
+        self._navigation = (
+            self._folder_request
+            and (self.cfg.background or self.cfg.private_drive)
+            and not self.cfg.dry_run
+            and not self.cfg.guide
         )
         start = self.clock.now()
         if self.tasks.active() is None:
@@ -2720,6 +2780,7 @@ class Brain:
             self._stroke_capped = False
             self._turn_verbs = set()
             self._turn_actions, self._repeat_blocked = [], []
+            self._turn_arrows = []
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0
@@ -2809,6 +2870,35 @@ class Brain:
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                break
+            if self._navigation and self._planned_folder and not self._observing and not self._stopping():
+                # A preliminary click can select a row without entering it.
+                # Check any actual effect at the end of the batch so a following
+                # Command-O in the same turn is still allowed.
+                if self._turn_mutated and self._last_mutating_cmd is not None:
+                    self._folder_goal = self._planned_folder
+                    self._observing = True
+                elif self._done_summary is not None:
+                    self._progress(check="folder_no_input")
+                    result.status, result.error = "unverified", "No evidence of opening the requested folder."
+                    break
+            if self._demo_lines:
+                # A preview is verified by acknowledgement, never by waiting
+                # for a change to an app we deliberately did not operate.
+                steps = [t for t in self.timings if t.turn == turn]
+                if (
+                    self._stopping()
+                    or len(steps) != len(self._demo_lines)
+                    or any(
+                        t.extra.get("error") or t.extra.get("skipped") or t.extra.get("verdict") == "deny"
+                        for t in steps
+                    )
+                ):
+                    result.status, result.error = "unverified", "Could not confirm the folder demonstration."
+                else:
+                    result.status = "done"
+                    result.summary = self._done_summary or " ".join(self.said[-1:])
+                    self._progress(check="folder_guide" if self.cfg.guide else "folder_preview")
                 break
             if self._verify_only:
                 # Never ask the planner to replay an input whose effect is unknown.
