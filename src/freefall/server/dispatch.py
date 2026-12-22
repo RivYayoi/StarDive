@@ -717,11 +717,11 @@ class WireSink(Executor):
             return ExecResult(cmd, error="stale_target")
         if action and cmd.verb == "type" and action.after_click:
             item["after_click"] = action.after_click
-        if action and "target" in item and action.verified_through is not None:
-            # After confirmation, the Mac checks its own 1.5 s dispatch
-            # deadline from the last verified mapping. Coordinates and the
-            # model's source VIEW never move to an unchecked newer frame.
-            item["seq"] = item["frame_seq"] = action.verified_through.seq
+        if action and "target" in item:
+            verified = action.dispatch_frame(cmd, frame)
+            if verified is None:
+                return ExecResult(cmd, error="stale_target")
+            item["seq"] = item["frame_seq"] = verified.seq
         if self.stopping():
             # A stop or interrupt landed while the label went out: post nothing.
             return ExecResult(cmd, error=STOPPED_BEFORE_SEND)

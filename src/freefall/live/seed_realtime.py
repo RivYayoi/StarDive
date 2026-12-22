@@ -361,7 +361,16 @@ class SeedRealtimeBackend:
     @property
     def reply_pending(self) -> bool:
         r = self._replies
-        return bool(r.phase is _Phase.ACTIVE or r.batches or r.classifying or r.asr_open or r.trigger)
+        # A bare ASR start can be room noise. Local speech keeps the idle
+        # clock alive independently. Never discard words or an early reply.
+        return bool(
+            r.phase is _Phase.ACTIVE
+            or r.batches
+            or r.classifying
+            or r.trigger
+            or r.early
+            or (r.asr_open and not self._new_caption)
+        )
 
     @property
     def waiting_for_input(self) -> bool:

@@ -78,3 +78,35 @@ def test_steady_background_cannot_hold_open_the_cloud_stream():
         active = gate.audible(packet(1000))
     assert not active
     assert gate.audible(packet(8000))
+
+
+def test_room_noise_with_fan_ripple_and_isolated_taps_returns_to_standby():
+    gate = WakeBuffer()
+    room = [145, 176, 215, 187, 240, 180, 160, 197, 169, 206] * 12
+    room[42] = room[91] = 2450
+    tail = [gate.audible(packet(n)) for n in room]
+    assert not any(tail[-20:])
+    gate.reset()
+    for n in room:
+        assert gate.feed(packet(n)) is None
+    assert gate.feed(packet(45)) is None
+    for n in (1500, 2500):
+        assert gate.feed(packet(n)) is None
+    assert gate.feed(packet(1800)).endswith(b"".join(packet(n) for n in (45, 1500, 2500, 1800)))
+
+
+def test_empty_asr_start_cannot_pin_standby_but_partial_words_and_work_can():
+    from freefall.live.seed_realtime import SeedRealtimeBackend
+
+    backend = SeedRealtimeBackend(api_key=None, hosted_session="local-test")
+    asr = "conversation.item.input_audio_transcription."
+    backend._events({"type": asr + "started"})
+    assert not backend.reply_pending
+    backend._events({"type": asr + "delta", "delta": "打开"})
+    assert backend.reply_pending
+    backend._events({"type": asr + "completed", "transcript": "打开文件夹"})
+    assert backend.reply_pending
+    backend._events({"type": "response.created", "response_id": "test"})
+    assert backend.reply_pending
+    backend._events({"type": "response.done", "response_id": "test"})
+    assert not backend.reply_pending

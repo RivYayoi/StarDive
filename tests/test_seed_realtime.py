@@ -665,7 +665,8 @@ def test_hosted_expired_token_refreshes_on_next_start_but_quota_stops(peer, code
     asyncio.run(run())
 
 
-def test_raixis_live_session_stays_on_hosted_transport(peer, monkeypatch):
+@pytest.mark.parametrize("mode", ["drive", "guide", "background", "dry-run"])
+def test_raixis_live_session_stays_on_hosted_transport(peer, monkeypatch, mode):
     from freefall import raixis_auth
     from freefall.config import RAIXIS_REALTIME, RAIXIS_SEED, Config
     from freefall.live.seed_agent import SeedRealtimeAgent
@@ -684,6 +685,10 @@ def test_raixis_live_session_stays_on_hosted_transport(peer, monkeypatch):
             Config(provider=RAIXIS_SEED, live_provider=RAIXIS_REALTIME, stt="off", decider="fake"),
             ws=SimpleNamespace(send=send),
         )
+        s.mode = mode
+        s.modes.add(mode)
+        s.owner = True
+        s.consent = mode == "drive"
         try:
             peer.push("session.created")
             await s.live_start(RAIXIS_REALTIME)
@@ -694,8 +699,11 @@ def test_raixis_live_session_stays_on_hosted_transport(peer, monkeypatch):
             seed._Connect.assert_not_awaited()
             s.live.feed_audio(struct.pack("<h", 4000) * 1920)
             async with asyncio.timeout(2):
-                while not seed._Connect.await_count:
+                while not peer.sent:
                     await asyncio.sleep(0)
+            tools = {tool["name"] for tool in peer.sent[0]["session"]["tools"]}
+            assert ("cua_run_code" in tools) == (mode != "guide")
+            assert s.live.backend.playing is not None
             assert seed._Connect.await_args.kwargs["additional_headers"]["X-SeedDive-Session-Id"] == s.id
             assert any(e["type"] == "live.state" and e["data"]["on"] for e in emitted)
             peer.push("session.closed")

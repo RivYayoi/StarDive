@@ -35,10 +35,12 @@ class WakeBuffer:
     def audible(self, packet: bytes) -> bool:
         level = rms_dbfs(packet)
         self.levels.append(level)
-        # A second of near-constant energy is likely a fan or room tone.
-        # Carry the learned floor into standby to avoid reopening on the same hum.
-        if len(self.levels) == self.levels.maxlen and max(self.levels) - min(self.levels) < 4:
-            self.vad.noise_db = min(-24.0, sum(self.levels) / len(self.levels))
+        # Estimate a stable floor from one second, ignoring brief taps and
+        # dropouts. Keep the actual packet intact for speech and pre-roll.
+        if len(self.levels) == self.levels.maxlen:
+            levels = sorted(self.levels)
+            if levels[-6] - levels[5] < 6:
+                self.vad.noise_db = min(-24.0, levels[len(levels) // 2])
         return level > self.vad.threshold_db
 
 
