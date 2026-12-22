@@ -51,10 +51,29 @@ class HostedTasks:
         self.pending: Utterance | None = None
         self.ready: Utterance | None = None
         self.responding = False
+        self.audio = bytearray()
+        self.audio_overflow = False
         self.resume = asyncio.Event()
         self.resume.set()
 
+    def discard_output(self):
+        self.audio.clear()
+        self.audio_overflow = False
+        self.agent.agent_text = ""
+
+    def buffer_audio(self, pcm):
+        # A late tool call can invalidate the entire reply. Limit provisional
+        # PCM to 90 seconds, falling back to the caption rather than a suffix.
+        if self.audio_overflow:
+            return
+        if len(self.audio) + len(pcm) > 90 * 24000 * 2:
+            self.audio.clear()
+            self.audio_overflow = True
+            return
+        self.audio.extend(pcm)
+
     def clear(self):
+        self.discard_output()
         self.pending = self.ready = self.submitting = None
         self.responding = False
         self.resume.set()
@@ -69,6 +88,7 @@ class HostedTasks:
             self.resume.clear()
 
     def begin(self, from_speech):
+        self.discard_output()
         self.ready = self.pending if from_speech else None
         self.pending = None
         self.responding = False

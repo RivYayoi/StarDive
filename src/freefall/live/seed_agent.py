@@ -35,7 +35,7 @@ from .agent import (
 from .base import LiveEvent
 from .hosted_prompt import INSTRUCTIONS as HOSTED_INSTRUCTIONS, SUBMIT
 from .hosted_tasks import HostedTasks
-from .local_wake import IDLE_SECONDS, PACKET, WakeBuffer
+from .local_wake import IDLE_SECONDS, PACKET, VoiceContextChanged, WakeBuffer
 from .cua import RUN, SPEC, compile_calls, tool_description
 from .seed_context import INSPECT, inspect_view, session_context, shared_cursor
 from ..windows_timing import mark as timeline_mark
@@ -438,6 +438,7 @@ class SeedRealtimeAgent(LiveAgent):
         self.hosted = HostedTasks(self) if self._wake else None
         self._last_activity = 0.0
         self._generation = 0
+        self._memory_revoked = False
         self._pending_limit = MAX_PENDING_PCM
         if self._wake:
             self.audio_q = asyncio.Queue(maxsize=1500)
@@ -509,9 +510,8 @@ class SeedRealtimeAgent(LiveAgent):
             )
         if self.hosted:
             tools = [SUBMIT]
-            instructions = HOSTED_INSTRUCTIONS + "\n" + session_context(self.s)
         live_context = getattr(self.s, "live_context", None)
-        extra = live_context() if callable(live_context) else ""
+        extra = live_context() if not self.hosted and callable(live_context) else ""
         if extra:
             instructions += "\n\n" + extra
         self.probe = SeedTrace(self.s, self.s.clock.now())
@@ -534,7 +534,7 @@ class SeedRealtimeAgent(LiveAgent):
         )
         if self._wake:
             self.backend.voice_context = self.s.voice_context
-            self._instructions, self._tools = instructions, tools
+            self._tools = tools
             self.metrics.started_t = self.s.clock.now()
             self._initial_seq = self.s.ring.seq
             self.loops = [asyncio.create_task(self._run(self._listen_local))]
@@ -600,18 +600,46 @@ class SeedRealtimeAgent(LiveAgent):
         self._mic_ready.set()
         super().feed_audio(pcm)
 
+    def revoke_memory(self):
+        self._memory_revoked = True
+        self.hosted.clear()
+        self._wake.reset()
+
+    def _voice_instructions(self):
+        # Rebuild immediately before each session.create, including a rejected
+        # resume. Memory and the frontmost application can change in standby.
+        if self._opening_sid != self.s.voice_session_id:
+            raise VoiceContextChanged
+        base = HOSTED_INSTRUCTIONS + "\n" + session_context(self.s)
+        extra = self.s.live_context()
+        return base + ("\n\n" + extra if extra else "")
+
     async def _open_voice(self):
         # The capture callback continues queuing live samples during authentication.
         self._pending_limit = WAKE_PENDING_PCM
         self.hosted.clear()
         self._forget()
-        self.backend.require_user_turns()
-        # Hosted streams also need interruption filtering while the Mac
-        # drains already-generated audio, even with standard safety review.
-        self.backend.playing = lambda: self.s.clock.now() < self.playing_until
-        if self._jev:
-            self.backend.classify_interruption = self._classify_interruption
-        await self.backend.connect(self._instructions, self._tools)
+        # No audio has been sent yet. Retry the handshake once if a concurrent
+        # memory change retired the selected dialog. Never replay an active turn.
+        for attempt in range(2):
+            self._memory_revoked = False
+            self._opening_sid = self.s.voice_session_id
+            self.backend.require_user_turns()
+            self.backend.playing = lambda: self.s.clock.now() < self.playing_until
+            if self._jev:
+                self.backend.classify_interruption = self._classify_interruption
+            self.backend.bind_voice_session(self._opening_sid)
+            try:
+                await self.backend.connect(self._voice_instructions, self._tools)
+            except VoiceContextChanged:
+                if attempt:
+                    raise
+                continue
+            if self._opening_sid == self.s.voice_session_id:
+                break
+            await self.backend.close()
+        else:
+            raise VoiceContextChanged
         if self.s.live is not self or self.s.mode != self._mode or self.s.guard_tripped():
             raise RuntimeError("Live scope changed during wake")
         self._last_activity = time.monotonic()
@@ -625,7 +653,10 @@ class SeedRealtimeAgent(LiveAgent):
             and (
                 not self.backend.reply_pending
                 or self.backend.partial_input_only
-                or (time.monotonic() - self._last_activity >= 15 and self.backend.orphaned_input)
+                or (
+                    time.monotonic() - self._last_activity >= 15
+                    and (self.backend.orphaned_input or getattr(self.backend, "response_id", ""))
+                )
             )
             and self.s.clock.now() >= self.playing_until
             and self._pending_bytes <= MAX_PENDING_PCM
@@ -639,12 +670,16 @@ class SeedRealtimeAgent(LiveAgent):
             await self.hosted.resume.wait()
 
     async def _sleep_voice(self):
+        stalled = self.backend.reply_pending
         self.hosted.clear()
         pumps = self.loops[1:]
         del self.loops[1:]
         for task in pumps:
             task.cancel()
         await asyncio.gather(*pumps, return_exceptions=True)
+        if stalled:
+            self._record("voice_context_reset" if self._memory_revoked else "voice_reply_timeout")
+            await self.s.emit("live.activity", who="agent", active=False, interrupted=True, cancel_actions=False)
         self._pending_limit = WAKE_PENDING_PCM
         await self.backend.close()
         self._forget()
@@ -660,13 +695,16 @@ class SeedRealtimeAgent(LiveAgent):
                 async with asyncio.timeout(0.25 if active else None):
                     chunk = await self.audio_q.get()
             except TimeoutError:
-                if self._can_sleep():
+                if self._memory_revoked or self._can_sleep():
                     await self._sleep_voice()
                     active = False
                 continue
             if not chunk or self._pending_bytes > self._pending_limit:
                 raise RuntimeError("Voice wake backlog")
             self._pending_bytes -= len(chunk)
+            if active and self._memory_revoked:
+                await self._sleep_voice()
+                active = False
             if generation != self._generation:
                 partial.clear()
                 generation = self._generation
@@ -1047,6 +1085,8 @@ class SeedRealtimeAgent(LiveAgent):
         return verdict
 
     async def _on_event(self, ev: LiveEvent) -> None:
+        if self._memory_revoked:
+            return
         if self._wake and ev.kind not in ("closed", "error", "usage", "unprompted"):
             self._last_activity = time.monotonic()
         if self.closed or self.s.live is not self:
@@ -1099,19 +1139,33 @@ class SeedRealtimeAgent(LiveAgent):
                 self.hosted.begin(ev.args.get("from_speech"))
                 if ev.args.get("continuation"):
                     self.hosted.responding = True
-            elif ev.kind in ("audio_out", "transcript_out") and self.hosted.responding:
-                return  # Only the planner can report the result of a submitted task.
+            elif ev.kind in ("audio_out", "transcript_out"):
+                # Until response.done a tool can still supersede this output.
+                if not self.hosted.responding and not self.heard_stop:
+                    if ev.kind == "transcript_out":
+                        self.agent_text = (ev.text if ev.replace else self.agent_text + ev.text)[-TRANSCRIPT_CHARS:]
+                    elif self.speak:
+                        self.hosted.buffer_audio(ev.audio)
+                return
             elif ev.kind == "tool_call":
+                self.hosted.discard_output()
+                self.hosted.responding = True
                 if ev.name != SUBMIT.name or self._superseded:
                     await self._reply(ev, {"ok": False, "error": "unsupported_voice_tool"})
                     return
-                self.hosted.responding = True
                 await super()._on_event(ev)
                 return
             elif ev.kind == "turn_complete":
                 if not self.hosted.responding:
                     self.hosted.ready = None
                     self.hosted.resume.set()
+                    audio = bytes(self.hosted.audio)
+                    self.hosted.audio.clear()
+                    generation = self._generation
+                    for i in range(0, len(audio), 24000):
+                        if generation != self._generation or self.closed or self.s.live is not self:
+                            return
+                        await super()._on_event(LiveEvent("audio_out", audio=audio[i : i + 24000]))
             elif ev.kind in ("interrupted", "playback_interrupted"):
                 self.hosted.clear()
                 self.playing_until = NOT_PLAYING

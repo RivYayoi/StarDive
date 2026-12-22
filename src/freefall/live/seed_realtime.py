@@ -28,7 +28,7 @@ from ..config import SEED_REALTIME, ws_proxy
 from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage, resample_pcm16
-from .local_wake import VoiceContext
+from .local_wake import VoiceContext, VoiceContextChanged
 
 _URL = "wss://openspeech.bytedance.com/api/v3/realtime"
 _MODEL = SEED_REALTIME.partition(":")[2]
@@ -461,12 +461,17 @@ class SeedRealtimeBackend:
             self._observe(kind)
         return event
 
-    async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
+    def bind_voice_session(self, sid: str) -> None:
+        if not self._hosted_session or self._ws is not None:
+            raise ValueError("Cannot rebind an active or direct voice connection")
+        self._hosted_session = sid
+
+    async def connect(self, system: str | Callable[[], str], tools: Sequence[ToolSpec]) -> None:
         payload = {
             "type": "session.create",
             "session": {
                 "model": self.model,
-                "instructions": system,
+                "instructions": "",
                 "audio": {
                     "input": {"format": {"type": "pcm", "rate": 16000}},
                     "output": {
@@ -504,15 +509,15 @@ class SeedRealtimeBackend:
                     close_timeout=2,
                 )
                 resume_owner = None
+                context = ""
                 if self.voice_context and getattr(ws, "subprotocol", None) == "raixis.context.v1":
                     status = await self._receive(ws)
                     if status["type"] != "raixis.context" or type(status.get("resuming")) is not bool:
                         raise ValueError("Invalid voice context")
-                    payload["session"]["instructions"] += self.voice_context.restore(
-                        status["owner"], status["resuming"]
-                    )
+                    context = self.voice_context.restore(status["owner"], status["resuming"])
                     if status["resuming"]:
                         resume_owner = status["owner"]
+                payload["session"]["instructions"] = (system() if callable(system) else system) + context
                 await ws.send(json.dumps(payload))
                 while True:
                     event = await self._receive(ws)
@@ -525,7 +530,9 @@ class SeedRealtimeBackend:
                             or event.get("resuming") is not False
                         ):
                             raise ValueError("Unexpected voice resume fallback")
-                        payload["session"]["instructions"] = system + self.voice_context.restore(resume_owner, False)
+                        payload["session"]["instructions"] = (
+                            system() if callable(system) else system
+                        ) + self.voice_context.restore(resume_owner, False)
                         resume_owner = None
                         await ws.send(json.dumps(payload))
                         continue
@@ -536,6 +543,8 @@ class SeedRealtimeBackend:
                         return
                     if kind in ("error", "session.closed"):
                         break
+        except VoiceContextChanged:
+            raise
         except InvalidStatus as exc:
             code = exc.response.status_code
             if self._hosted_session and code in (401, 403):

@@ -400,7 +400,7 @@ def test_late_fragment_does_not_replay_completed_task(monkeypatch, words):
 
 
 @pytest.mark.parametrize("mode", ["drive", "background", "guide", "dry-run"])
-@pytest.mark.parametrize("status", ["ready", "ambiguous", "stale", "pending", "shortcut"])
+@pytest.mark.parametrize("status", ["ready", "ambiguous", "stale", "pending", "missing_proof", "shortcut"])
 @pytest.mark.parametrize("scope", ["app", "screen"])
 def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
     from io import BytesIO
@@ -450,7 +450,7 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
                     if actions:
                         assert data["directory_token"] == "dir_fixture"
                         return dict(
-                            directory_status="pending" if status == "pending" else "opened",
+                            directory_status={"pending": "pending", "missing_proof": "missing"}.get(status, "opened"),
                             directory_token="dir_fixture",
                             elements=[],
                             frame=[1280, 831],
@@ -461,7 +461,7 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
                     elif mode == "background":
                         assert data["directory_gesture"] == "double"
                     return dict(
-                        directory_status="ready" if status in ("pending", "shortcut") else status,
+                        directory_status="ready" if status in ("pending", "missing_proof", "shortcut") else status,
                         directory_token="dir_fixture",
                         frame=[1280, 831],
                         elements=[dict(n=1, role="AXTextField", value="归档", x=150, y=110, w=40, h=16)],
@@ -480,7 +480,7 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
             await asyncio.wait_for(s.job, 5)
             assert queries and not model.calls
             updates = [d for k, d in events if k == "task.updated"]
-            if status == "pending" and mode in ("drive", "background"):
+            if status == "missing_proof" and mode in ("drive", "background"):
                 visual.assert_awaited_once()
             else:
                 visual.assert_not_awaited()
@@ -489,7 +489,10 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
                 assert verbs == (["point"] if mode == "guide" else ["click", "press"])
                 assert all(cmd["open_folder"] == {"table": "dir_fixture", "n": 1} for cmd in actions)
                 assert updates[-1]["state"] == "done"
-            elif status in ("pending", "ready"):
+            elif status == "pending" and mode in ("drive", "background"):
+                assert len(actions) == 1 and len(queries) == 2
+                assert not any(k == "say" and "已打开" in d.get("text", "") for k, d in events)
+            elif status in ("pending", "missing_proof", "ready"):
                 assert len(actions) == 1
                 assert actions[0]["open_folder"] == {"table": "dir_fixture", "n": 1}
                 assert actions[0]["line"].startswith("point " if mode == "guide" else "double ")
@@ -498,5 +501,129 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
             else:
                 assert not actions
                 assert updates[-1]["needs_input"] is True
+
+    asyncio.run(run())
+
+
+def test_stalled_response_releases_input_and_returns_to_local_listening(monkeypatch):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, messages):
+            s.job = asyncio.create_task(asyncio.Event().wait())
+            agent = s.live
+            peer.push(ASR + "completed", text="进展如何")
+            peer.push("response.created", response_id="stalled")
+            await until(lambda: agent.backend.response_id and agent.holding_input())
+            agent._last_activity -= 6
+            assert not agent._can_sleep()
+            agent._last_activity -= 20
+            assert agent._can_sleep()
+            await until(lambda: any(e["type"] == "session.close" for e in peer.sent))
+            peer.push("session.closed")
+            await until(lambda: not agent.holding_input())
+            assert s.live is agent and not s.job.done()
+            assert any(k == "live.activity" and not d["active"] and d["who"] == "agent" for k, d in messages)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("tool", [False, True])
+def test_output_before_tool_is_only_published_for_a_conversation(monkeypatch, tool):
+    import base64
+
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, events):
+            s.voice_context.restore("owner", False)
+            monkeypatch.setattr(s, "start", AsyncMock(return_value={"task_id": 42}))
+            monkeypatch.setattr(s, "emit_media", AsyncMock())
+            s.live.speak = True
+            peer.push(ASR + "completed", text="打开归档文件夹" if tool else "暗号是什么")
+            peer.push("response.created", response_id="r1")
+            peer.push("response.output_text.done", response_id="r1", text="示例回答")
+            peer.push("response.output_audio.delta", response_id="r1", delta=base64.b64encode(bytes(960)).decode())
+            await until(lambda: peer.incoming.empty())
+            assert not s.emit_media.called
+            assert not any(d.get("text") == "示例回答" for _, d in events)
+            if tool:
+                call(peer, 1, op="start")
+                assert (await result(peer))["ok"]
+            peer.push("response.done", response_id="r1")
+            await until(
+                lambda: any(k == "live.activity" and d["who"] == "agent" and not d["active"] for k, d in events)
+            )
+            assert s.emit_media.await_count == int(not tool)
+            assert (("assistant", "示例回答") in s.voice_context.turns) == (not tool)
+            assert any(d.get("text") == "示例回答" for _, d in events) == (not tool)
+
+    asyncio.run(run())
+
+
+def test_wake_refreshes_memory_and_does_not_resume_cleared_dialog(monkeypatch):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, _):
+            peer.push("session.closed")
+            await s.live_stop()
+            s.set_memory("fixture-old-preference")
+            await s.live_start(RAIXIS_REALTIME)
+            before = peer.sent[0]["session"]
+            old_sid = s.live.backend._hosted_session
+            s.set_memory("")
+            s.set_memory("fixture-new-preference")
+            peer.push("session.created")
+            s.live.feed_audio(struct.pack("<h", 2500) * 1920)
+            await until(lambda: len([e for e in peer.sent if e["type"] == "session.create"]) == 2)
+            latest = [e["session"] for e in peer.sent if e["type"] == "session.create"][-1]
+            assert before is not latest
+            assert "fixture-old-preference" not in latest["instructions"]
+            assert "fixture-new-preference" in latest["instructions"]
+            assert s.live.backend._hosted_session != old_sid
+
+    asyncio.run(run())
+
+
+def test_memory_revoked_during_negotiation_retries_before_sending_audio(monkeypatch):
+    async def run():
+        async with hosted(monkeypatch) as (s, first, _):
+            first.push("session.closed")
+            await s.live_stop()
+            s.set_memory("fixture-secret")
+            await s.live_start(RAIXIS_REALTIME)
+            awaiting, fresh = Peer(), Peer()
+            awaiting.subprotocol = "raixis.context.v1"
+            connect = AsyncMock(side_effect=[awaiting, fresh])
+            monkeypatch.setattr(seed, "_Connect", connect)
+            s.live.feed_audio(struct.pack("<h", 2800) * 1920)
+            await until(lambda: connect.await_count == 1)
+            s.set_memory("")
+            awaiting.push("raixis.context", owner="owner", resuming=True)
+            fresh.push("session.created")
+            try:
+                await until(lambda: len(fresh.sent) > 1)
+                assert awaiting.closed and not awaiting.sent
+                assert fresh.sent[1]["type"] == "input_audio_buffer.append"
+                assert "fixture-secret" not in fresh.sent[0]["session"]["instructions"]
+                assert (
+                    len({c.kwargs["additional_headers"]["X-SeedDive-Session-Id"] for c in connect.await_args_list}) == 2
+                )
+            finally:
+                fresh.push("session.closed")
+                awaiting.push("session.closed")
+
+    asyncio.run(run())
+
+
+def test_clearing_memory_retires_active_dialog_but_keeps_listener(monkeypatch):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, _):
+            agent = s.live
+            s.set_memory("fixture-preference")
+            s.set_memory("")
+            await until(lambda: any(e["type"] == "session.close" for e in peer.sent))
+            peer.push("session.closed")
+            await until(lambda: agent.backend._ws is None)
+            assert s.live is agent
+            peer.push("session.created")
+            agent.feed_audio(struct.pack("<h", 3000) * 1920)
+            await until(lambda: len([e for e in peer.sent if e["type"] == "session.create"]) == 2)
+            assert s.live is agent
 
     asyncio.run(run())

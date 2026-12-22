@@ -360,6 +360,7 @@ class Session:
         self.local = ws is None
         self.cfg = cfg
         self.id = "s_" + uuid.uuid4().hex
+        self.voice_session_id = self.id
         self.voice_context = VoiceContext()
         self._conversation_tasks = {}
         self.clock = SessionClock()
@@ -1513,7 +1514,14 @@ class Session:
     def set_memory(self, text):
         if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
             raise ValueError("invalid memory")
-        self.memory = text.strip()
+        updated = text.strip()
+        if self.memory and self.memory != updated:
+            # A provider dialog can retain its original instructions. Never
+            # attach an obsolete memory snapshot to a future wake.
+            self.voice_session_id = "s_" + uuid.uuid4().hex
+            if not updated and isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None):
+                self.live.revoke_memory()
+        self.memory = updated
         if not self.memory:
             self._history.clear()
 
@@ -2584,7 +2592,7 @@ class Session:
                         raise ValueError("Raixis realtime requires a Raixis planner")
                     if self.capture_mode == "app" and not self.target_app:
                         raise ValueError("Select an app to share before starting Seed-Realtime")
-                options = {"session_id": self.id} if candidate == RAIXIS_REALTIME else {}
+                options = {"session_id": self.voice_session_id} if candidate == RAIXIS_REALTIME else {}
                 backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms, **options)
                 grounder = None
                 if cfg.grounder:

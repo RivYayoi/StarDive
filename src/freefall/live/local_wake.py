@@ -9,6 +9,10 @@ PACKET = 960  # 20 ms
 IDLE_SECONDS = 5.0
 
 
+class VoiceContextChanged(Exception):
+    """The desktop retired a dialog before any audio was uploaded."""
+
+
 class WakeBuffer:
     """Keep half a second, including low-energy consonants before threshold crossing."""
 
