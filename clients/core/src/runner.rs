@@ -68,7 +68,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--brain" => a.brain = value()?,
             arg if matches!(arg.split('=').next(), Some("--provider" | "--model")) => {
                 return Err(format!(
-                    "Start the brain with --provider PROVIDER:MODEL to select the model.\n\
+                    "Sign in with a Raixis account and select a model on the brain with --provider raixis:MODEL.\n\
                      Use --brain URL to connect this client to a running brain.\n{USAGE}"
                 ));
             }
@@ -945,7 +945,9 @@ mod tests {
         for flag in ["--provider", "--model"] {
             for arg in [flag.to_owned(), format!("{flag}=sample-value")] {
                 let err = parse_args(&s(&["--fake", &arg, "sample-value"])).unwrap_err();
-                assert!(err.contains("--provider PROVIDER:MODEL"));
+                assert!(err.contains("Raixis account"));
+                assert!(err.contains("--provider raixis:MODEL"));
+                assert!(!err.contains("PROVIDER:MODEL"));
                 assert!(err.contains("--brain URL"));
                 assert!(err.contains(USAGE));
                 assert!(!err.contains("sample-value"));
