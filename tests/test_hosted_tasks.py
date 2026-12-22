@@ -486,6 +486,7 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
             assert (await result(peer))["ok"]
             await asyncio.wait_for(s.job, 5)
             assert queries and not model.calls
+            assert not s._conversation_tasks
             updates = [d for k, d in events if k == "task.updated"]
             if status == "missing_proof" and mode in ("drive", "background"):
                 visual.assert_awaited_once()

@@ -1519,8 +1519,13 @@ class Session:
             # A provider dialog can retain its original instructions. Never
             # attach an obsolete memory snapshot to a future wake.
             self.voice_session_id = "s_" + uuid.uuid4().hex
-            if not updated and isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None):
-                self.live.revoke_memory()
+            if not updated:
+                # A cold provider can otherwise recover erased information from
+                # a prior reply or from a task that completes after revocation.
+                self.voice_context.reset_history()
+                self._conversation_tasks.clear()
+                if isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None):
+                    self.live.revoke_memory()
         self.memory = updated
         if not self.memory:
             self._history.clear()
