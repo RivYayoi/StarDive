@@ -187,6 +187,7 @@ private func makeEditionState(edition: AppEdition, seed: (UserDefaults) -> Void 
     #expect(Disclosure.deciderCompany(state.resolvedDecider(configured)) == nil)
     state.chooseModel("OpenAI")
     #expect(state.resolvedDecider(" STRUCTURED: Raixis:fixture") == "local")
+    #expect(state.resolvedDecider("raixis-jev:jev-latest") == "local")
     #expect(state.resolvedDecider("structured:gemini:fixture") == "structured:gemini:fixture")
     state.autoStartBrain = false
     #expect(state.resolvedDecider(configured) == old)
@@ -194,4 +195,43 @@ private func makeEditionState(edition: AppEdition, seed: (UserDefaults) -> Void 
     state.brainReportsDecider = old
     #expect(state.deciderSpec == old)
     #expect(state.recipients(includeLive: false).contains("Raixis"))
+}
+
+@MainActor
+@Test func officialLaunchDoesNotAdoptExternalServiceOrOverwriteSourceSettings() {
+    let suite = "com.starixs.StarDive.edition-roundtrip.\(UUID().uuidString)"
+    let store = UserDefaults(suiteName: suite)!
+    defer { store.removePersistentDomain(forName: suite) }
+    for provider in ["Local", "OpenAI"] {
+        store.set(provider, forKey: "provider")
+        store.set("fixture-model", forKey: "model")
+        store.set("wss://example.invalid/v1/session", forKey: "brainURL")
+        store.set(false, forKey: "autoStartBrain")
+
+        let release = AppState(store: store, edition: .official)
+        #expect(release.provider == RaixisAccount.providerName)
+        #expect(release.brainURL == StarDive.defaultBrainURL)
+        #expect(release.autoStartBrain)
+        #expect(release.keyAccountsForBrain.isEmpty)
+        release.model = "fixture-official"
+        #expect(AppState(store: store, edition: .official).model == "fixture-official")
+
+        let source = AppState(store: store, edition: .openSource)
+        #expect(source.provider == provider)
+        #expect(source.model == "fixture-model")
+        #expect(!source.needsRaixisSignIn)
+        #expect(source.brainURL == "wss://example.invalid/v1/session")
+        #expect(!source.autoStartBrain)
+    }
+}
+
+@MainActor
+@Test func officialServiceIgnoresUnmanagedLoopbackAndRequiresOwnerProof() throws {
+    let state = makeEditionState(edition: .official) { d in
+        d.set("ws://localhost:9999/custom", forKey: "brainURL")
+    }
+    #expect(state.brainURL == StarDive.defaultBrainURL)
+    state.openSession(at: try #require(URL(string: "wss://example.invalid/v1/session")))
+    #expect(state.session == nil)
+    #expect(state.status == .unreachable(BrainLaunch.ownBrainMissingNote))
 }

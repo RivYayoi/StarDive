@@ -1806,6 +1806,25 @@ class Session:
         self.validate_mode(mode or self.mode)
         hosted = self.live.hosted if isinstance(self.live, SeedRealtimeAgent) else None
 
+        async def check_access(*, instant):
+            before = (self.job, self._fresh_cutoff, self._frame_generation, self.target_app, self.mode)
+            spec = provider or self.cfg.provider
+            if instant:
+                # An official owner session may outlive sign-out. Local shortcuts
+                # skip the planner, so check account and overrides here too.
+                await asyncio.to_thread(raixis_auth.require_official_operation, spec, decider)
+            else:
+                await self._require_key_async(spec)
+            self.idle()
+            if self._closed or before != (
+                self.job,
+                self._fresh_cutoff,
+                self._frame_generation,
+                self.target_app,
+                self.mode,
+            ):
+                raise ValueError("session changed while checking provider")
+
         def validate_voice():
             # Only the live tool task can present this capability. Never accept
             # a request body, a replay, or a model-authored task as speech.
@@ -1887,6 +1906,8 @@ class Session:
             ):
                 from ..windows_timing import mark
 
+                if raixis_auth.is_official_build():
+                    await check_access(instant=True)
                 mark("instant_match", verb=intent.kind)
                 validate_voice()
                 started = self.start_instant(
@@ -1897,11 +1918,7 @@ class Session:
                         self.voice_context.remember("typed", text)
                     self._conversation_tasks[started["task_id"]] = self.voice_context.owner
                 return started
-        before = (self.job, self._fresh_cutoff, self._frame_generation, self.target_app, self.mode)
-        await self._require_key_async(provider or self.cfg.provider)
-        self.idle()
-        if self._closed or before != (self.job, self._fresh_cutoff, self._frame_generation, self.target_app, self.mode):
-            raise ValueError("session changed while checking provider")
+        await check_access(instant=False)
         validate_voice()
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.

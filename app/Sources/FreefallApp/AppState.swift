@@ -214,7 +214,12 @@ final class AppState: ObservableObject {
             }
         }
     }
-    @Published var brainURL: String { didSet { if brainURL != oldValue { endDoubaoLive() }; defaults.set(brainURL, forKey: "brainURL") } }
+    @Published var brainURL: String {
+        didSet {
+            if brainURL != oldValue { endDoubaoLive() }
+            if edition == .openSource { defaults.set(brainURL, forKey: "brainURL") }
+        }
+    }
     @Published var provider: String {
         willSet {
             guard provider != newValue else { return }
@@ -224,6 +229,7 @@ final class AppState: ObservableObject {
             endDoubaoLive(next: BrainLaunch.spec(provider: newValue, model: model, edition: edition))
         }
         didSet {
+            guard edition == .openSource else { return }
             defaults.set(provider, forKey: "provider")
             if !pickingFirstModel { providerPickedForMe = false }  // the user chose: never picked again
         }
@@ -231,6 +237,10 @@ final class AppState: ObservableObject {
     @Published var model: String {
         willSet { if model != newValue { endDoubaoLive(next: BrainLaunch.spec(provider: provider, model: newValue, edition: edition)) } }
         didSet {
+            if edition == .official {
+                if usesRaixis { defaults.set(model, forKey: "officialModel") }
+                return
+            }
             defaults.set(model, forKey: "model")
             if !pickingFirstModel { providerPickedForMe = false }  // a typed model is kept at the next launch too
         }
@@ -244,8 +254,8 @@ final class AppState: ObservableObject {
     /// so a better one found later (a Codex sign-in, a pulled Ollama model)
     /// may replace it. Any choice the user makes clears it.
     var providerPickedForMe: Bool {
-        get { defaults.object(forKey: "providerPickedForMe") as? Bool ?? false }
-        set { defaults.set(newValue, forKey: "providerPickedForMe") }
+        get { edition == .openSource && defaults.bool(forKey: "providerPickedForMe") }
+        set { if edition == .openSource { defaults.set(newValue, forKey: "providerPickedForMe") } }
     }
     var pickingFirstModel = false
     @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .background } } }
@@ -384,7 +394,12 @@ final class AppState: ObservableObject {
     /// Shows the disclosure window (set by the app delegate).
     var showDisclosure: () -> Void = {}
 
-    @Published var autoStartBrain: Bool { didSet { if autoStartBrain != oldValue { endDoubaoLive() }; defaults.set(autoStartBrain, forKey: "autoStartBrain") } }
+    @Published var autoStartBrain: Bool {
+        didSet {
+            if autoStartBrain != oldValue { endDoubaoLive() }
+            if edition == .openSource { defaults.set(autoStartBrain, forKey: "autoStartBrain") }
+        }
+    }
     /// Settings > Startup: check GitHub for a signed newer release once a day.
     /// Off by default: until it is on, or the user clicks "Check for Updates...",
     /// StarDive makes no update request. It only tells; it never downloads by itself.
@@ -988,41 +1003,29 @@ final class AppState: ObservableObject {
             companion = CompanionSettings.load(from: d)
         }
         mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
-        brainURL = d.string(forKey: "brainURL") ?? StarDive.defaultBrainURL
+        brainURL = edition == .official ? StarDive.defaultBrainURL
+            : (d.string(forKey: "brainURL") ?? StarDive.defaultBrainURL)
         localModelBaseURL = d.string(forKey: "localModelBaseURL") ?? ""
         let initialProvider: String
-        if let saved = d.string(forKey: "provider") {
+        if edition == .official {
+            // Both apps can share a preferences domain. Keep the source build's
+            // provider and model intact, including on sign-in and relaunch.
+            initialProvider = RaixisAccount.providerName
+            let legacy = d.string(forKey: "provider") == initialProvider ? d.string(forKey: "model") : nil
+            model = d.string(forKey: "officialModel") ?? legacy
+                ?? ModelChoice.preselectedModel(provider: initialProvider, edition: edition)
+        } else if let saved = d.string(forKey: "provider") {
             let normalized = saved == "Doubao (Ark)" ? Doubao.name : saved
-            if edition.allows(providerName: normalized) {
-                let selected = BrainLaunch.provider(named: normalized, edition: edition)
-                initialProvider = selected.name
-                model = d.string(forKey: "model") ?? selected.defaultModel
-            } else {
-                let fallback = edition.fallbackProvider
-                let fallbackModel = ModelChoice.preselectedModel(provider: fallback, edition: edition)
-                initialProvider = fallback
-                model = fallbackModel
-                d.set(fallback, forKey: "provider")
-                d.set(fallbackModel, forKey: "model")
-            }
+            let selected = BrainLaunch.provider(named: normalized, edition: edition)
+            initialProvider = selected.name
+            model = d.string(forKey: "model") ?? selected.defaultModel
         } else if Self.existingInstall(d) {
-            if edition.supportsOpenAI {
-                // An install from before the first-model pick saved the provider
-                // only when it changed: its implicit choice was OpenAI. Keep it
-                // (and save it), so the consent it gave names the same company.
-                let kept = d.string(forKey: "model") ?? "gpt-6-luna"
-                initialProvider = "OpenAI"
-                model = kept
-                d.set("OpenAI", forKey: "provider")
-                d.set(kept, forKey: "model")
-            } else {
-                let fallback = edition.fallbackProvider
-                let fallbackModel = ModelChoice.preselectedModel(provider: fallback, edition: edition)
-                initialProvider = fallback
-                model = fallbackModel
-                d.set(fallback, forKey: "provider")
-                d.set(fallbackModel, forKey: "model")
-            }
+            // Before the first-model pick, an implicit source provider meant OpenAI.
+            let kept = d.string(forKey: "model") ?? "gpt-6-luna"
+            initialProvider = "OpenAI"
+            model = kept
+            d.set("OpenAI", forKey: "provider")
+            d.set(kept, forKey: "model")
         } else {
             // Never chosen: the first model that works with what is already on
             // this Mac (saved keys now; the Codex and Ollama checks refine it
@@ -1058,7 +1061,7 @@ final class AppState: ObservableObject {
         realtimeOnWake = d.string(forKey: "realtimeOnWake")
         seedRealtime = edition.allows(providerName: Doubao.name) ? d.bool(forKey: "seedRealtime") : false
         doubaoLive = d.object(forKey: "doubaoLive") as? Bool ?? (initialProvider == RaixisAccount.providerName)
-        autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
+        autoStartBrain = edition == .official || (d.object(forKey: "autoStartBrain") as? Bool ?? true)
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
         voiceLocal = d.bool(forKey: "voiceLocal")
         voiceLanguage = d.string(forKey: "voiceLanguage") ?? ""
@@ -1199,7 +1202,7 @@ final class AppState: ObservableObject {
         let vendor = spec.lowercased().split(separator: ":", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { $0 != "structured" }
-        return vendor == "raixis" || vendor == "raixis-realtime" ? "local" : spec
+        return vendor == "raixis" || vendor == "raixis-realtime" || vendor == "raixis-jev" ? "local" : spec
     }
 
     var deciderSpec: String? {
@@ -1655,10 +1658,8 @@ final class AppState: ObservableObject {
             // Only the brain this app started, at the address it bound.
             cfg.brainURL = own.url
             cfg.ownerToken = own.token
-        } else if autoStartBrain, BrainLaunch.localEndpoint(url.absoluteString) != nil {
-            // Auto-start on and a local address, but no brain of ours to prove
-            // itself (it exited, or never started): never fall back to a
-            // session without the proof.
+        } else if edition == .official || (autoStartBrain && BrainLaunch.localEndpoint(url.absoluteString) != nil) {
+            // Managed connections must never fall back to an unverified service.
             let why = BrainLaunch.ownBrainMissingNote
             brainNote = why
             status = .unreachable(why)

@@ -341,17 +341,21 @@ struct SettingsView: View {
     var brainSection: some View {
         PreferenceGroup(tr("运行服务", "Desktop service"), icon: "network") {
             PreferenceRow(tr("连接地址", "Service address")) {
-                TextField("ws://127.0.0.1:8765/v1/session", text: $state.brainURL).font(T.mono)
-                    .modifier(SeedField()).frame(width: 271).onSubmit { state.connect() }
+                if state.edition == .openSource {
+                    TextField("ws://127.0.0.1:8765/v1/session", text: $state.brainURL).font(T.mono)
+                        .modifier(SeedField()).frame(width: 271).onSubmit { state.connect() }
+                } else {
+                    Text(tr("由 StarDive 自动管理本机服务", "Local service managed by StarDive"))
+                }
                 if case .unreachable = state.status { Button(tr("重试","Retry")) { state.connect() } }
             }
             if let note = state.brainNote { PreferenceHint(note).textSelection(.enabled) }
-            PreferenceSwitch(tr("自动启动本机服务", "Start the local service automatically"),
-                             RaixisAccount.isRaixisOnly(edition: state.edition)
-                                 ? tr("自动启动并管理本机 StarDive 服务。", "Start and manage the local StarDive service automatically.")
-                                 : tr("仅向本应用启动的本机服务提供选定的密钥。自行启动的服务需单独配置。",
-                                      "Only the local service started by this app receives the selected keys. Other services need their own credentials."),
-                             $state.autoStartBrain)
+            if state.edition == .openSource {
+                PreferenceSwitch(tr("自动启动本机服务", "Start the local service automatically"),
+                                 tr("仅向本应用启动的本机服务提供选定的密钥。自行启动的服务需单独配置。",
+                                    "Only the local service started by this app receives the selected keys. Other services need their own credentials."),
+                                 $state.autoStartBrain)
+            }
         }
     }
 

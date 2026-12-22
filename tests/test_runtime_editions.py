@@ -180,3 +180,59 @@ def test_key_env_error_does_not_echo_argument(monkeypatch, empty_config, capsys)
     assert cli.main(["serve", "--config", str(empty_config), "--key-env", "openai=example-synthetic"]) == 2
     err = capsys.readouterr().err
     assert "--key-env" in err and "example-synthetic" not in err
+
+
+@pytest.mark.parametrize("official", [True, False])
+def test_instant_desktop_task_after_signout(monkeypatch, empty_config, official):
+    """The app can stay connected after sign-out. Recheck before dispatching local shortcuts."""
+    from types import SimpleNamespace
+
+    from brain_host import as_brain_host
+
+    as_brain_host(monkeypatch, "macos")
+    monkeypatch.setenv("STARDIVE_EDITION", "official" if official else "opensource")
+    login = Mock(return_value=False)
+    monkeypatch.setattr(raixis_auth, "is_logged_in", login)
+
+    async def run():
+        s = Session(Config(data_dir=str(empty_config.parent)), ws=SimpleNamespace())
+        s.platform = "macos"
+        s.mode = "dry-run"
+        s.modes.add(s.mode)
+        s.owner = True
+        s.start_instant = Mock(return_value={"task_id": 1})
+        try:
+            if official:
+                with pytest.raises(ValueError, match="stardive login"):
+                    await s.start("打开Safari应用", user=True)
+                s.start_instant.assert_not_called()
+                # A test service may only replay the scripted demo. It must
+                # not unlock desktop shortcuts on an unsigned-in account.
+                s.cfg.provider = "fake:demo"
+                with pytest.raises(ValueError, match="stardive login"):
+                    await s.start("打开Safari应用", user=True)
+                s.cfg.provider = RAIXIS_SEED
+                login.return_value = True
+                with pytest.raises(ValueError, match="decider"):
+                    await s.start("打开Safari应用", user=True, decider="structured:openai:fixture")
+                s.start_instant.assert_not_called()
+            await s.start("打开Safari应用", user=True)
+            s.start_instant.assert_called_once()
+            if not official:
+                login.assert_not_called()
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_source_local_planner_drops_saved_hosted_jev(monkeypatch, empty_config):
+    empty_config.write_text('decider = "raixis-jev:jev-latest"\ngrounder = "raixis-jev:jev-latest"\n')
+    monkeypatch.setenv("FREEFALL_EXIT_WITH_APP", "1")
+    monkeypatch.setattr(cli, "exit_with_app", lambda: None)
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: pytest.fail("unexpected account check"))
+    start = AsyncMock()
+    monkeypatch.setattr(server, "serve", start)
+    assert cli.main(["serve", "--config", str(empty_config), "--app-provider", "ollama:vision"]) == 0
+    cfg = start.await_args.args[2]
+    assert (cfg.decider, cfg.grounder) == ("local", "")
