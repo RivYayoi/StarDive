@@ -1746,6 +1746,7 @@ final class AppState: ObservableObject {
         }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
+            let wasReady = self.liveReady
             let matched = l.on && self.live && (!self.usesDoubaoLive || l.provider == self.selectedLiveProvider)
             self.liveReady = matched
             if self.live && self.usesDoubaoLive {
@@ -1763,8 +1764,9 @@ final class AppState: ObservableObject {
                 self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "")，\(Int((l.fps ?? 1).rounded())) fps" }
             }
             if !l.on && self.live {
-                self.endLive(notify: false)
-                // endLive clears the overlay. Keep Doubao's refusal visible.
+                let startup = !wasReady && !self.usesDoubaoLive && l.provider == self.selectedLiveProvider
+                self.endLive(notify: false, startupError: startup ? l.error : nil)
+                // Doubao clips and Seed streaming have their own voice settings.
                 if self.usesDoubaoLive, let reason = l.error, !reason.isEmpty {
                     let short = self.usesRaixis ? tr("连续语音已关闭", "Hands-free voice is off") : "Doubao Live is off"
                     self.notify(CompanionNotice(short: short, full: reason), state: .error, pane: .voice)
@@ -2511,7 +2513,7 @@ final class AppState: ObservableObject {
         return .started
     }
 
-    func endLive(notify: Bool) {
+    func endLive(notify: Bool, startupError: String? = nil) {
         guard live else { return }
         overlay.model.clearLiveCaption()
         live = false
@@ -2521,7 +2523,13 @@ final class AppState: ObservableObject {
         endAudioCapture()
         if notify { session?.stopLive() }
         overlay.model.setMicLevel(0)
-        overlay.model.set(state: .idle)
+        // ClientSession already showed the short error. Keep it while closing the
+        // mic and offer the full reason without replacing a previous answer.
+        if let reason = startupError?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+            if answer == nil { showProblem(reason, pane: .models) }
+        } else {
+            overlay.model.set(state: .idle)
+        }
     }
 
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
