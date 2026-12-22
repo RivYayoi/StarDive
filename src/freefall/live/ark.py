@@ -209,8 +209,8 @@ class ArkConversation:
                         self._spawn(self._check_phrase(origin, None if too_long else event.pcm, self._caption_seq))
                     # A forced cutoff is not a sentence boundary. Never run the tail alone.
                     self.discard = too_long and self._pause_left > 0
-            if self.captioner is not None and self._previewing():
-                self._maybe_preview(count)
+            if self.captioner is not None and (scope := self._preview_scope()) is not None:
+                self._maybe_preview(count, scope)
 
         if self.confirmation is not None and not self._pause_left and self.partial:
             # A correction can start inside an unfinished VAD block. Use the
@@ -341,10 +341,11 @@ class ArkConversation:
         if self.captioner is not None and self.s.desktop and not self.closed:
             self.s.desktop.send("speech_stage", stage=stage, text=text[:400])
 
-    def _previewing(self):
-        return self._candidate is not None
+    def _preview_scope(self):
+        # Use the scope at speech onset, even if the first preview is queued much later.
+        return self._candidate[0] if self._candidate is not None else None
 
-    def _maybe_preview(self, samples):
+    def _maybe_preview(self, samples, scope):
         # Show a short phrase during the existing end-of-speech silence.
         # Longer dictation gets periodic updates, with at most one inference in flight.
         self._preview_samples += samples
@@ -360,30 +361,36 @@ class ArkConversation:
         self._preview_samples = 0
         pcm = self.vad.utterance()
         # Never send an unverified prefix to the gateway or dispatch it as a task.
-        self._preview = self._spawn(self._local_preview(pcm, self._caption_seq, self._scope()))
+        self._preview = self._spawn(self._local_preview(pcm, self._caption_seq, scope))
 
     async def _preview_audio(self, pcm):
         return await asyncio.to_thread(self.microphone.process, pcm)
 
     async def _local_preview(self, pcm, seq, scope):
-        try:
-            audio = await self._preview_audio(pcm)
-            if not audio or seq != self._caption_seq:
-                return
-            text = clean_transcript(await self.captioner.transcribe(audio, self.rate))
-            if (
-                text
-                and seq == self._caption_seq
+        def current():
+            # A valid draft can still help while final recognition is pending.
+            return (
+                seq == self._caption_seq
+                and not self.closed
                 and self.s.live is self
                 and self._scope() == scope
                 and self.confirmation is None
                 and not self.s.stopping
                 and not self.s.guard_tripped()
-            ):
+            )
+
+        if not current():
+            return
+        try:
+            audio = await self._preview_audio(pcm)
+            if not audio or not current():
+                return
+            text = clean_transcript(await self.captioner.transcribe(audio, self.rate))
+            if text and current():
                 self._stage("preview", text)
         except Exception:
             # Captions are optional. Never retry or replace recognition on the gateway.
-            if seq == self._caption_seq:
+            if current():
                 self._stage("preview_error")
 
     def holding_input(self):
