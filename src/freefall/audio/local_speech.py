@@ -413,6 +413,7 @@ def install(
                         yield chunk
 
             sources = _candidate_sources(target, model, remote, extra_copies)
+            missing = 0
             try:
                 ok = any(p.is_file() and p.stat().st_size == size and save(read(p)) for p in sources)
                 if not ok:
@@ -427,6 +428,8 @@ def install(
                                 break
                         except httpx.HTTPStatusError as exc:
                             last_exc = exc
+                            if exc.response.status_code in (404, 410):
+                                missing += 1
                             # Client errors (404, 403, ...) on primary fail directly unless a mirror can still serve it.
                             if exc.response.status_code < 500 and idx == len(active_hosts) - 1:
                                 raise
@@ -437,9 +440,11 @@ def install(
                     if not ok and last_exc is not None:
                         raise last_exc
             except httpx.HTTPStatusError as exc:
-                raise LocalSpeechError(
-                    f"Download failed for {name} (HTTP {exc.response.status_code} from Hugging Face)."
-                ) from exc
+                source = "Hugging Face" if exc.request.url.host == "huggingface.co" else "the download host"
+                message = f"Download failed for {name} (HTTP {exc.response.status_code} from {source})."
+                if missing and missing == len(active_hosts):
+                    message += " The pinned file is unavailable. Check for an app update."
+                raise LocalSpeechError(message) from exc
             except httpx.HTTPError as exc:
                 raise LocalSpeechError(
                     f"Download failed ({type(exc).__name__}). Check your connection and try again."

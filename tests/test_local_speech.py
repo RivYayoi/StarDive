@@ -239,6 +239,41 @@ def test_bundled_model_status_and_remove_protection(files, monkeypatch, tmp_path
     assert local_speech.resolved_model_dir(SPEC) == bundled_folder
 
 
+@pytest.mark.parametrize("status", [404, 410, 503])
+def test_only_missing_model_files_suggest_an_update(files, status):
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(status))) as client:
+        with pytest.raises(local_speech.LocalSpeechError) as error:
+            local_speech.install(SPEC, copies=[], http=client)
+    message = str(error.value)
+    assert f"a.onnx (HTTP {status} from Hugging Face)" in message
+    assert ("Check for an app update" in message) == (status in (404, 410))
+    assert not local_speech.installed(SPEC)
+
+
+@pytest.mark.parametrize(
+    "statuses, suggest_update",
+    [((404, 410), True), ((410, 404), True), ((503, 404), False), ((404, 503), False), ((403, 410), False)],
+)
+def test_install_suggests_an_update_only_if_every_source_lacks_the_file(files, monkeypatch, statuses, suggest_update):
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.host)
+        return httpx.Response(statuses[len(seen) - 1])
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(local_speech.httpx, "Client", lambda **kw: client)
+    with pytest.raises(local_speech.LocalSpeechError) as error:
+        local_speech.install(SPEC, copies=[])
+
+    assert seen == ["huggingface.co", "hf-mirror.com"]
+    message = str(error.value)
+    assert f"a.onnx (HTTP {statuses[-1]}" in message
+    assert "from Hugging Face" not in message  # the last response was from the mirror
+    assert ("Check for an app update" in message) == suggest_update
+    assert client.is_closed and not local_speech.installed(SPEC)
+
+
 def test_install_falls_back_to_hf_mirror(files):
     seen = []
 
