@@ -34,9 +34,10 @@ from .base import LiveEvent
 from .local_wake import IDLE_SECONDS, PACKET, WakeBuffer
 from .cua import RUN, SPEC, compile_calls
 from .seed_context import INSPECT, inspect_view, session_context, shared_cursor
+from ..windows_timing import mark as timeline_mark
 from .seed_metrics import SeedMetrics
 from .seed_trace import CHANNELS, TOOLS as TRACE_TOOLS, VERBS as _TRACE_VERBS, SeedTrace, error_code, reply_hint
-from .seed_view import SeedView, ViewEncoder, same_scene, source_line
+from .seed_view import SeedView, ViewEncoder, same_scene, source_line, visible_change
 
 if TYPE_CHECKING:
     from .seed_realtime import SeedRealtimeBackend
@@ -512,8 +513,10 @@ class SeedRealtimeAgent(LiveAgent):
     def _observe(self, kind: str) -> None:
         self.timing.observe(kind)
         if kind == "conversation.item.input_audio_transcription.started":
+            timeline_mark("seed_speech_start")
             self._record("speech_started")
         elif kind == "conversation.item.input_audio_transcription.failed":
+            timeline_mark("seed_asr_failed")
             self._record("speech_failed")
 
     async def close(self) -> None:
@@ -647,6 +650,9 @@ class SeedRealtimeAgent(LiveAgent):
                 return  # Recreate the stream without replaying stale commands.
             self._pending_bytes -= len(pcm)
             async with asyncio.timeout(3):
+                # Preserve Windows drift control without dropping any voiced audio.
+                if getattr(self.s, "platform", "") == "windows" and self._pending_bytes > 4800 and not any(pcm):
+                    continue
                 await self.backend.send_audio(pcm, 24_000)
             self.metrics.audio_s += len(pcm) / 48_000
 
@@ -893,6 +899,7 @@ class SeedRealtimeAgent(LiveAgent):
                 continue
             async with asyncio.timeout(3):
                 await self.backend.send_image(view.image, view.frame_id)
+                timeline_mark("seed_view_sent")
             next_send = time.monotonic() + 1 / self.backend.max_fps
             self.timing.sample("capture_to_send", self._age(frame))
             self.metrics.frames_sent += 1
@@ -985,7 +992,14 @@ class SeedRealtimeAgent(LiveAgent):
             self._last_activity = time.monotonic()
         if self.closed or self.s.live is not self:
             return
+        if ev.kind == "transcript_in" and ev.final:
+            timeline_mark("seed_speech_end")
+        elif ev.kind in ("response_started", "error", "interrupted", "turn_complete"):
+            timeline_mark("seed_response_done" if ev.kind == "turn_complete" else "seed_" + ev.kind)
         if ev.kind == "tool_call":
+            timeline_mark(
+                "seed_tool_" + (ev.name if ev.name in ("act", "run_code", "inspect", "draw", "say") else "other")
+            )
             with self.probe.tool(ev.call_id, ev.name):
                 await self._handle_event(ev)
         else:
@@ -1124,6 +1138,15 @@ class SeedRealtimeAgent(LiveAgent):
                 await self._reply(ev, _STALE)
                 return
         if ev.kind == "transcript_in":
+            # Some Seed sessions send cumulative ASR hypotheses as delta.
+            if (
+                not ev.final
+                and not ev.replace
+                and self.user_text
+                and len(ev.text) >= len(self.user_text)
+                and re.sub(r"\W", "", ev.text).startswith(re.sub(r"\W", "", self.user_text))
+            ):
+                ev = replace(ev, replace=True)
             text = ev.text if ev.final or ev.replace else self.user_text + ev.text
             if inbox := getattr(self.s, "display_inbox", None):
                 inbox.live_request = inbox.route(text)
@@ -1178,6 +1201,7 @@ class SeedRealtimeAgent(LiveAgent):
         self.probe.record(kind, **fields)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
+        timeline_mark("seed_tool_result")
         tool = ev.name if ev.name in TRACE_TOOLS else "other"
         event: dict[str, object] = {"tool": tool, "outcome": _tool_outcome(result)}
         if tool == "act":
@@ -1186,6 +1210,12 @@ class SeedRealtimeAgent(LiveAgent):
             verbs = [line.split(maxsplit=1)[0] for line in lines]
             event["requested"] = [v if v in _TRACE_VERBS else "other" for v in verbs]
         self._recent_tools.append(event)
+        # Forward the upstream outcome to the island. Never decide freshness here.
+        if getattr(self.s, "platform", "") == "windows" and getattr(self.s, "desktop", None):
+            if result.get("error") == "stale_view":
+                self.s.desktop.send("live", kind="view", status="stale")
+            elif ev.name == "inspect" and result.get("ok"):
+                self.s.desktop.send("live", kind="view", status="ready")
         effect = result.get("effect")
         self._record(
             "result",
@@ -1229,7 +1259,13 @@ class SeedRealtimeAgent(LiveAgent):
         )
         reply = self.backend.response_id
         result = await self._command(False, view, lines, None, None, pixel_target=target)
-        if self._jev and description.strip() and result.get("ok") and self._mode in ("drive", "background"):
+        if (
+            self._jev
+            and description.strip()
+            and result.get("ok")
+            and result.get("effect") != "unknown"
+            and self._mode in ("drive", "background")
+        ):
             result.update(await self._verify_effect(description, reply))
         return result
 
@@ -1359,6 +1395,33 @@ class SeedRealtimeAgent(LiveAgent):
             else:
                 # Serialize the batch and check each target before dispatch.
                 result = await super().tool_act(batch)
+                if (
+                    result.get("ok")
+                    and self._mode == "drive"
+                    and getattr(self.s, "platform", "") == "windows"
+                    and getattr(self.s, "desktop", None)
+                    and self._click is not None
+                    and self._click.batch is action.batch
+                    and len(batch) == 1
+                ):
+                    # Do not let the model answer a click from the pre-click image.
+                    # Reuse the normal VIEW/clock/ownership check, without retrying.
+                    latest = await self._post_click_view(action, self._click)
+                    self.s.desktop.send("post_frame", fresh=latest is not None)
+                    if latest is None:
+                        self._feedback.wait_for_user = True
+                        result.update(effect="unknown", hint=_WAIT_FOR_USER)
+                    else:
+                        change = await asyncio.to_thread(visible_change, action.sent.view, latest.view)
+                        if not self.current(latest) or self.backend.response_id != reply or self._superseded:
+                            self._feedback.wait_for_user = True
+                            result.update(effect="unknown", hint=_WAIT_FOR_USER)
+                        else:
+                            result.update(
+                                latest_view=latest.view.seq,
+                                view_change=change,
+                                hint="只根据点击后的最新画面和像素变化核对效果。new_majority_rgb 为新画面占比过半的颜色（如有）。勿重复点击。",
+                            )
             if not result.get("ok"):
                 self.timing.count("repeated" if result.get("not_repeated") else "blocked")
                 if self.denials == denials:

@@ -162,6 +162,10 @@ public enum LiveProviders {
 
     /// `spec` when the app may use it, else the default.
     public static func forApp(_ spec: String?, edition: AppEdition = .openSource) -> String {
+        if RaixisAccount.isRaixisOnly(edition: edition) {
+            if let s = spec, isDoubao(s), s.lowercased().hasPrefix("raixis:") { return s }
+            return BrainLaunch.spec(provider: RaixisAccount.providerName, model: RaixisAccount.defaultModel, edition: edition)
+        }
         guard let s = spec, let vendor = s.split(separator: ":").first.map(String.init) else { return appDefault }
         let lower = vendor.lowercased()
         let allowed: Set<String> = edition.supportsOpenAI
@@ -490,6 +494,7 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     /// ts). The brain counts a frame captured after a command's `at` as
     /// showing it, even when the frame arrives before the acknowledgement.
     public var captured: Double?
+    public var mapping_floor: UInt32? = nil
     public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?, region: [Double]? = nil,
                 windows: Int? = nil, captured: Double? = nil) {
         self.seq = seq
@@ -597,6 +602,8 @@ public struct WireCommand: Codable, Equatable, Sendable {
     public var ax_only: Bool?
     /// Require this specific click's text element, never the current keyboard destination alone.
     public var after_click: String?
+    /// A verified row for a result-only open request. Explicit gestures omit this.
+    public var open_folder: ElementRef?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
                 axOnly: Bool? = nil) {
         self.cmd_id = cmdID

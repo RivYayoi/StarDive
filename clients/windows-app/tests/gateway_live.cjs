@@ -1,0 +1,127 @@
+// Offline island exercise. The synthetic stream is silent and the Tauri transport is a stub.
+const {chromium}=require("playwright");
+const path=require("node:path"),assert=require("node:assert/strict");
+(async()=>{
+ const browser=await chromium.launch({channel:"msedge",headless:true});
+ try{
+  for(const [provider,speech] of [["raixis","seed"],["ark","raixis-live"],
+      ["raixis","raixis-live"],["ark","seed"]]){
+   const page=await browser.newPage({viewport:{width:540,height:82},reducedMotion:"no-preference"});
+   const errors=[];
+   page.on("pageerror",e=>errors.push(e.message));
+   await page.route("**/*",route=>{
+    const u=new URL(route.request().url());
+    if(u.hostname!=="island.invalid"||!["/island.html","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+    return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
+   });
+   await page.addInitScript(({provider,speech})=>{
+    localStorage.prefs=JSON.stringify({provider,speech,mode:"dry-run"});
+    window.captures=0;window.handlers={};window.panels=[];
+    navigator.mediaDevices.getUserMedia=async()=>{
+     window.captures++;
+     const stream=new AudioContext().createMediaStreamDestination().stream;
+     window.track=stream.getAudioTracks()[0];
+     return stream;
+    };
+    window.__TAURI__={event:{listen(name,fn){handlers[name]=fn;return ()=>{};}},core:{invoke:async(name,args)=>{
+     if(name==="confirmation_default")return true;
+     if(name==="island_shape"){window.bounds=args.bounds;window.radius=args.radius;}
+     if(name==="panel")panels.push(args.action);
+     if(name==="request"&&args.req.op==="live"){window.req=args.req;return new Promise(()=>{});}
+    }}};
+   },{provider,speech});
+   await page.goto("https://island.invalid/island.html");
+   const pill=page.locator(".pill");
+   await page.locator("#mic").waitFor({state:"hidden"});
+   assert.equal(await pill.evaluate(el=>el.offsetHeight),36);
+   const checkShape=async expected=>{
+     await page.waitForFunction(expected=>window.bounds?.every((v,i)=>
+       Math.abs(v*(i%2?innerHeight:innerWidth)-expected[i])<0.05),expected);
+   };
+   await checkShape([186,5,354,41]);
+   assert.equal(await page.evaluate(()=>Math.round(radius*innerHeight)),11);
+   const surface=()=>page.locator("#islandSurface").evaluate(canvas=>{
+     const ctx=canvas.getContext("2d"),y=Math.round(canvas.height*23/82);
+     const row=ctx.getImageData(0,y,canvas.width,1).data;
+     const alpha=Array.from(row).filter((_,i)=>i%4===3);
+     return [alpha[0],alpha[Math.floor(canvas.width/2)],alpha.some(a=>a>0&&a<255)];
+   });
+   assert.deepEqual(await surface(),[0,255,true]);
+   const angle=()=>page.locator(".orbit").evaluate(el=>getComputedStyle(el,"::before").transform);
+   const signal=()=>page.locator(".orbit").evaluate(el=>[
+     getComputedStyle(el,"::before").content,getComputedStyle(el.querySelector("svg")).display
+   ]);
+   assert.deepEqual(await signal(),["none","none"]);
+   await pill.hover();
+   await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===70);
+   await checkShape([5,5,535,75]);
+   assert.equal(await page.evaluate(()=>Math.round(radius*innerHeight)),16);
+   await page.click("#mic",{timeout:4000});
+    await page.waitForFunction(()=>window.req,null,{timeout:4000});
+    assert.deepEqual(await page.evaluate(()=>[req.provider,req.speech,captures]),["raixis","raixis-live",1]);
+    assert.deepEqual(await signal(),['""',"none"]);
+    await page.mouse.move(0,0);
+    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===36);
+    await page.waitForFunction(first=>getComputedStyle(document.querySelector(".orbit"),"::before").transform!==first,
+      await angle(),{timeout:1500});
+    await page.evaluate(()=>handlers.live({payload:{stream:req.stream,kind:"state",on:true}}));
+    assert.deepEqual(await signal(),["none","block"]);
+    assert.equal(await page.locator(".orbit rect").evaluate(el=>getComputedStyle(el).fill),"rgb(255, 158, 73)");
+    assert.equal(await page.innerText("#caption strong"),"正在聆听");
+    await pill.hover();
+    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===70);
+    assert.match(await page.innerText("#caption"),/自动断句/);
+    {
+     const speech=(stage,text="")=>page.evaluate(([stage,text])=>handlers.live({payload:{
+       stream:req.stream,kind:"speech",stage,text
+     }}),[stage,text]);
+     for(const verb of ["wait","do"]){
+       await page.evaluate(verb=>handlers.progress({payload:{event:"step",verb}}),verb);
+       const prior=await page.innerText("#caption");
+       assert.match(prior,/可插话/);
+       await speech("onset");
+       assert.match(await page.innerText("#caption"),/正在听你说/);
+       await speech("preview","预览文字");
+       assert.match(await page.innerText("#caption"),/预览文字/);
+       await speech("recognizing");
+       await speech("preview","较晚返回的预览");
+       assert.match(await page.innerText("#caption"),/正在理解/);
+       await speech("ignored");
+       assert.equal(await page.innerText("#caption"),prior);
+     }
+     await speech("understood","正式结果");
+     await speech("preview","过期预览");
+     assert.match(await page.innerText("#caption"),/正式结果/);
+     await page.evaluate(()=>{
+      for(const m of [{kind:"transcript",role:"agent",final:true,text:"蓝色"},{kind:"turn",state:"done"}])
+       handlers.live({payload:{stream:req.stream,...m}});
+     });
+     assert.match(await page.innerText("#caption"),/蓝色/);
+     await page.evaluate(()=>{
+      for(const m of [{kind:"transcript",role:"user",final:true,text:"下一句"},{kind:"turn",state:"done"}])
+       handlers.live({payload:{stream:req.stream,...m}});
+     });
+     assert.doesNotMatch(await page.innerText("#caption"),/蓝色/);
+    }
+   await page.mouse.move(0,0);
+   await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===36);
+   await checkShape([186,5,354,41]);
+   assert.equal(await page.locator("#caption strong").isVisible(),true);
+   assert.equal(await page.locator("#caption small").isVisible(),false);
+   assert.equal(await page.locator("#stop").isVisible(),false);
+   assert.deepEqual(await signal(),["none","block"]);
+   await page.evaluate(()=>handlers.cancel());
+   assert.equal(await page.evaluate(()=>track.readyState),"ended");
+   assert.deepEqual(await signal(),["none","none"]);
+   // The native bridge can wake a click-through window without a DOM mousemove.
+   await page.evaluate(()=>handlers["island-hover"]({payload:true}));
+   await checkShape([5,5,535,75]);
+   await page.evaluate(()=>handlers["island-hover"]({payload:false}));
+   await checkShape([186,5,354,41]);
+   assert.deepEqual(await surface(),[0,255,true]);
+   assert.deepEqual(errors,[]);
+   console.log("PASS",provider,speech,"-> raixis-live");
+   await page.close();
+  }
+ }finally{await browser.close();}
+})().catch(e=>{console.error(e);process.exitCode=1;});

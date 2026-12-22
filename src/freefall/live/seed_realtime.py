@@ -6,6 +6,7 @@ import asyncio
 import base64
 import io
 import json
+import os
 import re
 import ssl
 import time
@@ -13,6 +14,8 @@ from collections import deque
 from contextlib import suppress
 from enum import Enum, auto
 from typing import Any, AsyncIterator, Awaitable, Callable, Sequence
+
+from ..windows_timing import mark as timeline_mark
 
 import certifi
 from PIL import Image
@@ -551,12 +554,18 @@ class SeedRealtimeBackend:
         while len(self._pcm) >= _PACKET:
             delay = self._next - time.monotonic()
             if delay > 0:
-                await asyncio.sleep(delay)
-            # Keep the packet clock anchored across scheduler jitter. Allow
-            # at most 10 ms of catch-up, never a burst after a long stall.
+                if os.name == "nt" and os.environ.get("STARDIVE_LIVE") == "1":
+                    # Windows IOCP timers may round a 20 ms wait up to ~31 ms.
+                    await asyncio.to_thread(time.sleep, delay)
+                else:
+                    await asyncio.sleep(delay)
             now = time.monotonic()
-            interval = 0.010 if catching_up else 0.020
-            self._next = now + interval if now - self._next >= interval else max(self._next + interval, now + 0.010)
+            if os.name == "nt" and os.environ.get("STARDIVE_LIVE") == "1" and not catching_up:
+                self._next = (now if now - self._next > 0.015 else self._next) + 0.020
+            else:
+                # Keep the packet clock anchored across jitter, with bounded wake catch-up.
+                interval = 0.010 if catching_up else 0.020
+                self._next = now + interval if now - self._next >= interval else max(self._next + interval, now + 0.010)
             if len(self._pcm) < _PACKET:
                 return  # takeover cleared the buffer during pacing
             pcm_packet = bytes(self._pcm[:_PACKET])
@@ -572,6 +581,9 @@ class SeedRealtimeBackend:
                 pcm_packet = self._onset.feed(pcm_packet, protect)
             packet = resample_pcm16(pcm_packet, rate, self.audio_rate)
             await self._send({"type": "input_audio_buffer.append", "audio": base64.b64encode(packet).decode()})
+            if not getattr(self, "_logged_audio_stream", False):
+                timeline_mark("seed_audio_sent")
+                self._logged_audio_stream = True
 
     async def send_image(self, image: str, frame_id: str) -> None:
         await self._send({"type": "input_image_buffer.append", "image": image, "frame_id": frame_id})
@@ -588,6 +600,34 @@ class SeedRealtimeBackend:
 
     async def send_text(self, text: str) -> None:
         raise ProviderError("Seed-Realtime has no user text input")
+
+    async def render_reply(self, text: str) -> bytes:
+        """Dedicated output-only connection. Never attach tools, frames or microphone audio."""
+        if self._ws is not None or not text.strip() or len(text) > 400:
+            raise ValueError("invalid voice reply")
+        audio = bytearray()
+        try:
+            async with asyncio.timeout(24):
+                await self.connect("", [])
+                await self._send({"type": "input_audio_mute.commit"})
+                await self._send({"type": "speech_text_buffer.commit", "text": text})
+                while True:
+                    event = await self._receive(self._ws)
+                    kind = event["type"]
+                    if kind == "response.output_audio.delta":
+                        chunk = base64.b64decode(_string(event, "delta"), validate=True)
+                        if len(chunk) % 2 or len(audio) + len(chunk) > 24_000 * 2 * 90:
+                            raise ValueError("invalid speech audio")
+                        audio.extend(chunk)
+                    elif kind in ("response.output_audio.done", "response.done"):
+                        if any(audio):
+                            return bytes(audio)
+                        break
+                    elif kind in ("error", "session.closed", "response.canceled"):
+                        break
+                raise ProviderError("Seed-Realtime returned no playable audio")
+        finally:
+            await self.close()
 
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
         batch = self._replies.batches.get(call_id)
