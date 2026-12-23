@@ -78,7 +78,9 @@ class ScreenDirectory:
                 and row.get("enabled") is not False
             ):
                 self.token = token
-                x, y = table.center(1, b.space)
+                # Native rows already use the captured frame. A model grid would
+                # round the hit twice and break the exact command bound to the token.
+                x, y = table.center(1, "pixels")
                 if b.cfg.guide:
                     label = "选中后按 ⌘O" if gesture == "shortcut" else "双击此文件夹"
                     self.lines = [f"point {x} {y} {quote(label)}", f"say {quote(label + '，打开后核对窗口标题。')}"]

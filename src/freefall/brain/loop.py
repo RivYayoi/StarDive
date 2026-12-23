@@ -32,6 +32,7 @@ from ..commands import (
     MAX_STROKES_PER_TURN,
     MUTATING,
     NORM1000,
+    PIXELS,
     SHOW_VERBS,
     Command,
     LineParser,
@@ -2093,7 +2094,9 @@ class Brain:
             elements=len(table) if table else 0,
         )
 
-        parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
+        # Use the client's exact pixel hit for local directory lines.
+        line_space = PIXELS if self._directory_lines else self.space
+        parser = LineParser(width=frame.width, height=frame.height, space=line_space, elements=table if table else None)
         queue: asyncio.Queue = asyncio.Queue()
         self._turn_zooms = {}
         n_cmds = 0

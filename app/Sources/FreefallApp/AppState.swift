@@ -1937,6 +1937,10 @@ final class AppState: ObservableObject {
                 self.answerIsProblem = false
             } else { self.showAnswer(text) }
         }
+        s.events.directoryClarification = { [weak self, weak s] hint in
+            guard let self, let s, self.session === s else { return }
+            self.showAnswer(hint)
+        }
         s.events.say = { [weak self, weak s] text in
             guard let self, let s, self.session === s else { return }
             self.demoSaid = text

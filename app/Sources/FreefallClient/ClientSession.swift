@@ -110,6 +110,8 @@ public struct SessionEvents {
     public var task: (TaskUpdated) -> Void = { _ in }
     public var clock: (ClockReport) -> Void = { _ in }
     public var say: (String) -> Void = { _ in }
+    /// Finder labels belong only in the local UI, never in speech or CLI logs.
+    public var directoryClarification: ((String) -> Void)?
     public var error: (ErrorEvent) -> Void = { _ in }
     /// Local capture only. A remote error message is never permission evidence.
     public var captureInterrupted: (ScreenCaptureInterruption) -> Void = { _ in }
@@ -1256,7 +1258,7 @@ public final class ClientSession {
     }
 
     private var userDirectoryTask = false
-    private var directoryHint: String?
+    var directoryHint: String?
     private var screenDirectory: ScreenDirectory? {
         // Invalidate a queued gesture or focus wait as soon as its proof is retired.
         didSet { if oldValue !== screenDirectory { oldValue?.backend.cancel() } }
@@ -1957,14 +1959,19 @@ public final class ClientSession {
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
     func say(_ text: String) {
         let clarification = text.hasPrefix("找到多个匹配项") || text.hasPrefix("没有找到匹配的可见文件夹")
-        overlay?.model.say(clarification ? (directoryHint ?? text) : text)
+        let hint = clarification ? directoryHint : nil
         directoryHint = nil
+        overlay?.model.say(hint ?? text)
         // Doubao Live returns text. Use only the opted-in local voice here.
         // Keep a late line out of the new voice until the old run acknowledges Stop.
         let ordinary = live == nil && requestedDoubaoProvider == nil && pendingDoubaoStops.isEmpty
         let localReply = (LiveProviders.isDoubao(live?.provider) || hostedVoice) && speaksDoubaoReplies
         if !stopped && overlay?.model.confirm?.voice != true && (ordinary || localReply) { speaker?.speak(text) }
-        events.say(text)
+        if let hint, let show = events.directoryClarification {
+            show(hint)
+        } else {
+            events.say(text)
+        }
     }
 
     /// Where ink may land: the target app's windows (the process the capture

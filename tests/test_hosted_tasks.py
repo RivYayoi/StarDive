@@ -422,11 +422,13 @@ def test_late_fragment_does_not_replay_completed_task(monkeypatch, words):
 @pytest.mark.parametrize("mode", ["drive", "background", "guide", "dry-run"])
 @pytest.mark.parametrize("status", ["ready", "local", "ambiguous", "stale", "pending", "missing_proof", "shortcut"])
 @pytest.mark.parametrize("scope", ["app", "screen"])
-def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
+@pytest.mark.parametrize("raixis_grid", [False, True])
+def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope, raixis_grid):
     from io import BytesIO
     from PIL import Image
     from brain_host import as_brain_host
     from freefall.providers.fake import FakeProvider
+    from freefall.providers.raixis import RaixisProvider
     from freefall.types import Frame
 
     as_brain_host(monkeypatch, "macos")
@@ -448,6 +450,8 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
                 s.capabilities.add("ax.directory.local")
             token = "dir_local-00000000-0000-0000-0000-000000000001" if status == "local" else "dir_fixture"
             model = FakeProvider(script=["double 300 210\n"] * 2)
+            if raixis_grid:
+                model.coordinate_space = RaixisProvider.coordinate_space
             monkeypatch.setattr("freefall.server.session.get_provider", lambda *args: model)
             monkeypatch.setattr(s, "_require_key_async", AsyncMock())
             from freefall.server.dispatch import SessionBrain
@@ -527,7 +531,8 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
             elif status in ("pending", "missing_proof", "ready", "local"):
                 assert len(actions) == 1
                 assert actions[0]["open_folder"] == {"table": token, "n": 1}
-                assert actions[0]["line"].startswith("point " if mode == "guide" else "double ")
+                # AX coordinates belong to this 1280 x 831 frame, even on a grid-based model.
+                assert actions[0]["line"].split()[:3] == ["point" if mode == "guide" else "double", "170", "118"]
                 assert updates[-1]["state"] == "done"
                 assert len(queries) == (1 if mode in ("guide", "dry-run") else 2)
             else:
