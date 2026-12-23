@@ -54,7 +54,7 @@ final class IslandPanel: NSPanel {
 
     init(session: IslandSession) {
         self.session = session
-        let host = NSHostingView(rootView: AgentIsland(session: session))
+        let host = FirstMouseHostingView(rootView: AgentIsland(session: session))
         host.sizingOptions = []
         super.init(contentRect: .init(origin: .zero, size: IslandPhase.invitation.size),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
