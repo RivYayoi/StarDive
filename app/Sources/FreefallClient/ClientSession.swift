@@ -1996,14 +1996,15 @@ public final class ClientSession {
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
     func say(_ text: String) {
         let clarification = text.hasPrefix("找到多个匹配项") || text.hasPrefix("没有找到匹配的可见文件夹")
-        let hint = clarification ? directoryHint : nil
+        let controlHint = visibleControls.flatMap { VisibleControls.question(text, $0.entries.map(\.info)) }
+        let hint = clarification ? directoryHint : controlHint
         directoryHint = nil
         overlay?.model.say(hint ?? text)
         // Doubao Live returns text. Use only the opted-in local voice here.
         // Keep a late line out of the new voice until the old run acknowledges Stop.
         let ordinary = live == nil && requestedDoubaoProvider == nil && pendingDoubaoStops.isEmpty
         let localReply = (LiveProviders.isDoubao(live?.provider) || hostedVoice) && speaksDoubaoReplies
-        if !stopped && overlay?.model.confirm?.voice != true && (ordinary || localReply) { speaker?.speak(text) }
+        if !stopped && overlay?.model.confirm?.voice != true && (ordinary || localReply) { speaker?.speak(controlHint == nil ? text : "请确认小岛上的目标。") }
         if let hint, let show = events.directoryClarification {
             show(hint)
         } else {

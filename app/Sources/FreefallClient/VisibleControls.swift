@@ -8,6 +8,25 @@ struct VisibleControls {
     let token = "ui_" + UUID().uuidString
     let created = ProcessInfo.processInfo.systemUptime
 
+    static func question(_ text: String, _ rows: [AXElementInfo]) -> String? {
+        guard text.hasPrefix("请选择目标 ") else { return nil }
+        let parts = text.split(separator: " ").dropFirst()
+        let items = parts.compactMap { part -> AXElementInfo? in
+            guard part.first == "#", let index = Int(part.dropFirst()) else { return nil }
+            return rows.first { $0.n == index }
+        }
+        guard items.count == parts.count, (1...3).contains(items.count) else { return nil }
+        if items.count == 1 { return "你指的是「\(items[0].title ?? "")」吗？" }
+        let horizontal = Set(items.map(\.x)).count == items.count
+        let order = items.map { horizontal ? $0.x : $0.y }.sorted()
+        let names = items.enumerated().map { i, item -> String in
+            let v = horizontal ? item.x : item.y
+            let position = v == order.first ? (horizontal ? "左" : "上") : v == order.last ? (horizontal ? "右" : "下") : "中"
+            return "\(i + 1). \(position)「\(item.title ?? "")」"
+        }
+        return "你指的是哪个？" + names.joined(separator: "  ")
+    }
+
     static func label(_ item: AXElementInfo) -> AXElementInfo? {
         guard ["AXButton", "AXLink", "AXTab", "AXDisclosureTriangle", "AXSearchField", "AXTextField",
                "AXMenuButton", "AXPopUpButton"].contains(item.role),

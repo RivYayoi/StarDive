@@ -4,6 +4,14 @@ import Testing
 @testable import FreefallClient
 
 @Suite struct ControlTests {
+    @Test func presentChoicesByPositionWithoutReusingStaleNumbers() {
+        let rows = [AXElementInfo(role: "AXLink", title: "下载", x: 30, y: 50, w: 40, h: 20, n: 1),
+                    AXElementInfo(role: "AXLink", title: "下载", x: 150, y: 50, w: 40, h: 20, n: 3)]
+        #expect(VisibleControls.question("请选择目标 #1 #3", rows)?.contains("右") == true)
+        #expect(VisibleControls.question("请选择目标 #2", rows) == nil)
+        #expect(VisibleControls.question("请选择目标 #1", rows)?.contains("下载") == true)
+    }
+
     @Test func localControlsOnlyExposeNamesAndGeometry() throws {
         var field = AXElementInfo(role: "AXSearchField", title: "搜索", id: "internal", value: "private", x: 10, y: 20, w: 90, h: 20)
         let item = try #require(VisibleControls.label(field))

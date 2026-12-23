@@ -1407,6 +1407,52 @@ class SessionBrain(Brain):
             timeline_mark("planner_" + type_)
         super()._log(type_, **fields)
 
+    async def _visible_plan(self, frame, turn):
+        from .controls import Request, ask, resolve, visible_controls
+
+        self.control_step = None
+        chosen = getattr(self, "chosen_control", None)
+        self.control_request = None
+        if turn != 1 or not isinstance(self.executor, WireSink) or self._directory_lines or self.guide_selection:
+            return self.table, []
+        s = self.executor.s
+        if (
+            not s.owner
+            or s.current not in s.user_tasks
+            or s.local
+            or not {"ax.controls", "ax.query"}.issubset(s.capabilities)
+            or resolve_platform(s.platform) != "macos"
+            or not (s.private_capture or (s.capture_mode == "screen" and not s.target_app))
+        ):
+            return self.table, []
+        req = Request.parse(self.task)
+        if not req:
+            return self.table, []
+        table = await visible_controls(s, frame)
+        if not table or self._stopping() or self._frames_held_now():
+            if chosen:
+                return None, ['say "未能重新核实刚才的目标，请确认当前窗口。"']
+            return self.table, []
+        proposal = resolve(req, table, chosen=chosen)
+        if line := proposal.line(self.cfg.guide):
+            self.control_step = frame
+            return table, [line]
+        if chosen:
+            return None, ['say "刚才的目标已变化，请重新指定。"']
+        if proposal.options:
+            return table, [f"say {quote(ask(s, proposal))}"]
+        self.control_request = req
+        return table, []
+
+    def _control_question(self, cmd):
+        from .controls import ask, proposal_from_model
+
+        if not self.control_request or cmd.verb != "say" or not cmd.args["text"].startswith("候选 "):
+            return None
+        proposal = proposal_from_model(self.control_request, self.table, cmd.args["text"])
+        text = ask(self.executor.s, proposal) if proposal else "请补充目标的名称或位置。"
+        return Command("say", {"text": text}, f"say {quote(text)}")
+
     async def _foreground_controls(self, s, frame):
         """Use only visible, named controls on this exact shared surface as non-actionable hints."""
         from ..live.seed_context import foreground_controls
@@ -2111,6 +2157,38 @@ class SessionBrain(Brain):
         return answer if answer in ("confirmed", "incomplete") else "unknown"
 
     async def _turn_outcome(self, result):
+        if self._asked() and (
+            getattr(self, "chosen_control", None)
+            or getattr(getattr(self.executor, "s", None), "control_question", None)
+        ):
+            result.status, result.summary = "asked", self.said[-1]
+            return True
+        if (source := getattr(self, "control_step", None)) is not None:
+            # An AX receipt is not evidence of the result. Never replay to verify.
+            steps = [t for t in self.timings if t.turn == 1]
+            if self._stopping():
+                result.status, result.summary = "stopped", "操作已停止。"
+            elif (
+                len(steps) != 1
+                or steps[0].extra.get("error")
+                or steps[0].extra.get("skipped")
+                or steps[0].extra.get("verdict") == "deny"
+            ):
+                result.status, result.error = "unverified", "未能核实控件操作。"
+            elif self.cfg.dry_run or self.cfg.guide:
+                result.status, result.summary = "done", "已显示目标，未执行操作。"
+            else:
+                s = self.executor.s
+                fresh = await s.ring.wait_for(
+                    lambda f: _after_input(s, self.executor, f, source.seq) and f.jpeg != source.jpeg, 1.5
+                )
+                score = await self._early_done() if fresh and not self._stopping() else None
+                if score is not None and score >= 0.9 and not self._stopping():
+                    result.status, result.verified_p = "done", score
+                    result.summary = "已核实操作结果。"
+                else:
+                    result.status, result.error = "unverified", "还不能确认操作结果，未重复执行。"
+            return True
         before = getattr(self, "_before_navigation", None)
         if before is not None:
             s = self.executor.s

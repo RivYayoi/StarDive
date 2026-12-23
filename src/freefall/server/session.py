@@ -402,6 +402,7 @@ class Session:
         # Tasks whose last run ended on a question to the user (public #1164):
         # MCP reports them as needing input, not completed.
         self.asked = set()
+        self.control_question = None
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
         # When and after which command a line last moved keyboard focus
@@ -1842,11 +1843,16 @@ class Session:
         # A control/MCP caller cannot self-declare a voice request.
         linked_voice = isinstance(self.live, ArkConversation) and self.live.turn is asyncio.current_task()
         linked_voice = linked_voice or voice_turn is not None
+        question = self.control_question
+        choice = None
+        if (question and question.valid(self) and (user or linked_voice) and key is None
+                and not selection and (mode is None or mode == self.mode)):
+            choice = question.proposal.choose(text)
         screen_request = self.display_inbox.route(text) if self.display_inbox and (user or linked_voice) else NO_REQUEST
         if user and self.display_inbox and isinstance(display_hint, DisplayRequest) and screen_request == NO_REQUEST:
             screen_request = DisplayRequest(display_hint.sources, read_only=True, unresolved=True)
         routine = None
-        if selection is None and user and key is None and provider is None:
+        if not choice and selection is None and user and key is None and provider is None:
             routine = routines.match(self.routines, text)
             if routine and (
                 not self.private_capture or routine.target != self.target_app or (mode or self.mode) == "guide"
@@ -1868,6 +1874,7 @@ class Session:
         )
         if (
             selection is None
+            and not choice
             and routine is None
             and key is None
             and not screen_request.read_only
@@ -1910,6 +1917,7 @@ class Session:
                     await check_access(instant=True)
                 mark("instant_match", verb=intent.kind)
                 validate_voice()
+                self.control_question = None
                 started = self.start_instant(
                     text, intent, mode, decider, user=user or voice_turn is not None, pointer=pointer
                 )
@@ -1932,7 +1940,13 @@ class Session:
             self.mode = previous
             raise
         validate_voice()
-        if voice_turn is not None and key is not None:
+        if choice:
+            if question is not self.control_question or not question.valid(self):
+                raise ValueError("target choice expired")
+            b.chosen_control = choice
+            t = self.tasks.activate(question.task_id)
+            self._published_tasks.pop(t.id, None)
+        elif voice_turn is not None and key is not None:
             previous_task = self.tasks.get(key)
             if previous_task is None or key != voice_turn.task_id:
                 raise ValueError("missing task to revise")
@@ -1941,6 +1955,7 @@ class Session:
             self._published_tasks.pop(key, None)
         else:
             t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
+        self.control_question = None
         if hosted and (user or voice_turn is not None):
             context = self.voice_context.recent()
             if context:
@@ -3020,6 +3035,7 @@ class Session:
 
     async def stop(self, notify=True, *, nack_id=None):
         async with self._stop_lock:
+            self.control_question = None
             self.stopping = True
             self._invalidate_observations()
             if self.display_inbox:

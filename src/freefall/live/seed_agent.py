@@ -1114,6 +1114,20 @@ class SeedRealtimeAgent(LiveAgent):
             return
         if ev.kind == "transcript_in" and ev.final:
             timeline_mark("seed_speech_end")
+            # Only a final, accepted user utterance can resolve a live local offer.
+            question = getattr(self.s, "control_question", None)
+            if (self.hosted and question and not is_stop(ev.text) and question.valid(self.s)
+                    and not self.s.turn_busy() and question.proposal.choose(ev.text)):
+                self.hosted.heard(ev.text)
+                self.hosted.begin(True)
+                await self.hosted.submit("start")
+                self._answered_control = True
+                return
+        if ev.kind == "response_started" and getattr(self, "_answered_control", False):
+            self._answered_control = False
+            self.hosted.begin(False)
+            self.hosted.responding = True
+            return
         elif ev.kind in ("response_started", "error", "interrupted", "turn_complete"):
             timeline_mark("seed_response_done" if ev.kind == "turn_complete" else "seed_" + ev.kind)
         if ev.kind == "tool_call":
