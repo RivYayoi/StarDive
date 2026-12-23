@@ -5,13 +5,20 @@ from __future__ import annotations
 import re
 import uuid
 
-from ..brain.completion import directory_names, folder_shortcut, navigation_target, result_only_navigation
+from ..brain.completion import (
+    directory_names,
+    folder_shortcut,
+    navigation_target,
+    result_only_navigation,
+    spoken_folder,
+)
 from ..commands import quote
 from ..elements import parse_table
 
 
 def names_for(task):
-    raw = navigation_target(task)
+    spoken = spoken_folder(task)
+    raw = spoken.literal if spoken else navigation_target(task)
     if not raw:
         return []
     names = directory_names(raw)
@@ -61,7 +68,16 @@ class ScreenDirectory:
         gesture = "open" if result_only_navigation(b.task) and native else "double"
         if folder_shortcut(b.task):
             gesture = "shortcut"
-        reply, status = await self.query(frame, 2.0, directory_names=names, directory_gesture=gesture)
+        fields = {}
+        spoken = spoken_folder(b.task)
+        if spoken and spoken.side:
+            if "ax.directory.window" not in self.s.capabilities:
+                self.lines = ['say "当前客户端无法核对窗口位置，请只显示目标窗口并重新指定文件夹。"']
+                return
+            fields["directory_side"] = spoken.side
+            if spoken.app:
+                fields["directory_app"] = spoken.app
+        reply, status = await self.query(frame, 2.0, directory_names=names, directory_gesture=gesture, **fields)
         token = reply.get("directory_token")
         if status == "ready" and isinstance(token, str) and re.fullmatch(r"dir_[a-zA-Z0-9-]{1,60}", token):
             try:

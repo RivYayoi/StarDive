@@ -420,7 +420,9 @@ def test_late_fragment_does_not_replay_completed_task(monkeypatch, words):
 
 
 @pytest.mark.parametrize("mode", ["drive", "background", "guide", "dry-run"])
-@pytest.mark.parametrize("status", ["ready", "local", "ambiguous", "stale", "pending", "missing_proof", "shortcut"])
+@pytest.mark.parametrize(
+    "status", ["ready", "local", "direction", "ambiguous", "stale", "pending", "missing_proof", "shortcut"]
+)
 @pytest.mark.parametrize("scope", ["app", "screen"])
 def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
     from io import BytesIO
@@ -437,6 +439,8 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
             s.capture_mode = scope
             s.target_app = "Fixture" if scope == "app" else None
             s.capabilities = set(s.capabilities) | {"ax.query", "ax.directory"}
+            if status == "direction":
+                s.capabilities.add("ax.directory.window")
             s.consent = True
             s.voice_context.restore("test-account", False)
             from freefall.server.dispatch import WireGate
@@ -484,13 +488,15 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
                             frame=[1280, 831],
                         )
                     assert "归档" in data["directory_names"]
+                    if status == "direction":
+                        assert data["directory_side"] == "right" and data["directory_app"] == "访达"
                     if status == "shortcut":
                         assert data["directory_gesture"] == "shortcut"
                     elif mode == "background":
                         assert data["directory_gesture"] == ("open" if status == "local" else "double")
                     return dict(
                         directory_status="ready"
-                        if status in ("pending", "missing_proof", "shortcut", "local")
+                        if status in ("pending", "missing_proof", "shortcut", "local", "direction")
                         else status,
                         directory_token=token,
                         frame=[1280, 831],
@@ -505,7 +511,8 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
                 return dict(ok=True, observed={"via": "hid-events"}, at=2.0)
 
             s.request = desktop
-            request(peer, "选中归档文件夹，然后按 Command+O" if status == "shortcut" else "打开归档文件夹。")
+            words = "选中归档文件夹，然后按 Command+O" if status == "shortcut" else "打开归档文件夹。"
+            request(peer, "打开右边那个访达窗口里的归档文件夹。" if status == "direction" else words)
             assert (await result(peer))["ok"]
             await asyncio.wait_for(s.job, 5)
             assert queries and not model.calls
@@ -524,7 +531,7 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
             elif status == "pending" and mode in ("drive", "background"):
                 assert len(actions) == 1 and len(queries) == 2
                 assert not any(k == "say" and "已打开" in d.get("text", "") for k, d in events)
-            elif status in ("pending", "missing_proof", "ready", "local"):
+            elif status in ("pending", "missing_proof", "ready", "local", "direction"):
                 assert len(actions) == 1
                 assert actions[0]["open_folder"] == {"table": token, "n": 1}
                 assert actions[0]["line"].startswith("point " if mode == "guide" else "double ")

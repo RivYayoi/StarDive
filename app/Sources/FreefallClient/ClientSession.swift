@@ -346,7 +346,7 @@ public final class ClientSession {
         var c = StarDive.capabilities
         if config.onDeviceSpeech != nil { c.append("audio.fallback_id") }
         if supportsSingleWindow { c.append("input.single_window") }
-        if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local"] }
+        if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local", "ax.directory.window"] }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
@@ -1303,11 +1303,12 @@ public final class ClientSession {
             var hint: String?
             let found: (ScreenDirectory?, String)
             if let token = q.directory_token, let prior, token == prior.token, prior.mapping == mapping,
-               q.directory_names == nil, q.directory_gesture == nil {
+               q.directory_names == nil, q.directory_gesture == nil, q.directory_side == nil, q.directory_app == nil {
                 found = (prior, prior.readback())
             } else if !readback, let names = q.directory_names, let gesture = q.directory_gesture {
                 found = ScreenDirectory.find(names, gesture: gesture, mapping: mapping, backend: backend,
-                                             bound: bound, allowLocal: allowLocal, hint: { hint = $0 }, valid: valid)
+                                             bound: bound, allowLocal: allowLocal, hint: { hint = $0 },
+                                             side: q.directory_side, appName: q.directory_app, valid: valid)
             } else { found = (nil, "stale") }
             let localHint = hint
             DispatchQueue.main.async {
@@ -1323,7 +1324,7 @@ public final class ClientSession {
     }
 
     func answerAX(_ q: AXQuery) {
-        if q.directory_frame != nil || q.directory_names != nil || q.directory_token != nil || q.directory_gesture != nil {
+        if q.directory_side != nil || q.directory_app != nil || q.directory_frame != nil || q.directory_names != nil || q.directory_token != nil || q.directory_gesture != nil {
             directoryAnswer(q)
             return
         }

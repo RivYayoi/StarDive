@@ -28,7 +28,14 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.completion import FolderGoal, explorer_target, navigation_target, result_only_navigation, unresolved_folder
+from ..brain.completion import (
+    FolderGoal,
+    explorer_target,
+    navigation_target,
+    result_only_navigation,
+    spoken_folder,
+    unresolved_folder,
+)
 from ..open_links import SCHEME
 from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
@@ -1880,7 +1887,7 @@ class Session:
             intent = instant.match(
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
-            if await self._needs_screen_open(text, intent):
+            if spoken_folder(text) or await self._needs_screen_open(text, intent):
                 intent = None
             self.idle()  # another task may have started during the table read
             validate_voice()
