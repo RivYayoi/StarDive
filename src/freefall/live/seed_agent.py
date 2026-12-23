@@ -1211,16 +1211,21 @@ class SeedRealtimeAgent(LiveAgent):
                             self.s.desktop.send("live", kind="reply_only")
                     self.hosted.ready = None
                     self.hosted.resume.set()
-                    audio = bytes(self.hosted.audio)
-                    self.hosted.audio.clear()
+                    # Detach rather than copy up to 90 seconds of provisional PCM.
+                    audio, self.hosted.audio = self.hosted.audio, bytearray()
+                    serial = self.hosted.serial
                     generation = self._generation
                     if audio and self._asr_at is not None:
                         self.timing.sample("asr_to_playback", time.monotonic() - self._asr_at)
                         self._asr_at = None
-                    for i in range(0, len(audio), 24000):
+                    # Send a short first packet and recheck the turn after each
+                    # await, including the final packet before publishing captions.
+                    for i in range(0, len(audio), 4800):
                         if generation != self._generation or self.closed or self.s.live is not self:
                             return
-                        await super()._on_event(LiveEvent("audio_out", audio=audio[i : i + 24000]))
+                        await super()._on_event(LiveEvent("audio_out", audio=bytes(audio[i : i + 4800])))
+                        if serial != self.hosted.serial or self.closed or self.s.live is not self:
+                            return
             elif ev.kind in ("interrupted", "playback_interrupted"):
                 self.hosted.clear()
                 self.playing_until = NOT_PLAYING
