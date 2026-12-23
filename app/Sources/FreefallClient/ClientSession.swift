@@ -346,9 +346,10 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = StarDive.capabilities
+        if supportsScreenDirectory { c.append("ax.controls") }
         if config.onDeviceSpeech != nil { c.append("audio.fallback_id") }
         if supportsSingleWindow { c.append("input.single_window") }
-        if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local", "ax.controls"] }
+        if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local"] }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
@@ -1360,11 +1361,11 @@ public final class ClientSession {
     }
 
     func answerAX(_ q: AXQuery) {
-        if let seq = q.controls_frame { queryControls(q, seq: seq); return }
         if q.directory_frame != nil || q.directory_names != nil || q.directory_token != nil || q.directory_gesture != nil {
             directoryAnswer(q)
             return
         }
+        if let seq = q.controls_frame { queryControls(q, seq: seq); return }
         // A session with a target app answers about that target only (in
         // Private mode, the process the capture is bound to); the query's own
         // `app` is ignored.

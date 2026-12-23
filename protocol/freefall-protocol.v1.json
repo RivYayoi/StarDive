@@ -629,7 +629,7 @@
         "directory_gesture": {"enum": ["open","double","shortcut"]},
         "directory_token": {"type": "string", "pattern": "^dir_[a-zA-Z0-9-]{1,60}$"}
       },
-      "examples": [{"query_id":"ui_example", "controls_frame": 41}, {"query_id": "ax_1"}, {"query_id": "ax_2", "directory_names": ["Archive"], "directory_frame": 34, "directory_gesture":"open"}]
+      "examples": [{"query_id": "ax_1"}, {"query_id": "ax_2", "directory_names": ["Archive"], "directory_frame": 34, "directory_gesture":"open"}]
     }
   }
 }

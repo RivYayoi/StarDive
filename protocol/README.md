@@ -182,3 +182,5 @@ opaque IDs are returned. A complete result has `controls_table` for one
 existing element command. No table means no authority to act on the reply.
 Requery after clarification. Never use an old number on a new table.
 Older peers keep their existing frame and element paths.
+
+Example control request is `{"query_id":"ui_example","controls_frame":41}`.

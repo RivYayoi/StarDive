@@ -291,9 +291,9 @@ public struct LiveActivity: Codable, Equatable, Sendable {
 }
 
 public struct AXQuery: Codable, Equatable, Sendable {
-    public var controls_frame: UInt32?
     public var directory_names: [String]?
     public var directory_frame: UInt32?
+    public var controls_frame: UInt32?
     public var directory_gesture: String?
     public var directory_token: String?
     public var query_id: String
