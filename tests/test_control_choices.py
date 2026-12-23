@@ -121,3 +121,25 @@ def test_choice_expires_and_does_not_cross_scope():
     s.mode = "drive"
     s.clock.now = lambda: 60
     assert not s.control_question.valid(s)
+
+
+def test_ephemeral_number_is_not_a_field_name_and_real_sensitive_names_remain():
+    from freefall.safety.gate import SafetyGate
+
+    def control(identifier):
+        entry = row(1, "Search", "AXSearchField")
+        entry["id"] = "42fd52fb-11a0-471e-9979-24fbbcb7ab03|" + identifier
+        return table(entry).get(1)
+
+    assert SafetyGate.fast_field(control(""))
+    assert not SafetyGate.fast_field(control("verification-code"))
+    assert not SafetyGate.fast_field(control("OTP1"))
+
+
+@pytest.mark.parametrize(
+    "words", ["点击不了设置", "点这个可以吗", "点击设置，再打开隐私", "点击左边还是右边", "点击后不用发送"]
+)
+def test_ambiguous_or_multistep_is_not_a_direct_command(words):
+    from freefall.server.controls import Request
+
+    assert Request.parse(words) is None

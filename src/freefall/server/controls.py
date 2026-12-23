@@ -22,8 +22,18 @@ def read_controls(reply, frame):
         return None
     if not table or table.truncated or len(table) != len(reply["elements"]):
         return None
-    ids = {e.get("id") for e in table.elements.values()}
-    return table if None not in ids and len(ids) == len(table) else None
+    ids = set()
+    for element in table.elements.values():
+        # The reference is not a field name. Keep actual AX identifiers and
+        # aliases visible to the safety gate, including OTP and delete labels.
+        ref, _, native = element.pop("id", "").partition("|")
+        if not ref or ref in ids:
+            return None
+        ids.add(ref)
+        element["control_ref"] = ref
+        if native:
+            element["id"] = native
+    return table
 
 
 async def visible_controls(s, frame):
@@ -50,7 +60,9 @@ class Request:
     @classmethod
     def parse(cls, words):
         words = re.sub(r"^(?:请|请你|帮我|麻烦你|你帮我|please\s+)*", "", words.strip(), flags=re.I)
-        if re.search(r"[\r\n？?]|然后|接着|再点|并且|并发送|不要|别点|或者|还是|能否|是否|吗[。！]?$", words):
+        if re.search(
+            r"[\r\n？?]|然后|接着|[,，；;]再|再点|并且|并发送|不要|不了|不用|别点|或者|还是|能否|是否|吗[。！]?$", words
+        ):
             return None
         typing = re.fullmatch(r"在(.{1,40}?)(?:里|中)?输入\s*(.+)", words)
         if typing:
@@ -171,7 +183,7 @@ def choices(request, table):
         elif request.role and request.role != role:
             continue
         if name := el.get("title"):
-            yield Choice(n, el["id"], role, name, tuple(el[k] for k in ("x", "y", "w", "h")))
+            yield Choice(n, el["control_ref"], role, name, tuple(el[k] for k in ("x", "y", "w", "h")))
 
 
 def resolve(request, table, chosen=None):

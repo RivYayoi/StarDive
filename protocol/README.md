@@ -177,8 +177,10 @@ advertise this capability and receive only ordinary queries.
 With the optional `ax.controls` capability an owner task can request
 `ax.query` with only `query_id` and `controls_frame`. The Mac answers with
 the current bound application or the frontmost application on the shared
-screen. Only visible actionable labels, roles, frame geometry and short-lived
-opaque IDs are returned. A complete result has `controls_table` for one
+screen. Only hit-tested actionable controls are returned, without field values.
+Their id joins a short-lived opaque reference and the AX identifier with
+a vertical bar. The local gate checks the identifier and all label aliases.
+Only the display name, role and position go into the planner's list. A complete result has `controls_table` for one
 existing element command. No table means no authority to act on the reply.
 Requery after clarification. Never use an old number on a new table.
 Older peers keep their existing frame and element paths.

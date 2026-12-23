@@ -33,8 +33,10 @@ struct VisibleControls {
               item.enabled != false, item.dialog == nil, item.layer == nil,
               let name = [item.title, item.label, item.placeholder, item.help].compactMap({ $0 })
                 .first(where: { !$0.isEmpty && $0.count <= 100 && !$0.contains(where: \.isNewline) }) else { return nil }
-        return AXElementInfo(role: item.role, title: name,
-                             x: item.x, y: item.y, w: item.w, h: item.h, n: item.n, help: item.help)
+        var info = AXElementInfo(role: item.role, title: name, label: item.label, placeholder: item.placeholder,
+                                 x: item.x, y: item.y, w: item.w, h: item.h, n: item.n, help: item.help)
+        info.can_type = item.can_type
+        return info
     }
 
     static func visible(_ ref: AXNode, _ snapshot: ElementSnapshot) -> Bool {
@@ -62,8 +64,10 @@ struct VisibleControls {
                 CFEqual($0.ref.element, row.ref.element) && $0.snapshot.rowID == row.snapshot.rowID
                     && $0.snapshot.name == row.snapshot.name && $0.snapshot.role == row.snapshot.role
             }
+            let identifier = row.info.id ?? ""
+            guard identifier.utf8.count <= 140 else { return nil }
             row.info = label
-            row.info.id = prior?.info.id ?? UUID().uuidString
+            row.info.id = prior?.info.id ?? (UUID().uuidString + "|" + identifier)
             entries.append(row)
         }
         return entries.isEmpty ? nil : VisibleControls(entries: entries)
