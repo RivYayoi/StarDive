@@ -218,6 +218,7 @@ mod tests {
             session: "s".into(),
             brain: "freefall/0.2".into(),
             display_segments: None,
+            speech_fallback_id: None,
             provider: Some(provider.into()),
             decider: Some(decider.into()),
             stt: Some(stt.into()),

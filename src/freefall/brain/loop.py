@@ -62,7 +62,7 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
-from .completion import FolderGoal, folder_demo, folder_shortcut, navigation_target, unresolved_folder
+from .completion import FolderGoal, explorer_target, folder_demo, folder_shortcut, navigation_target, unresolved_folder
 from .prompt import NAVIGATION_CHECK, build_context, folder_hint, system_prompt
 from .stream_guard import StreamGuard
 
@@ -1613,7 +1613,7 @@ class Brain:
             navigation = self._navigation and (
                 opens_by_double_click(cmd) or (cmd.verb == "press" and chord_keys(cmd.args["keys"]) == {"cmd", "o"})
             )
-            uncertain = navigation and res.error in ("press_unverified", "no acknowledgement")
+            uncertain = navigation and res.error in ("press_unverified", "folder_unverified", "no acknowledgement")
             if (res.error is None or uncertain) and cmd.verb != "copy":
                 self._observing = navigation
                 self._folder_goal = (
@@ -3007,6 +3007,10 @@ class Brain:
     def _navigation_changed(self) -> bool:
         return self._moved_since_mutation(self._last_posted_client_t) and not self._frames_held_now()
 
+    async def _turn_outcome(self, result: RunResult) -> bool:
+        """Allow a client with a bound receipt to finish before speculative planning."""
+        return False
+
     async def _early_done(self) -> float | None:
         """step_done about the whole task on the settled frame."""
         if self._frames_held_now():
@@ -3143,10 +3147,16 @@ class Brain:
         # Resolving a visible target is independent of permission to operate it.
         requested_target = navigation_target(task)
         self._folder_request = (
-            self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos" and requested_target is not None
+            self.cfg.app_client
+            and requested_target is not None
+            and (
+                resolve_platform(self.cfg.platform) == "macos"
+                or (resolve_platform(self.cfg.platform) == "windows" and explorer_target(self.notes_app()))
+            )
         )
         self._named_folder = bool(
-            self._folder_request
+            resolve_platform(self.cfg.platform) == "macos"
+            and self._folder_request
             and requested_target
             and requested_target.endswith("文件夹")
             and requested_target != "文件夹"
@@ -3329,6 +3339,8 @@ class Brain:
                     if self._folder_issue == "table_truncated"
                     else "More than one folder could match. Show a unique folder and try again."
                 )
+                break
+            if await self._turn_outcome(result):
                 break
             if self._navigation and self._planned_folder and not self._observing and not self._stopping():
                 # A preliminary click can select a row without entering it.
