@@ -1,8 +1,12 @@
-# StarDive 0.0.14 · 豆包与桌面操作
+# StarDive 0.0.17 · 模型选择与桌面操作
 
-本页适用于 [Starixs/StarDive 的 main 分支](https://github.com/starixs/StarDive)。[base 分支](https://github.com/starixs/StarDive/tree/base)保留更换界面前的代码与安装名。项目网站的 0.5.x 录像只说明当时的实验。
+本页介绍 [Starixs/StarDive 主分支](https://github.com/starixs/StarDive)的 macOS 客户端与命令行。[base 分支](https://github.com/starixs/StarDive/tree/base)保留更换界面前的代码与安装名。项目网站的 0.5.x 录像只说明当时的实验。
+
+使用 Windows 时，在[主分支桌面版](clients/windows-app/README.md)的「模型与语音 → 模型与服务」中选择模型。[旧版 0.0.6](windows-ui/README.md) 不支持锐识账号登录。[命令行版（MSI）](clients/windows/README.md)有独立的登录步骤。
 
 ## 在 macOS 安装
+
+从 DMG 安装时，将 **StarDive** 拖入「应用程序」文件夹。以后可以在「应用程序」面板搜索 `StarDive`，也可以从访达双击打开。运行时，程序坞和屏幕顶部菜单栏都会显示 StarDive 图标。点击程序坞图标可继续首次设置或唤起 Agent Island，右键点击菜单栏图标可打开设置或退出。
 
 使用 Apple 芯片 Mac、macOS 14 及以上。先安装 Xcode 或命令行工具，建议使用 Python 3.12 或 3.13。运行 `make app-adhoc` 会创建本地虚拟环境、编译 Swift 客户端并做临时签名。
 
@@ -14,22 +18,29 @@ open -g app/build/FixtureApp.app
 make open
 ```
 
-首次设置先选模型，再确认权限和共享范围。暂时没有密钥，可以选「使用离线演示模型」查看计划。FixtureApp 是独立测试窗口，搜索、归档和发送只改变演示数据。
+首次设置时选择模型，再确认权限和共享范围。FixtureApp 是独立测试窗口，搜索、归档和发送只改变演示数据。
 
 在「设置 → 通用 → 界面语言」选择跟随系统、简体中文或 English，再次打开应用后生效。此项不改变口语语言或模型。
 
-## 连接锐识 Dive 模型
+## 自编译版的模型选择
 
-1. 点击模型页最上方的「锐识 Dive 模型」。未主动选择时，应用会根据已有的可用模型或账号推荐，也可能停在离线体验。
-2. 在[火山方舟控制台](https://ark.volcengine.com/region:cn-beijing/apiKey)使用北京地域的 API 密钥。确认账号能访问 `coze-2-2-turbo-261215`。把密钥粘贴到安全输入框，选择「验证并保存」。验证成功只说明密钥可用，模型是否开通还要看实际请求。
-3. 共享范围选择「仅一个应用」，指定 FixtureApp。核对接收方后继续。同一应用的多个窗口都可能包含在内。切换服务商后若出现新接收方，需要再次确认。
-4. 按需为 **StarDive** 开启屏幕录制、辅助功能和麦克风。系统要求重启时，退出再打开这份应用。授权给终端无法代替应用自己的权限。
-5. 要使用豆包按句连续语音，可使用默认模型或兼容的方舟接入点（`ep-*`）。在设置的「语音」页打开「唤起小岛时自动开启连续语音」。选用本地转写模型或本机 Whisper 服务时，连续语音会保持关闭。完成后也可以打字。
-6. 若要用实时音视频，保留方舟桌面模型，在「模型与语音 → 模型与服务 → API 密钥 → 密钥归属」选「豆包语音（Seed-Realtime）」。在[豆包语音控制台](https://console.volcengine.com/speech/new/setting/apikeys?projectName=default)取得有 [Seed-Realtime](https://docs.volcengine.com/docs/doubao-voice/seedrealtime?lang=zh) 权限的 API Key 并单独保存。自行启动服务时设置 `SEED_REALTIME_API_KEY`。切到「语音」，选择「豆包实时音视频」并启用连续语音，核对共享范围和接收方。首次试用建议选择 FixtureApp。
+`make app`、`make app-adhoc` 和 `make dmg` 默认构建自编译版。首次设置时选择「自有密钥 / 本地模型」，或在设置里切换。以下两种方式均无需锐识账号。
 
-<p align="center"><img width="780" src="assets/stardive-models.png" alt="模型与服务设置，方舟模型和 ARK_API_KEY 的空密钥输入框"></p>
+- **自有 API Key**　选火山方舟，填写北京地域的密钥和可用的模型 ID，例如 `coze-2-2-turbo-261215`。使用 OpenAI 等服务时，在「其他模型」里选择对应服务商。应用把密钥保存在 macOS 钥匙串里，由所选服务商计费。
+- **本地模型**　先启动 Ollama 并下载支持图像的模型，例如运行 `ollama pull qwen3-vl:4b-instruct`。在「其他模型」里选「本地模型 (Ollama)」，填入已下载的模型名。语音识别单独配置，需要音频留在本机时选本机转写或只用文字。
 
-选用本机服务和默认豆包模型时，规划、控件定位、模型决策、按键录音识别和方舟按句语音共用方舟配置。系统朗读使用 macOS 语音。千问、其他服务商及自建服务的能力和数据去向可能不同，应以实际配置与共享说明为准。
+安装官方发行版后会改用锐识账号。要继续使用自己的模型，请从新版源码重新构建。发布工作流和 Starixs 的 `make app-signed`、`make dmg-signed` 均构建官方版。开发时可用 `STARDIVE_EDITION=official make app-adhoc` 验证官方流程。
+
+## 登录锐识账号
+
+官方下载包需要登录。自编译版选择「锐识账号」后也可使用以下流程。
+
+1. 在首次设置中点「登录 / 注册锐识账号」，按浏览器提示完成登录。看屏、语音和桌面操作使用锐识积分，无需配置第三方 API 密钥。
+2. 共享范围选择「仅一个应用」，指定 FixtureApp。核对接收方后继续。同一应用的多个窗口都可能包含在内。
+3. 按需为 **StarDive** 开启屏幕录制、辅助功能和麦克风。系统要求重启时，退出再打开这份应用。授权给终端无法代替应用自己的权限。
+4. 在「设置 → 语音」查看当前账号可用的语音方式。启用前请核对接收方、共享范围和费用。也可以直接打字。
+
+官方版可用的语音方式以账号页面为准。下文涉及自备密钥的设置适用于自编译版。
 
 ## 在模拟窗口里验证
 
@@ -38,10 +49,10 @@ make open
 | 看屏准确 | 选「指导」，问「请指出 Search 按钮，别点击」 | 检查标注是否落在搜索按钮，搜索框内容应保持原样。 |
 | 不发送输入 | 选「预演」，说「在搜索框输入苹果并搜索」 | 有操作计划，窗口内容不变。 |
 | 后台操作 | 选「后台」，发出相同指令 | 输入框显示「苹果」，结果区出现 `Results for 苹果`。 |
-| 验证确认 | 在方舟按句模式的演示窗口要求发送 | 查看确认条并选择拒绝，或等倒计时结束。仅在启用操作确认时适用。 |
+| 验证确认 | 在 FixtureApp 中要求发送模拟内容 | 查看确认条并选择拒绝，或等倒计时结束。仅在启用操作确认时适用。 |
 | 前台接管 | 确认没有敏感窗口，单独允许前台控制，切到「前台」并把测试窗口置前 | 模型会使用实际键鼠。可移动鼠标接管，也能连按两次 Esc 停止。 |
 
-表中列的是试用目标。不同模型、控件支持和系统权限会影响结果。预演仍可能使用真实画面发起模型请求。要彻底离线，使用首次设置的本机体验。
+表中列的是试用目标。不同模型、控件支持和系统权限会影响结果。指导和预演仍可能把真实画面发给所选模型服务商，试用前请检查共享范围。
 
 ## 说话、打断和停止
 
@@ -65,7 +76,7 @@ make open
 
 `make app` 使用稳定签名流程，可能创建专用本机签名钥匙串。`make app-adhoc` 适合临时构建，重建后可能要再次授权。`make dmg` 在 Apple 芯片 Mac 上生成带 Python 服务的 `dist/StarDive.dmg`。`make dmg-check` 会挂载并使用模拟数据自检。没有开发者签名或公证时，macOS 可能阻止打开。先核对来源和校验值，遵循所在环境的安装要求。
 
-| 数据 | 0.0.14 的位置 |
+| 数据 | 0.0.17 的位置 |
 |---|---|
 | 应用与钥匙串服务标识 | `com.starixs.StarDive` |
 | 本机模型和记忆 | `~/.stardive/` |
@@ -78,7 +89,7 @@ make open
 
 ## 复盘实时语音操作
 
-使用含此改动的 macOS 客户端和内置服务时，每次启动 Seed-Realtime 都会在本机数据目录的 `seed-traces/` 下写一份脱敏记录，默认位置为 `~/.stardive/seed-traces/seed-*.jsonl`。语音停止后仍可查看。要关闭落盘，在用户配置文件顶层设置 `seed_trace = false` 并重启应用。无需启用可能含正文的 `--runs-dir`。
+只有 Seed-Realtime 会话会生成这类诊断记录。使用按句语音时不会生成。启用记录后，文件会写入本机数据目录的 `seed-traces/` 下写一份脱敏记录，默认位置为 `~/.stardive/seed-traces/seed-*.jsonl`。语音停止后仍可查看。要关闭落盘，在用户配置文件顶层设置 `seed_trace = false` 并重启应用。无需启用可能含正文的 `--runs-dir`。
 
 在已准备好项目虚拟环境的源码目录运行以下命令。它们只读取记录或使用合成数据，不向桌面或真实联系人投递输入。
 
@@ -99,9 +110,18 @@ make test-seed-trace
 
 ## 常见问题
 
-**手动启动的服务为什么没有按配置选择实时模型？** 用 `stardive serve` 时，在 `~/.config/stardive/config.toml` 顶层设置 `live_provider`。服务自动读取当前目录的 `stardive.toml` 时会忽略这一项。要采用这个文件，先确认它的全部内容可信，再运行 `stardive serve --config stardive.toml`。服务进程中的 `FREEFALL_LIVE_PROVIDER` 优先于这两种文件设置。桌面应用启动的服务按应用选择的模型配置，以上说明只适用于手动启动。
+**手动启动服务时如何选择模型？** 在源码目录执行 `make venv`。没有其他配置时，源码版命令行默认使用本机 Ollama。以下命令任选一条，使用方舟前通过环境变量 `ARK_API_KEY` 提供密钥。命令行不会自动读取应用保存在钥匙串里的第三方密钥。
 
-**配置方舟以后仍无法操作。** 检查当前模式是否为指导或预演，接入点是否可用，服务连接地址是否正确。自建服务有自己的配置和密钥，应用不会把新密钥交给它。
+```sh
+.venv/bin/stardive serve --provider ollama:qwen3-vl:4b-instruct
+.venv/bin/stardive serve --provider ark:coze-2-2-turbo-261215
+```
+
+选择锐识时，先运行 `.venv/bin/stardive login`，再运行 `.venv/bin/stardive serve --provider raixis:doubao-seed-2-2-turbo`。官方发行版只接受锐识规划模型。
+
+检查 `~/.config/stardive/config.toml` 顶层的 `live_provider`。自动读取当前目录的 `stardive.toml` 时会忽略这一项。只有在确认整个文件可信后，才用 `.venv/bin/stardive serve --config stardive.toml` 显式读取它。`FREEFALL_LIVE_PROVIDER` 优先于文件设置，旧值也会导致启动失败。桌面应用启动的服务按应用选择的模型配置。
+
+**登录后仍无法操作。** 检查当前模式是否为指导或预演，再确认共享范围、系统权限和服务连接状态。
 
 **输入了文字但看不到回执。** 打开任务记录，检查最后一步是否等待确认、已中断或失败。先核对目标窗口现状，再决定是否重试。预演模式不会发送实际输入。
 

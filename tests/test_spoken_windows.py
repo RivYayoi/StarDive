@@ -50,3 +50,10 @@ def test_unsupported_client_never_falls_back_to_coordinate_input():
         assert len(route.lines) == 1 and route.lines[0].startswith("say ")
 
     asyncio.run(run())
+
+
+def test_spoken_window_preserves_literal_and_spoken_candidates():
+    assert names_for("打开左边窗口里叫做夏季的那个文件夹") == ["叫做夏季的那个", "夏季", "叫做夏季的那个文件夹"]
+    assert names_for("打开右边窗口里的「项目那个」文件夹") == ["项目那个"]
+    assert "那个夏季" in names_for("把那个夏季文件夹打开")
+    assert not names_for("把夏季和冬季文件夹打开")
