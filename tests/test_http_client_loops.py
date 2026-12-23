@@ -141,6 +141,61 @@ def test_new_proxy_takes_effect_without_replaying_or_cutting_off_a_stream(monkey
             second.shutdown()
 
 
+@pytest.mark.parametrize("rotate", [False, True])
+def test_cancelled_error_read_retires_only_its_own_pool(monkeypatch, rotate):
+    closing, started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    clients = []
+    original = httpx.AsyncClient
+
+    class ErrorBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"error":"unavailable"}'
+
+        async def aclose(self):
+            closing.set()
+            await asyncio.Future()
+
+    async def send(request):
+        if request.method == "POST":
+            return httpx.Response(502, stream=ErrorBody())
+        if request.url.path == "/peer":
+            started.set()
+            await release.wait()
+        return httpx.Response(200)
+
+    def make(**kwargs):
+        transport = httpx.MockTransport(send)
+        clients.append(original(transport=transport, **kwargs))
+        return clients[-1]
+
+    monkeypatch.setattr(httpx, "AsyncClient", make)
+    url = "http://127.0.0.1"
+
+    async def run():
+        pool = client(url)
+        task = asyncio.create_task(anext(sse_json(url, headers={}, payload={})))
+        await closing.wait()
+        if rotate:
+            await pool.aclose()
+        peer = asyncio.create_task(pool.get(url + "/peer"))
+        try:
+            await started.wait()
+            task.cancel("stop")
+            with pytest.raises(asyncio.CancelledError, match="stop"):
+                await task
+            assert not clients[-1].is_closed
+            assert (await pool.get(url + "/next")).status_code == 200
+            assert len(clients) == 2  # the initial pool and exactly one replacement
+        finally:
+            release.set()
+            await asyncio.gather(peer, return_exceptions=True)
+            await aclose_all()
+        assert peer.result().status_code == 200
+        assert all(c.is_closed for c in clients)
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+
+
 def test_pooled_client_is_not_reused_across_event_loops():
     with ThreadingHTTPServer(("127.0.0.1", 0), _Handler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -261,6 +316,46 @@ def test_proxy_exclusions_rotate_only_remote_clients_and_close_retired_pools(mon
         assert all(c.is_closed for c in clients)
 
     asyncio.run(check())
+
+
+def test_last_cancelled_stream_does_not_interrupt_retired_pool_cleanup(monkeypatch):
+    closing, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class Response(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"unused"
+
+        async def aclose(self):
+            closing.set()
+            await asyncio.Future()
+
+    class Transport(httpx.MockTransport):
+        async def aclose(self):
+            await release.wait()  # Closing a second idle connection can take another turn.
+            finished.set()
+
+    original = httpx.AsyncClient
+    transport = Transport(lambda _: httpx.Response(200, stream=Response()))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=transport, **kw))
+    url = "http://127.0.0.1"
+
+    async def stream():
+        async with client(url).stream("GET", url):
+            pass
+
+    async def run():
+        task = asyncio.create_task(stream())
+        try:
+            await closing.wait()
+            task.cancel("stop")
+            with pytest.raises(asyncio.CancelledError, match="stop"):
+                await task
+        finally:
+            release.set()
+            await aclose_all()
+        assert finished.is_set()
+
+    asyncio.run(asyncio.wait_for(run(), 2))
 
 
 def test_invalid_proxy_does_not_expose_its_value(monkeypatch):
