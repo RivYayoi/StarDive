@@ -259,9 +259,7 @@ final class AppState: ObservableObject {
     }
     var pickingFirstModel = false
     @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .background } } }
-    /// Ask before sending, deleting, paying or entering credentials (default
-    /// on). Off: StarDive asks only before quitting an app or closing a window
-    /// or tab. Sent to the brain in session.create.
+    /// Ask before spending money or deleting in local Mac user tasks.
     @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky"); captureChanged(oldValue != confirmRisky) } }
     @Published var countdown: Int {
         didSet {
@@ -1947,6 +1945,10 @@ final class AppState: ObservableObject {
                 self.answer = nil
                 self.answerIsProblem = false
             } else { self.showAnswer(text) }
+        }
+        s.events.directoryClarification = { [weak self, weak s] hint in
+            guard let self, let s, self.session === s else { return }
+            self.showAnswer(hint)
         }
         s.events.say = { [weak self, weak s] text in
             guard let self, let s, self.session === s else { return }

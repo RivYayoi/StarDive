@@ -85,7 +85,8 @@ import Testing
         #expect(s.overlay?.model.state == .idle)
     }
 
-    @Test func spokenPermissionBelongsToOneVisibleRequest() throws {
+    @Test(arguments: [LiveProviders.doubao, LiveProviders.raixisRealtime])
+    func spokenPermissionBelongsToOneVisibleRequest(provider: String) throws {
         let s = session(sendsMicrophone: true)
         let model = try #require(s.overlay?.model)
         s.overlay?.islandMode = true
@@ -99,8 +100,8 @@ import Testing
         let speech = FakeSpeech()
         s.speaker = speech
         s.microphoneOpen = { true }
-        s.startLive(provider: LiveProviders.doubao)
-        s.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": .string(LiveProviders.doubao)]))
+        s.startLive(provider: provider)
+        s.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": .string(provider)]))
         func request(_ id: String, voice: Bool = true) {
             s.handle(Envelope(type: EventType.confirmRequest, ts: 1, data: [
                 "confirm_id": .string(id), "summary": "Send?", "countdown_s": 60, "voice": .bool(voice),

@@ -409,6 +409,7 @@ class Session:
         # Tasks whose last run ended on a question to the user (public #1164):
         # MCP reports them as needing input, not completed.
         self.asked = set()
+        self.control_question = None
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
         # When and after which command a line last moved keyboard focus
@@ -583,7 +584,7 @@ class Session:
             return await self.desktop.ask_ui(self, "approve", seconds, summary=data["summary"], seconds=seconds)
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         live = self.live
-        if kind == "confirm.request" and isinstance(live, ArkConversation):
+        if kind == "confirm.request" and isinstance(live, (ArkConversation, SeedRealtimeAgent)):
             if live.begin_confirmation(key):
                 data["voice"] = True
         try:
@@ -594,7 +595,7 @@ class Session:
             return None
         finally:
             self.pending.pop(key, None)
-            if kind == "confirm.request" and isinstance(live, ArkConversation):
+            if kind == "confirm.request" and isinstance(live, (ArkConversation, SeedRealtimeAgent)):
                 live.end_confirmation(key)
 
     def resolve(self, key, value):
@@ -740,6 +741,8 @@ class Session:
                 return
             if len(payload) % 2:
                 raise ValueError("invalid PCM16")
+            if isinstance(self.live, SeedRealtimeAgent):
+                self.live.note_microphone(seq, payload)
             self.live.feed_audio(payload)
             return
         if kind == 2:
@@ -1854,11 +1857,22 @@ class Session:
         # A control/MCP caller cannot self-declare a voice request.
         linked_voice = isinstance(self.live, ArkConversation) and self.live.turn is asyncio.current_task()
         linked_voice = linked_voice or voice_turn is not None
+        question = self.control_question
+        choice = None
+        if (
+            question
+            and question.valid(self)
+            and (user or linked_voice)
+            and key is None
+            and not selection
+            and (mode is None or mode == self.mode)
+        ):
+            choice = question.proposal.choose(text)
         screen_request = self.display_inbox.route(text) if self.display_inbox and (user or linked_voice) else NO_REQUEST
         if user and self.display_inbox and isinstance(display_hint, DisplayRequest) and screen_request == NO_REQUEST:
             screen_request = DisplayRequest(display_hint.sources, read_only=True, unresolved=True)
         routine = None
-        if selection is None and user and key is None and provider is None:
+        if not choice and selection is None and user and key is None and provider is None:
             routine = routines.match(self.routines, text)
             if routine and (
                 not self.private_capture or routine.target != self.target_app or (mode or self.mode) == "guide"
@@ -1880,6 +1894,7 @@ class Session:
         )
         if (
             selection is None
+            and not choice
             and routine is None
             and key is None
             and not screen_request.read_only
@@ -1922,6 +1937,7 @@ class Session:
                     await check_access(instant=True)
                 mark("instant_match", verb=intent.kind)
                 validate_voice()
+                self.control_question = None
                 started = self.start_instant(
                     text, intent, mode, decider, user=user or voice_turn is not None, pointer=pointer
                 )
@@ -1946,7 +1962,13 @@ class Session:
             self.mode = previous
             raise
         validate_voice()
-        if voice_turn is not None and key is not None:
+        if choice:
+            if question is not self.control_question or not question.valid(self):
+                raise ValueError("target choice expired")
+            b.chosen_control = choice
+            t = self.tasks.activate(question.task_id)
+            self._published_tasks.pop(t.id, None)
+        elif voice_turn is not None and key is not None:
             previous_task = self.tasks.get(key)
             if previous_task is None or key != voice_turn.task_id:
                 raise ValueError("missing task to revise")
@@ -1955,6 +1977,7 @@ class Session:
             self._published_tasks.pop(key, None)
         else:
             t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
+        self.control_question = None
         if hosted and (user or voice_turn is not None):
             context = self.voice_context.recent()
             if context:
@@ -1996,10 +2019,16 @@ class Session:
         # Only a new user request or accepted local voice turn may authorize a
         # long strategy. Never record its state-dependent moves as a routine.
         options = {}
-        if (user or linked_voice) and key is None and not (routine or selection or screen_request.read_only):
+        if (
+            not choice
+            and (user or linked_voice)
+            and key is None
+            and not (routine or selection or screen_request.read_only)
+        ):
             options = strategy.eligible(self, b, text)
         if (
             not options
+            and not choice
             and not routine
             and user
             and self.private_capture
@@ -3098,6 +3127,7 @@ class Session:
 
     async def stop(self, notify=True, *, nack_id=None):
         async with self._stop_lock:
+            self.control_question = None
             self.stopping = True
             self._invalidate_observations()
             if self.display_inbox:

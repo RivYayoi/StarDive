@@ -306,7 +306,8 @@ struct SettingsView: View {
             if !state.directRealtimeActions {
                 PreferenceGroup(tr("操作确认", "Action approval"), icon: "checkmark.shield") {
                     PreferenceSwitch(tr("执行敏感操作前询问", "Ask before sensitive actions"),
-                                     tr("发送、删除、付款、输入密码等操作。", "Covers sends, deletes, payments and passwords."),
+                                     tr("本机任务仅在付款、购买等消费操作和删除前询问。发送消息无需授权。",
+                                        "For local tasks, ask only before spending money or deleting. Sending messages does not require approval."),
                                      $state.confirmRisky)
                     PreferenceRow(tr("等待确认", "Confirmation timeout")) {
                         Text(tr("\(state.countdown) 秒", "\(state.countdown) s")).font(T.monoStrong)

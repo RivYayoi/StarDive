@@ -32,6 +32,7 @@ from ..commands import (
     MAX_STROKES_PER_TURN,
     MUTATING,
     NORM1000,
+    PIXELS,
     SHOW_VERBS,
     Command,
     LineParser,
@@ -1507,6 +1508,9 @@ class Brain:
         else:
             verdict = await self._finalize(cmd, await assessment)
         timing.extra["verdict"] = verdict.action
+        if verdict.decision_ms is not None:
+            timing.extra["risk_ms"] = round(verdict.decision_ms, 1)
+            self._progress(check="safety", risk_ms=timing.extra["risk_ms"], verdict=verdict.action)
         if verdict.fast:
             timing.extra["risk_backend"] = verdict.backend
         if verdict.risk is not None:
@@ -1899,6 +1903,12 @@ class Brain:
         """Optional local landmarks, valid only for this exact planner image."""
         return []
 
+    def _control_question(self, cmd):
+        return None
+
+    async def _visible_plan(self, frame, turn):
+        return self.table, []
+
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         self.draw_budget.new_turn()
@@ -1940,6 +1950,7 @@ class Brain:
                 frames = [frame]
             else:
                 points = ()
+        self.table, local_lines = await self._visible_plan(frame, turn)
         table = self.table
         request_t = self.clock.now()
         obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
@@ -1994,7 +2005,7 @@ class Brain:
                 "If the target is on another screen, ask the user to select it for input. "
                 "If more than one screen matches, ask which. Screens may have different capture times."
             )
-        landmarks = await self._frame_hints(frame)
+        landmarks = [] if local_lines else await self._frame_hints(frame)
         if landmarks and (self.killswitch.stopped or (self.frame_ready and not self.frame_ready(frame))):
             return 0, False
         cursor_px = self._cursor_px(frame)
@@ -2093,7 +2104,9 @@ class Brain:
             elements=len(table) if table else 0,
         )
 
-        parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
+        # Use the client's exact pixel hit for local directory lines.
+        line_space = PIXELS if self._directory_lines else self.space
+        parser = LineParser(width=frame.width, height=frame.height, space=line_space, elements=table if table else None)
         queue: asyncio.Queue = asyncio.Queue()
         self._turn_zooms = {}
         n_cmds = 0
@@ -2171,11 +2184,11 @@ class Brain:
         # Local demonstrations still pass the ordinary parser, gate, mode
         # restrictions and client receipts. No simulated step may run live.
         async def demonstration():
-            yield "\n".join(self._directory_lines or self._demo_lines) + "\n"
+            yield "\n".join(local_lines or self._directory_lines or self._demo_lines) + "\n"
 
         stream = (
             demonstration()
-            if self._directory_lines or self._demo_lines
+            if local_lines or self._directory_lines or self._demo_lines
             else self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
         )
         replan_task = None
@@ -2214,6 +2227,8 @@ class Brain:
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     rejected = True
                     continue
+                if not n_cmds and (question := self._control_question(p)):
+                    p, done_queued = question, True
                 n_cmds += 1
                 if p.verb not in ("wait", "done"):
                     last_step = n_cmds

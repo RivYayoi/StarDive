@@ -305,6 +305,10 @@ pub struct AxElements {
 #[serde(deny_unknown_fields)]
 pub struct AxResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls_table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_options: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_token: Option<String>,

@@ -1326,7 +1326,7 @@ public final class Executor {
     /// refuse with `ax_focus_failed` instead, so the brain checks the line
     /// the normal way before it is sent again.
     public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
-                               axOnly: Bool = false, isCurrent: () -> Bool = { true }) -> ExecOutcome {
+                               axOnly: Bool = false, visibleOnly: Bool = false, isCurrent: () -> Bool = { true }) -> ExecOutcome {
         cancelled = false
         _ = takeFileRowSelection()
         injected.begin()
@@ -1337,7 +1337,20 @@ public final class Executor {
             ExecOutcome(ok: false, error: why, via: "none", observed: detail.map { ["detail": $0] } ?? [:])
         }
         if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
-        guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
+        let pid: pid_t
+        if visibleOnly {
+            guard axOnly, held.isEmpty, selection == nil, isCurrent(), !node.isSecure else { return fail("stale_target") }
+            if let name = targetApp {
+                guard let match = Apps.find(name) else { return fail("no_target_app") }
+                pid = match.processIdentifier
+            } else {
+                guard let front = Apps.frontmost else { return fail("stale_target") }
+                pid = front.processIdentifier
+            }
+        } else {
+            guard let name = targetApp, let match = Apps.find(name) else { return fail("no_target_app") }
+            pid = match.processIdentifier
+        }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
         if pid == ownPID, mode == .background || mode == .drive, !cmd.isShow { return refuseOwnInput([]) }
         if expected.rowID != nil || expected.dialog != nil {
@@ -1372,6 +1385,9 @@ public final class Executor {
             guard context.rowID == id else { return fail("stale_target", "row changed") }
             guard context.dialog == expected.dialog else { return fail("stale_target", "dialog changed") }
             guard ElementReader.snapshot(node) == now, isCurrent(), !cancelled else { return fail("stale_target") }
+        }
+        if visibleOnly {
+            guard VisibleControls.visible(node, expected), isCurrent(), !cancelled else { return fail("stale_target") }
         }
         let center = now.center.map { CGPoint(x: $0.x, y: $0.y) }
         if cmd.isShow {

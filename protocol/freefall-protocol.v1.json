@@ -391,6 +391,8 @@
         "open_state": {"enum": ["foreground", "background", "hidden", "minimized", "unknown"]},
         "app": {"type": ["string", "null"]},
         "directory_token": {"type": "string", "pattern": "^dir_[a-zA-Z0-9-]{1,60}$"},
+        "directory_options": {"type":"array","minItems":1,"maxItems":3,"items":{"type":"string","pattern":"^pick_[a-zA-Z0-9-]{1,50}$"}},
+        "controls_table": {"type": "string", "pattern": "^ui_[a-zA-Z0-9-]{1,60}$"},
         "directory_status": {"enum": ["ready", "missing", "ambiguous", "stale", "pending", "opened", "not_front", "blocked"]},
         "elements": {"type": "array", "items": {"$ref": "#/$defs/AXElement"}},
         "windows": {"type": "array", "items": {"$ref": "#/$defs/Rect"}},
@@ -625,6 +627,8 @@
         "directory_side": {"enum":["left","right","top","bottom"]},
         "directory_app": {"type":"string","minLength":1,"maxLength":100},
         "directory_names": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "string", "minLength": 1, "maxLength": 255}},
+        "directory_choice": {"type":"string","pattern":"^pick_[a-zA-Z0-9-]{1,50}$"},
+        "controls_frame": {"type":"integer", "minimum":0, "maximum":4294967295},
         "directory_frame": {"type": "integer", "minimum": 0},
         "directory_gesture": {"enum": ["open","double","shortcut"]},
         "directory_token": {"type": "string", "pattern": "^dir_[a-zA-Z0-9-]{1,60}$"}

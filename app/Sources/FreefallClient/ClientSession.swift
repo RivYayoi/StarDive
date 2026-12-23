@@ -25,8 +25,7 @@ public struct SessionConfig {
     public var captureMode: CaptureMode = .defaultMode
     public var sharedDisplayID: UInt32?
     public var linkedDisplays: LinkedDisplays?
-    /// Ask before sending, deleting, paying or entering credentials. Off: ask
-    /// only before quitting an app or closing a window or tab.
+    /// Ask before spending money or deleting in local Mac user tasks.
     public var confirmations = true
     public var seedDirect = false
     public var seedJev = false
@@ -110,6 +109,8 @@ public struct SessionEvents {
     public var task: (TaskUpdated) -> Void = { _ in }
     public var clock: (ClockReport) -> Void = { _ in }
     public var say: (String) -> Void = { _ in }
+    /// Finder labels belong only in the local UI, never in speech or CLI logs.
+    public var directoryClarification: ((String) -> Void)?
     public var error: (ErrorEvent) -> Void = { _ in }
     /// Local capture only. A remote error message is never permission evidence.
     public var captureInterrupted: (ScreenCaptureInterruption) -> Void = { _ in }
@@ -344,6 +345,10 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = StarDive.capabilities
+        if supportsScreenDirectory {
+            c.append("ax.controls")
+            if overlay != nil { c.append("ax.controls.confirm") }
+        }
         if config.onDeviceSpeech != nil { c.append("audio.fallback_id") }
         if supportsSingleWindow { c.append("input.single_window") }
         if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local", "ax.directory.window"] }
@@ -957,6 +962,9 @@ public final class ClientSession {
     }
 
     private func retireElementTables() {
+        directoryOptions.removeAll()
+        visibleControls = nil
+        controlToken = nil
         windowProofs.removeAll()
         tableEpoch = UUID()
         tables.removeAll()
@@ -1035,16 +1043,16 @@ public final class ClientSession {
         connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
     }
 
-    /// Only the acknowledged Doubao microphone takes this path. Use the capture
+    /// Only the acknowledged live microphone takes this path. Use the capture
     /// clock, not the time a queued main-thread callback happens to run.
     @MainActor public func sendLiveMicrophone(_ chunk: Data, seq: UInt32, capturedAt: Double) {
+        let audio = seedLive ? playbackEcho.subtract(from: chunk, capturedAt: capturedAt) : chunk
         if let card = overlay?.model.confirm, card.voice, canHearDecision,
            capturedAt >= card.start + BuddyModel.approveSettle,
            capturedAt < card.start + 60, !chunk.isEmpty, chunk.count.isMultiple(of: 2),
-           chunk.withUnsafeBytes({ AudioLevel.level(Array($0.bindMemory(to: Int16.self))) }) > 0 {
+           audio.withUnsafeBytes({ AudioLevel.level(Array($0.bindMemory(to: Int16.self))) }) > 0 {
             decisionAudio.insert(seq)
         }
-        let audio = seedLive ? playbackEcho.subtract(from: chunk, capturedAt: capturedAt) : chunk
         sendAudio(audio, seq: seq)
     }
 
@@ -1256,7 +1264,7 @@ public final class ClientSession {
     }
 
     private var userDirectoryTask = false
-    private var directoryHint: String?
+    var directoryHint: String?
     private var screenDirectory: ScreenDirectory? {
         // Invalidate a queued gesture or focus wait as soon as its proof is retired.
         didSet { if oldValue !== screenDirectory { oldValue?.backend.cancel() } }
@@ -1272,12 +1280,17 @@ public final class ClientSession {
         }
     }
 
+    private var directoryOptions = [DirectoryOption]()
+
     private func directoryAnswer(_ q: AXQuery) {
         let ticket = generation, surface = surfaceEpoch
         func reply(_ status: String, _ match: ScreenDirectory? = nil) {
             var result = AXResult(queryID: q.query_id, app: nil,
                                   elements: status == "ready" ? match.map { [$0.wireRow] } ?? [] : [],
                                   frame: latest.map { [$0.shotW, $0.shotH] })
+            if ["missing", "ambiguous"].contains(status), !directoryOptions.isEmpty {
+                result.directory_options = directoryOptions.map(\.id)
+            }
             result.directory_status = status
             result.directory_token = match?.token
             send(EventType.axResult, result)
@@ -1295,6 +1308,12 @@ public final class ClientSession {
             return self.generation == ticket && self.surfaceEpoch == surface &&
                 (bound == nil || self.capturer?.bound == bound)
         }
+        let selected = directoryOptions.first {
+            $0.id == q.directory_choice && $0.task == task && ProcessInfo.processInfo.systemUptime - $0.created <= 45
+        }
+        directoryOptions.removeAll()
+        if q.directory_choice != nil && (selected == nil || q.directory_token != nil) { reply("stale"); return }
+        let search = q.directory_names.map { DirectorySearch($0, task: task, selected: selected) }
         let prior = screenDirectory
         let backend = executor
         let readback = q.directory_token != nil
@@ -1305,7 +1324,7 @@ public final class ClientSession {
             if let token = q.directory_token, let prior, token == prior.token, prior.mapping == mapping,
                q.directory_names == nil, q.directory_gesture == nil, q.directory_side == nil, q.directory_app == nil {
                 found = (prior, prior.readback())
-            } else if !readback, let names = q.directory_names, let gesture = q.directory_gesture {
+            } else if !readback, let names = search, let gesture = q.directory_gesture {
                 found = ScreenDirectory.find(names, gesture: gesture, mapping: mapping, backend: backend,
                                              bound: bound, allowLocal: allowLocal, hint: { hint = $0 },
                                              side: q.directory_side, appName: q.directory_app, valid: valid)
@@ -1316,9 +1335,43 @@ public final class ClientSession {
                       self.framesHeld == nil, self.latest == mapping else { reply("stale"); return }
                 if !readback {
                     self.screenDirectory = found.0
+                    self.directoryOptions = search?.offered ?? []
                     self.directoryHint = localHint
                 }
                 reply(found.1, found.0)
+            }
+        }
+    }
+
+    private var visibleControls: VisibleControls?
+    private var controlToken: String?
+
+    private func queryControls(_ q: AXQuery, seq: UInt32) {
+        func reply(_ rows: VisibleControls? = nil) {
+            var answer = AXResult(queryID: q.query_id, app: nil, elements: rows?.entries.map(\.info) ?? [],
+                                  frame: latest.map { [$0.shotW, $0.shotH] })
+            answer.controls_table = rows?.token
+            send(EventType.axResult, answer)
+        }
+        controlToken = nil
+        let bound = config.isPrivate ? capturer?.bound : nil
+        guard supportsScreenDirectory, !config.isPrivate || bound != nil,
+              userDirectoryTask, !stopped, !seedActions, !takeoverPending,
+              q.app == nil, q.directory_frame == nil, let task = activeTaskID,
+              let mapping = frames[seq], mapping == latest, framesHeld == nil,
+              invalidThrough.map({ seq > $0 }) ?? true else { reply(); return }
+        let ticket = generation, surface = surfaceEpoch, target = config.targetApp
+        let previous = visibleControls
+        axWork.async { [weak self] in
+            let app = AXSearch.app(target: target, bound: bound)
+            let result = VisibleControls.read(app, mapping: mapping, previous: previous)
+            DispatchQueue.main.async {
+                guard let self, self.activeTaskID == task, self.generation == ticket, self.surfaceEpoch == surface,
+                      self.latest == mapping, !self.stopped, self.framesHeld == nil,
+                      bound == nil || self.capturer?.bound == bound else { reply(); return }
+                self.visibleControls = result
+                self.controlToken = result?.token
+                reply(result)
             }
         }
     }
@@ -1328,6 +1381,7 @@ public final class ClientSession {
             directoryAnswer(q)
             return
         }
+        if let seq = q.controls_frame { queryControls(q, seq: seq); return }
         // A session with a target app answers about that target only (in
         // Private mode, the process the capture is bound to); the query's own
         // `app` is ignored.
@@ -1418,6 +1472,7 @@ public final class ClientSession {
     private var activeTaskID: String? {
         didSet {
             guard activeTaskID != oldValue else { return }
+            controlToken = nil
             // Queue this with opens. A completed or stopped task cannot choose
             // a browser for a later direct command or for a resumed task.
             let opens = activeTaskID == nil ? nil : Executor.TaskOpens()
@@ -1910,8 +1965,10 @@ public final class ClientSession {
     }
 
     private var canHearDecision: Bool {
-        mayTalk && !stopped && !takeoverPending && LiveProviders.isDoubao(requestedDoubaoProvider) && pendingDoubaoStops.isEmpty
-            && LiveProviders.isDoubao(live?.provider) && microphoneCapturing && overlay?.islandMode == true
+        let matchingStream = hostedVoice && requestedDoubaoProvider == LiveProviders.raixisRealtime
+        let dictation = LiveProviders.isDoubao(requestedDoubaoProvider) && LiveProviders.isDoubao(live?.provider)
+        return mayTalk && !stopped && !takeoverPending && (matchingStream || dictation) && pendingDoubaoStops.isEmpty
+            && microphoneCapturing && overlay?.islandMode == true
     }
 
     private func receiveSpokenDecision(_ t: LiveTranscript) {
@@ -1958,14 +2015,20 @@ public final class ClientSession {
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
     func say(_ text: String) {
         let clarification = text.hasPrefix("找到多个匹配项") || text.hasPrefix("没有找到匹配的可见文件夹")
-        overlay?.model.say(clarification ? (directoryHint ?? text) : text)
+        let controlHint = visibleControls.flatMap { VisibleControls.question(text, $0.entries.map(\.info)) }
+        let hint = clarification ? directoryHint : controlHint
         directoryHint = nil
+        overlay?.model.say(hint ?? text)
         // Doubao Live returns text. Use only the opted-in local voice here.
         // Keep a late line out of the new voice until the old run acknowledges Stop.
         let ordinary = live == nil && requestedDoubaoProvider == nil && pendingDoubaoStops.isEmpty
         let localReply = (LiveProviders.isDoubao(live?.provider) || hostedVoice) && speaksDoubaoReplies
-        if !stopped && overlay?.model.confirm?.voice != true && (ordinary || localReply) { speaker?.speak(text) }
-        events.say(text)
+        if !stopped && overlay?.model.confirm?.voice != true && (ordinary || localReply) { speaker?.speak(controlHint == nil ? text : "请确认小岛上的目标。") }
+        if let hint, let show = events.directoryClarification {
+            show(hint)
+        } else {
+            events.say(text)
+        }
     }
 
     /// Where ink may land: the target app's windows (the process the capture
@@ -2439,6 +2502,29 @@ public final class ClientSession {
     /// `press #N` and friends: resolve N in the table the brain named, then
     /// re-read and act on the executor's queue (never on the main thread).
     func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID) {
+        if let ref = cmd.element, ref.table.hasPrefix("ui_") {
+            defer { controlToken = nil }
+            guard ref.n == command.element, controlToken == ref.table, userDirectoryTask, activeTaskID != nil,
+                  let rows = visibleControls, rows.token == ref.table, !takeoverPending, !seedActions,
+                  let row = rows.entries.first(where: { $0.info.n == ref.n }),
+                  let mapping = latest, framesHeld == nil, !stopped,
+                  !config.isPrivate || capturer?.bound?.pid == row.snapshot.pid else {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
+            let surface = surfaceEpoch
+            work.async { [weak self] in
+                guard let self, self.generation == ticket else { return }
+                let outcome = backend.executeElement(command, node: row.ref, expected: row.snapshot, mapping: mapping,
+                    axOnly: true, visibleOnly: true, isCurrent: { self.generation == ticket && self.surfaceEpoch == surface })
+                DispatchQueue.main.async {
+                    guard self.generation == ticket else { return }
+                    if outcome.ok, command.isShow { self.show(command, mapping: mapping, outcome: outcome) }
+                    self.finish(cmd, outcome)
+                }
+            }
+            return
+        }
         guard let ref = cmd.element, ref.n == command.element, let entry = tables.lookup(table: ref.table, n: ref.n) else {
             // An unknown or dropped table: the brain replans on a newer one.
             finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))

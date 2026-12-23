@@ -33,6 +33,49 @@ struct DirectoryChoice {
 }
 
 /// A single-use reference to one visible row, never a new session-wide input target.
+/// No directory name crosses the wire. A choice retains its original window
+/// and file identity for one fresh traversal, never a point to click later.
+struct DirectoryOption {
+    let id = "pick_" + UUID().uuidString
+    let label: String
+    let url: URL
+    let resource: NSObject
+    let owner: ProcessIdentity
+    let window: Int
+    let task: String
+    let created = ProcessInfo.processInfo.systemUptime
+}
+
+final class DirectorySearch: RandomAccessCollection {
+    private let names: [String]
+    var startIndex: Int { names.startIndex }
+    var endIndex: Int { names.endIndex }
+    subscript(i: Int) -> String { names[i] }
+    let task: String
+    let selected: DirectoryOption?
+    var candidates = [DirectoryOption]()
+    var offered = [DirectoryOption]()
+
+    init(_ names: [String], task: String, selected: DirectoryOption?) {
+        self.names = names
+        self.task = task
+        self.selected = selected
+    }
+
+    func remember(_ label: String, _ url: URL, _ owner: ProcessIdentity, _ number: Int) {
+        guard selected == nil, candidates.count < 32,
+              let id = ScreenDirectory.localDirectoryID(url, pid: owner.pid) else { return }
+        candidates.append(DirectoryOption(label: label, url: url, resource: id, owner: owner, window: number, task: task))
+    }
+
+    func offer(_ labels: [String]) {
+        guard selected == nil, !labels.isEmpty, labels.count <= 3 else { return }
+        let matches = labels.map { label in candidates.filter { $0.label == label } }
+        guard matches.allSatisfy({ $0.count == 1 }) else { return }
+        offered = matches.compactMap(\.first)
+    }
+}
+
 /// Only the hit rectangle and opaque token leave the Mac.
 final class ScreenDirectory {
     let token: String
@@ -197,7 +240,7 @@ final class ScreenDirectory {
 
     /// Limit traversal to lists in on-screen, standard directory windows.
     /// Only hit-tested, visible rows may supply a local suggestion or input.
-    static func find(_ names: [String], gesture: String, mapping: Mapping, backend: Executor,
+    static func find(_ names: DirectorySearch, gesture: String, mapping: Mapping, backend: Executor,
                      bound: ProcessIdentity?, allowLocal: Bool, hint: (String) -> Void = { _ in },
                      side: String?, appName: String?, valid: @escaping () -> Bool) -> (ScreenDirectory?, String) {
         if let appName, appName.isEmpty || appName.count > 100 || key(appName).isEmpty { return (nil, "stale") }
@@ -256,7 +299,13 @@ final class ScreenDirectory {
                     guard !node.isSecure, let f = node.frame, bounds.intersects(f),
                           let pixel = mapping.toShot(f.midX, f.midY),
                           let name = node.value else { continue }
-                    let exact = keys.contains(key(name))
+                    let exact: Bool
+                    if let pick = names.selected {
+                        guard allowLocal, pick.owner == identity, pick.window == number,
+                              let url = node.attr(kAXURLAttribute) as? URL, url == pick.url,
+                              name == url.lastPathComponent, Self.localDirectoryID(url, pid: pid) == pick.resource else { continue }
+                        exact = true
+                    } else { exact = keys.contains(key(name)) }
                     let possibleHint = !exact && similar.count < 24 && spoken.contains { $0.count == name.count }
                     guard exact || qualified || possibleHint,
                           let url = node.attr(kAXURLAttribute) as? URL,
@@ -273,9 +322,11 @@ final class ScreenDirectory {
                     }
                     guard matches else {
                         if !similar.contains(name) { similar.append(name) }
+                        if spoken.contains(where: { soundsLike($0, name) }) { names.remember(name, url, identity, number) }
                         continue
                     }
                     let label = allowLocal ? option(name: name, url: url, title: title) : nil
+                    if let label { names.remember(label, url, identity, number) }
                     guard choice.add(path: url.standardizedFileURL.path, focused: focused, available: true,
                                      label: label) else { continue }
                     let info = AXElementInfo(role: role, value: name, x: pixel.x, y: pixel.y, w: 1, h: 1, n: 1)
@@ -295,10 +346,12 @@ final class ScreenDirectory {
         }
         guard valid(), frontPID == Apps.frontmost?.processIdentifier else { return (nil, "stale") }
         if choice.status == "ambiguous", choice.options.count > 1 {
+            names.offer(choice.options)
             hint("可以说" + choice.options.map { "「打开" + $0 + "文件夹」" }.joined(separator: "或") + "。")
         } else if choice.status == "missing" {
             let alternatives = similar.filter { name in spoken.contains { soundsLike($0, name) } }
             if !alternatives.isEmpty {
+                names.offer(alternatives)
                 hint("有读音相近的文件夹「" + alternatives.prefix(3).joined(separator: "」「") + "」，请确认名称。")
             }
         }

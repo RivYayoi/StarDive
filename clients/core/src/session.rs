@@ -631,6 +631,8 @@ impl<T: Transport> Client<T> {
                         &AxResult {
                             query_id: q.query_id.clone(),
                             open_state: Some(state.into()),
+                            controls_table: None,
+                            directory_options: None,
                             directory_status: None,
                             directory_token: None,
                             app: None,
@@ -669,6 +671,8 @@ impl<T: Transport> Client<T> {
                 self.send(
                     ev::AX_RESULT,
                     &AxResult {
+                        controls_table: None,
+                        directory_options: None,
                         directory_status: None,
                         directory_token: None,
                         open_state: None,

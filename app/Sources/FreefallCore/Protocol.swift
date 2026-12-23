@@ -295,6 +295,8 @@ public struct AXQuery: Codable, Equatable, Sendable {
     public var directory_app: String?
     public var directory_names: [String]?
     public var directory_frame: UInt32?
+    public var controls_frame: UInt32?
+    public var directory_choice: String?
     public var directory_gesture: String?
     public var directory_token: String?
     public var query_id: String
@@ -350,6 +352,8 @@ public struct AXElementInfo: Codable, Equatable, Sendable {
 }
 
 public struct AXResult: Codable, Equatable, Sendable {
+    public var controls_table: String?
+    public var directory_options: [String]?
     public var directory_status: String?
     public var directory_token: String?
     public var query_id: String

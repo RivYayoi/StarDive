@@ -694,6 +694,7 @@ class SeedRealtimeBackend:
         if kind in (_ASR + "started", _ASR + "completed") and not self._replies.input_boundary(event):
             return []
         if kind.startswith(_ASR):
+            self.asr_item = _id(event, "item_id")
             self._observe(kind)
         if kind == _ASR + "started":
             self._new_caption = True
