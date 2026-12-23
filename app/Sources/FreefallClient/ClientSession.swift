@@ -1039,16 +1039,16 @@ public final class ClientSession {
         connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
     }
 
-    /// Only the acknowledged Doubao microphone takes this path. Use the capture
+    /// Only the acknowledged live microphone takes this path. Use the capture
     /// clock, not the time a queued main-thread callback happens to run.
     @MainActor public func sendLiveMicrophone(_ chunk: Data, seq: UInt32, capturedAt: Double) {
+        let audio = seedLive ? playbackEcho.subtract(from: chunk, capturedAt: capturedAt) : chunk
         if let card = overlay?.model.confirm, card.voice, canHearDecision,
            capturedAt >= card.start + BuddyModel.approveSettle,
            capturedAt < card.start + 60, !chunk.isEmpty, chunk.count.isMultiple(of: 2),
-           chunk.withUnsafeBytes({ AudioLevel.level(Array($0.bindMemory(to: Int16.self))) }) > 0 {
+           audio.withUnsafeBytes({ AudioLevel.level(Array($0.bindMemory(to: Int16.self))) }) > 0 {
             decisionAudio.insert(seq)
         }
-        let audio = seedLive ? playbackEcho.subtract(from: chunk, capturedAt: capturedAt) : chunk
         sendAudio(audio, seq: seq)
     }
 
@@ -1948,8 +1948,10 @@ public final class ClientSession {
     }
 
     private var canHearDecision: Bool {
-        mayTalk && !stopped && !takeoverPending && LiveProviders.isDoubao(requestedDoubaoProvider) && pendingDoubaoStops.isEmpty
-            && LiveProviders.isDoubao(live?.provider) && microphoneCapturing && overlay?.islandMode == true
+        let matchingStream = hostedVoice && requestedDoubaoProvider == LiveProviders.raixisRealtime
+        let dictation = LiveProviders.isDoubao(requestedDoubaoProvider) && LiveProviders.isDoubao(live?.provider)
+        return mayTalk && !stopped && !takeoverPending && (matchingStream || dictation) && pendingDoubaoStops.isEmpty
+            && microphoneCapturing && overlay?.islandMode == true
     }
 
     private func receiveSpokenDecision(_ t: LiveTranscript) {

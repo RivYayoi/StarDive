@@ -436,6 +436,9 @@ class SeedRealtimeAgent(LiveAgent):
         self._pending_bytes = 0
         self._wake = WakeBuffer() if self.backend.name == RAIXIS_REALTIME else None
         self.hosted = HostedTasks(self) if self._wake else None
+        self.confirmation = None
+        self._approval_mic = self._approval_start = None
+        self._answered_control = False
         self._last_activity = 0.0
         self._generation = 0
         self._memory_revoked = False
@@ -553,12 +556,72 @@ class SeedRealtimeAgent(LiveAgent):
         self._initial_seq = self.s.ring.seq
         self.loops = [asyncio.create_task(self._run(pump)) for pump in (self._events, self._frames, self._audio)]
 
+    def begin_confirmation(self, key):
+        s = self.s
+        if (
+            not self.hosted
+            or self.confirmation
+            or not s.owner
+            or "ax.controls" not in s.capabilities
+            or s.current not in s.user_tasks
+            or s.live is not self
+            or self.closed
+        ):
+            return False
+        self.confirmation = key
+        self._approval_scope = (s.current, s.job, s.mode, self._scope(), s._frame_generation, s.voice_context.owner)
+        self._approval_start = self._approval_mic = None
+        return True
+
+    def end_confirmation(self, key):
+        if self.confirmation == key:
+            self.confirmation = self._approval_mic = self._approval_start = None
+
+    def note_microphone(self, seq, pcm):
+        if getattr(self, "confirmation", None) and any(pcm) and self.s.clock.now() >= self.playing_until:
+            self._approval_mic = seq
+
+    async def _spoken_reply(self, text):
+        s, key = self.s, self.confirmation
+        start, self._approval_start = self._approval_start, None
+        self._approval_mic = None
+        self.hosted.clear()
+        self._answered_control = True
+        if text.strip().rstrip("。.!！").lower() in {"拒绝", "取消", "不允许", "reject"}:
+            s.resolve(key, False)
+            return
+        if not start or not (match := re.fullmatch(r"(允许本次|allow once)[。.!！]?", text.strip().lower())):
+            return
+        item, seq = start
+        if (
+            not item
+            or item != self.backend.asr_item
+            or seq is None
+            or s.live is not self
+            or not s.owner
+            or self._memory_revoked
+            or s.guard_tripped()
+            or s.stopping
+            or self._approval_scope
+            != (s.current, s.job, s.mode, self._scope(), s._frame_generation, s.voice_context.owner)
+            or s.clock.now() < self.playing_until
+            or key not in s.pending
+        ):
+            return
+        # Never approve on the brain. The client still needs this exact visible
+        # card and a post-settle live microphone packet, and makes the decision.
+        await s.emit("live.transcript", role="user", final=True, text=match[1], confirm_id=key, audio_seq=seq)
+
     def _observe(self, kind: str) -> None:
         self.timing.observe(kind)
         if kind == "conversation.item.input_audio_transcription.started":
+            if self.confirmation:
+                self._approval_start = (self.backend.asr_item, self._approval_mic)
+                self._approval_mic = None
             timeline_mark("seed_speech_start")
             self._record("speech_started")
         elif kind == "conversation.item.input_audio_transcription.failed":
+            self._approval_start = self._approval_mic = None
             timeline_mark("seed_asr_failed")
             self._record("speech_failed")
 
@@ -1114,10 +1177,20 @@ class SeedRealtimeAgent(LiveAgent):
             return
         if ev.kind == "transcript_in" and ev.final:
             timeline_mark("seed_speech_end")
+            self._answered_control = False
+            if getattr(self, "confirmation", None) and not is_stop(ev.text):
+                await self._spoken_reply(ev.text)
+                return
             # Only a final, accepted user utterance can resolve a live local offer.
             question = getattr(self.s, "control_question", None)
-            if (self.hosted and question and not is_stop(ev.text) and question.valid(self.s)
-                    and not self.s.turn_busy() and question.proposal.choose(ev.text)):
+            if (
+                self.hosted
+                and question
+                and not is_stop(ev.text)
+                and question.valid(self.s)
+                and not self.s.turn_busy()
+                and question.proposal.choose(ev.text)
+            ):
                 self.hosted.heard(ev.text)
                 self.hosted.begin(True)
                 await self.hosted.submit("start")

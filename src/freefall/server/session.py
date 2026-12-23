@@ -577,7 +577,7 @@ class Session:
             return await self.desktop.ask_ui(self, "approve", seconds, summary=data["summary"], seconds=seconds)
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         live = self.live
-        if kind == "confirm.request" and isinstance(live, ArkConversation):
+        if kind == "confirm.request" and isinstance(live, (ArkConversation, SeedRealtimeAgent)):
             if live.begin_confirmation(key):
                 data["voice"] = True
         try:
@@ -588,7 +588,7 @@ class Session:
             return None
         finally:
             self.pending.pop(key, None)
-            if kind == "confirm.request" and isinstance(live, ArkConversation):
+            if kind == "confirm.request" and isinstance(live, (ArkConversation, SeedRealtimeAgent)):
                 live.end_confirmation(key)
 
     def resolve(self, key, value):
@@ -734,6 +734,8 @@ class Session:
                 return
             if len(payload) % 2:
                 raise ValueError("invalid PCM16")
+            if isinstance(self.live, SeedRealtimeAgent):
+                self.live.note_microphone(seq, payload)
             self.live.feed_audio(payload)
             return
         if kind == 2:
