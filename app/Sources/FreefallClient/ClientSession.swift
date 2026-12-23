@@ -346,7 +346,10 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = StarDive.capabilities
-        if supportsScreenDirectory { c.append("ax.controls") }
+        if supportsScreenDirectory {
+            c.append("ax.controls")
+            if overlay != nil { c.append("ax.controls.confirm") }
+        }
         if config.onDeviceSpeech != nil { c.append("audio.fallback_id") }
         if supportsSingleWindow { c.append("input.single_window") }
         if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local"] }
@@ -2503,6 +2506,7 @@ public final class ClientSession {
                     axOnly: true, visibleOnly: true, isCurrent: { self.generation == ticket && self.surfaceEpoch == surface })
                 DispatchQueue.main.async {
                     guard self.generation == ticket else { return }
+                    if outcome.ok, command.isShow { self.show(command, mapping: mapping, outcome: outcome) }
                     self.finish(cmd, outcome)
                 }
             }

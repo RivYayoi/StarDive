@@ -186,3 +186,7 @@ Requery after clarification. Never use an old number on a new table.
 Older peers keep their existing frame and element paths.
 
 Example control request is `{"query_id":"ui_example","controls_frame":41}`.
+
+Only an interactive client may advertise `ax.controls.confirm`. A single
+uncertain button or link can then use one standard authorization card for
+the named action. No proposed operation runs on a model reply alone.

@@ -37,7 +37,7 @@ from ..elements import MAX_TEXT, ElementTable, _clean_text
 from ..live.seed_trace import CHANNELS, error_code
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
-from ..safety.gate import AX_FOCUS_FAILED, MODIFIER_KEYS, SafetyGate, _unside, plain_line
+from ..safety.gate import AX_FOCUS_FAILED, MODIFIER_KEYS, SafetyGate, Verdict, _unside, plain_line
 from ..tasks.routines import Recording
 from .display_stream import AnswerView
 from .screen_directory import ScreenDirectory, names_for
@@ -424,6 +424,25 @@ class WireGate(SafetyGate):
 
     control_table = None
     control_command = None
+    offered_press = None
+
+    def rule_check(self, cmd, held=()):
+        verdict = super().rule_check(cmd, held)
+        if self.offered_press is None or cmd.verb != "el_press":
+            return verdict
+        if verdict and verdict.action == "deny":
+            return verdict
+        if (
+            self.offered_press != (cmd.args.get("table"), cmd.raw)
+            or not self._owner_controls()
+            or not self.confirmations
+            or self.held_keys(held)
+            or self.mouse_held(held)
+        ):
+            return Verdict("deny", "the proposed action changed")
+        # A proposal cannot become an input without the interactive client's
+        # explicit decision, even if the decider would score it as harmless.
+        return Verdict("confirm", "confirm the proposed target and action")
 
     def _owner_controls(self):
         s = self.s
@@ -466,7 +485,7 @@ class WireGate(SafetyGate):
         )
 
     async def risk(self, cmd, frame, context, under="", targets=()):
-        if not self._owner_controls():
+        if not self._owner_controls() or not self.confirmations:
             return await super().risk(cmd, frame, context, under, targets)
         if self.floor(cmd, under, targets):
             return None, 0.0, "sensitive target"
@@ -1479,6 +1498,7 @@ class SessionBrain(Brain):
         self.control_step = None
         chosen = getattr(self, "chosen_control", None)
         self.control_request = None
+        self.control_frame = frame
         if turn != 1 or not isinstance(self.executor, WireSink) or self._directory_lines or self.guide_selection:
             return self.table, []
         s = self.executor.s
@@ -1508,9 +1528,36 @@ class SessionBrain(Brain):
         if chosen:
             return None, ['say "刚才的目标已变化，请重新指定。"']
         if proposal.options:
+            if offer := self._offer_press(proposal, table):
+                return table, [offer.raw]
             return table, [f"say {quote(ask(s, proposal))}"]
         self.control_request = req
         return table, []
+
+    def _offer_press(self, proposal, table):
+        s = self.executor.s
+        if (
+            len(proposal.options) != 1
+            or proposal.request.text is not None
+            or proposal.options[0].role not in {"AXButton", "AXLink"}
+            or "ax.controls.confirm" not in s.capabilities
+            or not self.gate.confirmations
+            or self.cfg.guide
+            or self.cfg.dry_run
+            or not self.gate._owner_controls()
+        ):
+            return None
+        item = proposal.options[0]
+        if not item.name.isprintable() or len(item.name) > 60:
+            return None
+        if sum(e.get("title") == item.name for e in table.elements.values()) != 1:
+            return None
+        cmd = parse_line(f"press #{item.n}", elements=table)
+        if not isinstance(cmd, Command):
+            return None
+        self.gate.offered_press = (table.table, cmd.raw)
+        self.control_step = self.control_frame
+        return cmd
 
     def _control_question(self, cmd):
         from .controls import ask, proposal_from_model
@@ -1518,6 +1565,8 @@ class SessionBrain(Brain):
         if not self.control_request or cmd.verb != "say" or not cmd.args["text"].startswith("候选 "):
             return None
         proposal = proposal_from_model(self.control_request, self.table, cmd.args["text"])
+        if proposal and (offer := self._offer_press(proposal, self.table)):
+            return offer
         text = ask(self.executor.s, proposal) if proposal else "请补充目标的名称或位置。"
         return Command("say", {"text": text}, f"say {quote(text)}")
 
