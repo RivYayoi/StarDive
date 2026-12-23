@@ -190,3 +190,9 @@ Example control request is `{"query_id":"ui_example","controls_frame":41}`.
 Only an interactive client may advertise `ax.controls.confirm`. A single
 uncertain button or link can then use one standard authorization card for
 the named action. No proposed operation runs on a model reply alone.
+
+With both capabilities for controls and local directories a missing or
+ambiguous directory result may offer one to three opaque `directory_options`
+in local display order. A user choice resends the original scoped query with
+one `directory_choice`. The Mac revalidates the window, visible row and
+filesystem identity. Tokens never grant permission or carry paths.

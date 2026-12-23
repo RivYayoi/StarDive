@@ -963,6 +963,7 @@ public final class ClientSession {
     }
 
     private func retireElementTables() {
+        directoryOptions.removeAll()
         visibleControls = nil
         controlToken = nil
         windowProofs.removeAll()
@@ -1280,12 +1281,17 @@ public final class ClientSession {
         }
     }
 
+    private var directoryOptions = [DirectoryOption]()
+
     private func directoryAnswer(_ q: AXQuery) {
         let ticket = generation, surface = surfaceEpoch
         func reply(_ status: String, _ match: ScreenDirectory? = nil) {
             var result = AXResult(queryID: q.query_id, app: nil,
                                   elements: status == "ready" ? match.map { [$0.wireRow] } ?? [] : [],
                                   frame: latest.map { [$0.shotW, $0.shotH] })
+            if ["missing", "ambiguous"].contains(status), !directoryOptions.isEmpty {
+                result.directory_options = directoryOptions.map(\.id)
+            }
             result.directory_status = status
             result.directory_token = match?.token
             send(EventType.axResult, result)
@@ -1303,6 +1309,12 @@ public final class ClientSession {
             return self.generation == ticket && self.surfaceEpoch == surface &&
                 (bound == nil || self.capturer?.bound == bound)
         }
+        let selected = directoryOptions.first {
+            $0.id == q.directory_choice && $0.task == task && ProcessInfo.processInfo.systemUptime - $0.created <= 45
+        }
+        directoryOptions.removeAll()
+        if q.directory_choice != nil && (selected == nil || q.directory_token != nil) { reply("stale"); return }
+        let search = q.directory_names.map { DirectorySearch($0, task: task, selected: selected) }
         let prior = screenDirectory
         let backend = executor
         let readback = q.directory_token != nil
@@ -1313,7 +1325,7 @@ public final class ClientSession {
             if let token = q.directory_token, let prior, token == prior.token, prior.mapping == mapping,
                q.directory_names == nil, q.directory_gesture == nil {
                 found = (prior, prior.readback())
-            } else if !readback, let names = q.directory_names, let gesture = q.directory_gesture {
+            } else if !readback, let names = search, let gesture = q.directory_gesture {
                 found = ScreenDirectory.find(names, gesture: gesture, mapping: mapping, backend: backend,
                                              bound: bound, allowLocal: allowLocal, hint: { hint = $0 }, valid: valid)
             } else { found = (nil, "stale") }
@@ -1323,6 +1335,7 @@ public final class ClientSession {
                       self.framesHeld == nil, self.latest == mapping else { reply("stale"); return }
                 if !readback {
                     self.screenDirectory = found.0
+                    self.directoryOptions = search?.offered ?? []
                     self.directoryHint = localHint
                 }
                 reply(found.1, found.0)

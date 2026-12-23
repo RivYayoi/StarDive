@@ -143,3 +143,14 @@ def test_ambiguous_or_multistep_is_not_a_direct_command(words):
     from freefall.server.controls import Request
 
     assert Request.parse(words) is None
+
+
+def test_directory_options_only_echo_current_opaque_choice():
+    from freefall.server.controls import folder_options
+
+    proposal = folder_options(["pick_01", "pick_02"])
+    assert proposal.choose("第二个").uid == "pick_02"
+    assert not proposal.choose("对")
+    assert folder_options(["pick_03"]).choose("对").role == "folder"
+    for bad in [["../archive"], ["pick_01", "pick_01"], ["pick_01"] * 4, None]:
+        assert not folder_options(bad)

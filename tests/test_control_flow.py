@@ -160,3 +160,51 @@ def test_single_button_proposal_asks_once_and_never_autoexecutes(monkeypatch, ac
             assert risk.await_count == 0
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("answer,count,index", [("对", 1, 1), ("第二个", 2, 2)])
+def test_folder_offer_never_sends_a_local_name_or_replays_an_old_location(monkeypatch, answer, count, index):
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        async with hosted(monkeypatch, mode="drive") as (s, peer, messages):
+            s.capabilities = set(s.capabilities) | {"ax.query", "ax.directory", "ax.directory.local", "ax.controls"}
+            s.platform = None
+            s.consent = True
+            s.capture_mode = "screen"
+            s.target_app = None
+            mock = FakeProvider(script=['say "unexpected"\n'])
+            monkeypatch.setattr("freefall.server.session.get_provider", lambda *args: mock)
+            monkeypatch.setattr(s, "_require_key_async", AsyncMock())
+            buf = BytesIO()
+            Image.new("RGB", (800, 600), "white").save(buf, "JPEG")
+            s.ring.push(
+                Frame(buf.getvalue(), 800, 600, s.clock.now(), meta={"captured": 1, "client_ts": 1, "display": 1})
+            )
+            queries = []
+
+            async def desktop(key, kind, timeout, **data):
+                if kind == "ax.query":
+                    queries.append(data)
+                    if len(queries) == 1:
+                        return dict(
+                            directory_status="missing" if count == 1 else "ambiguous",
+                            directory_options=[f"pick_{i + 1}" for i in range(count)],
+                            frame=[800, 600],
+                            elements=[],
+                        )
+                    return dict(directory_status="stale", frame=[800, 600], elements=[])
+                assert data["cmds"][0]["line"].startswith("say ")
+                return dict(ok=True, observed={"via": "noop"})
+
+            s.request = desktop
+            await s.start("打开归挡文件夹", user=True)
+            await asyncio.wait_for(s.job, 4)
+            assert s.control_question
+            await s.start(answer, user=True)
+            await asyncio.wait_for(s.job, 4)
+            assert len(queries) == 2 and queries[1]["directory_choice"] == f"pick_{index}"
+            assert queries[0]["directory_names"] == queries[1]["directory_names"]
+            assert not mock.calls and s.asked
+
+    asyncio.run(run())

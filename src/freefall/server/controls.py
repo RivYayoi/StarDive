@@ -248,3 +248,14 @@ def proposal_from_model(req, table, text):
     if len(set(nums)) != len(nums) or not all(n in allowed for n in nums):
         return None
     return Proposal(req, tuple(allowed[n] for n in nums))
+
+
+def folder_options(tokens):
+    """Names and filesystem identities stay on the Mac, including on requery."""
+    if not isinstance(tokens, list) or not 1 <= len(tokens) <= 3:
+        return None
+    if any(not isinstance(token, str) or not re.fullmatch(r"pick_[a-zA-Z0-9-]{1,50}", token) for token in tokens):
+        return None
+    if len(set(tokens)) != len(tokens):
+        return None
+    return Proposal(Request(""), tuple(Choice(i, t, "folder", "", (0, 0, 1, 1)) for i, t in enumerate(tokens, 1)))
