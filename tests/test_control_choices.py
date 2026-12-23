@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 
 from freefall.server.controls import read_controls
 
@@ -26,3 +27,97 @@ def test_scoped_control_proof():
         dict(frame=[800, 600], controls_table="ui_a", elements=[row(1, "设置")]),
         SimpleNamespace(width=801, height=600, seq=8),
     )
+
+
+@pytest.mark.parametrize(
+    "words,expected",
+    [
+        ("点击右边的下载按钮", "press #2"),
+        ("点击左边的下载", "press #1"),
+        ("点击设置", "press #3"),
+        ("在搜索框里输入苹果", 'type #4 "苹果"'),
+        ("点击帮助链接", "press #5"),
+    ],
+)
+def test_direct(words, expected):
+    from freefall.server.controls import Request, resolve
+
+    items = table(
+        row(1, "下载"), row(2, "下载"), row(3, "设置"), row(4, "搜索", "AXSearchField"), row(5, "帮助", "AXLink")
+    )
+    assert resolve(Request.parse(words), items).line(False) == expected
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "不要点击下载",
+        "点击下载然后提交",
+        "如何点击下载",
+        "点击下载吗？",
+        "跟他说点击下载",
+        "打开归档文件夹",
+        "点击删除并发送",
+    ],
+)
+def test_leave_complex_requests_to_planner(words):
+    from freefall.server.controls import Request
+
+    assert Request.parse(words) is None
+
+
+def test_choices_use_stable_identity_not_position():
+    from freefall.server.controls import Request, resolve
+
+    request = Request.parse("点击下载")
+    proposal = resolve(request, table(row(1, "下载"), row(2, "下载", "AXLink")))
+    assert not proposal.line(False)
+    assert proposal.choose("对") is None
+    chosen = proposal.choose("第二个")
+    assert chosen and chosen.role == "AXLink"
+    assert proposal.choose("第一个还是第二个") is None
+    assert resolve(Request.parse("点击设置页"), table(row(1, "设置"))).choose("对").name == "设置"
+    assert (
+        not resolve(request, table(row(1, "下载"), row(2, "下载", "AXLink")), chosen=chosen)
+        .line(True)
+        .startswith("press")
+    )
+    assert not resolve(request, table(row(2, "下载")), chosen=chosen).line(False)
+
+
+def test_model_proposes_only_real_compatible_controls():
+    from freefall.server.controls import Request, proposal_from_model
+
+    req = Request.parse("在搜索框里输入苹果")
+    controls = table(row(1, "发送"), row(2, "网站搜索", "AXSearchField"))
+    for bad in ["候选 #1", "候选 #3", "候选 #2 #2", "候选 #2 提交"]:
+        assert not proposal_from_model(req, controls, bad)
+    assert proposal_from_model(req, controls, "候选 #2").choose("对").name == "网站搜索"
+
+
+def test_choice_expires_and_does_not_cross_scope():
+    from freefall.server.controls import Request, ask, resolve
+
+    s = SimpleNamespace(
+        owner=True,
+        user_tasks={1},
+        asked={1},
+        mode="drive",
+        current=1,
+        clock=SimpleNamespace(now=lambda: 1),
+        voice_context=SimpleNamespace(owner="alice"),
+        target_app=None,
+        capture_mode="screen",
+        _frame_generation=9,
+        state={},
+        _closed=False,
+        stopping=False,
+        guard_tripped=lambda: False,
+    )
+    ask(s, resolve(Request.parse("点击帮助页"), table(row(1, "帮助"))))
+    assert s.control_question.valid(s)
+    s.mode = "guide"
+    assert not s.control_question.valid(s)
+    s.mode = "drive"
+    s.clock.now = lambda: 60
+    assert not s.control_question.valid(s)
