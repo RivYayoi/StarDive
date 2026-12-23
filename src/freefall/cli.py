@@ -1769,7 +1769,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--client", "--freefall", dest="freefall", help="path to the native client (default app/build/stardive-client)"
     )
     lb.add_argument("--fixture", help="path to FixtureApp.app (default app/build/FixtureApp.app)")
-    lb.add_argument("--wav", help="request WAV (16-bit mono); default: generated with `say`")
+    lb.add_argument("--wav", help="complete, nonempty 16-bit mono request WAV; default: generated with `say`")
     lb.add_argument("--timeout", type=float, default=40.0, help="seconds per run")
     lb.add_argument("--pause", type=float, default=2.0, help="seconds between runs")
     lb.add_argument("--out-dir", help="logs and results.json (default: a temp dir)")
