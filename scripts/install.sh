@@ -37,7 +37,7 @@ step() { printf '\n==> %s\n' "$1"; }
 fail() { printf '\nerror: %s\n' "$1" >&2; exit 1; }
 START=$(date +%s)
 
-[ "$(uname -s)" = Darwin ] || fail "StarDive runs on macOS only."
+[ "$(uname -s)" = Darwin ] || fail "This build script requires macOS. See README.md for Windows and Linux."
 MACOS_MAJOR=$(sw_vers -productVersion | cut -d. -f1)
 [ "$MACOS_MAJOR" -ge 14 ] || fail "StarDive needs macOS 14 or newer (this Mac has $(sw_vers -productVersion))."
 
