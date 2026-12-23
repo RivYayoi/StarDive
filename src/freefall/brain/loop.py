@@ -1508,6 +1508,9 @@ class Brain:
         else:
             verdict = await self._finalize(cmd, await assessment)
         timing.extra["verdict"] = verdict.action
+        if verdict.decision_ms is not None:
+            timing.extra["risk_ms"] = round(verdict.decision_ms, 1)
+            self._progress(check="safety", risk_ms=timing.extra["risk_ms"], verdict=verdict.action)
         if verdict.fast:
             timing.extra["risk_backend"] = verdict.backend
         if verdict.risk is not None:

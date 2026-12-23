@@ -671,6 +671,7 @@ class SeedRealtimeAgent(LiveAgent):
         super().feed_audio(pcm)
 
     def revoke_memory(self):
+        self.s.control_question = None
         self._memory_revoked = True
         self.hosted.clear()
         self._wake.reset()
@@ -1183,6 +1184,13 @@ class SeedRealtimeAgent(LiveAgent):
                 return
             # Only a final, accepted user utterance can resolve a live local offer.
             question = getattr(self.s, "control_question", None)
+            if question and (
+                not question.valid(self.s)
+                or ev.text.strip().rstrip("。！!").lower()
+                in {"取消", "算了", "都不是", "不对", "不是", "不要", "cancel", "no"}
+            ):
+                self.s.control_question = None
+                question = None
             if (
                 self.hosted
                 and question

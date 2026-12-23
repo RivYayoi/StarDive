@@ -1847,8 +1847,14 @@ class Session:
         linked_voice = linked_voice or voice_turn is not None
         question = self.control_question
         choice = None
-        if (question and question.valid(self) and (user or linked_voice) and key is None
-                and not selection and (mode is None or mode == self.mode)):
+        if (
+            question
+            and question.valid(self)
+            and (user or linked_voice)
+            and key is None
+            and not selection
+            and (mode is None or mode == self.mode)
+        ):
             choice = question.proposal.choose(text)
         screen_request = self.display_inbox.route(text) if self.display_inbox and (user or linked_voice) else NO_REQUEST
         if user and self.display_inbox and isinstance(display_hint, DisplayRequest) and screen_request == NO_REQUEST:
@@ -1999,10 +2005,16 @@ class Session:
         # Only a new user request or accepted local voice turn may authorize a
         # long strategy. Never record its state-dependent moves as a routine.
         options = {}
-        if (user or linked_voice) and key is None and not (routine or selection or screen_request.read_only):
+        if (
+            not choice
+            and (user or linked_voice)
+            and key is None
+            and not (routine or selection or screen_request.read_only)
+        ):
             options = strategy.eligible(self, b, text)
         if (
             not options
+            and not choice
             and not routine
             and user
             and self.private_capture

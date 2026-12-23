@@ -53,3 +53,34 @@ def test_risk_budget_fail_closed(monkeypatch, role, title, expected):
             assert not gate.verified_control(cmd, ("cmd",))
 
     asyncio.run(run())
+
+
+def test_slow_cancellation_cannot_delay_authorization_or_release_input(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        async with hosted(monkeypatch, mode="drive") as (s, _, messages):
+            s.platform = None
+            s.capabilities = set(s.capabilities) | {"ax.controls"}
+            s.current = 1
+            s.user_tasks.add(1)
+            s.consent = True
+            cancelled = asyncio.Event()
+
+            async def slow(*args, **kwargs):
+                try:
+                    await asyncio.sleep(2)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.2)
+                    cancelled.set()
+                    return []
+
+            gate = WireGate(s, SimpleNamespace(name="fixture", decide=slow))
+            cmd = parse_line("press #1", elements=table(row(1, "详情")))
+            start = time.monotonic()
+            verdict = await gate.assess(cmd)
+            assert time.monotonic() - start < 0.5
+            assert verdict.action == "confirm"
+            await asyncio.wait_for(cancelled.wait(), 1)
+
+    asyncio.run(run())

@@ -419,6 +419,7 @@ class WireGate(SafetyGate):
         self.held = session.held
         self.line = session.typed_line
         self.unverified_target: Command | None = None
+        self._risk_calls = set()
 
     directory: ScreenDirectory | None = None
 
@@ -492,11 +493,21 @@ class WireGate(SafetyGate):
         # Reserve headroom for scheduling and cancellation. A late result can
         # never authorize a queued action. Keep external sessions unchanged.
         started = time.perf_counter()
+        check = asyncio.create_task(super().risk(cmd, frame, context, under, targets))
+        self._risk_calls.add(check)
+
+        def retire(task):
+            self._risk_calls.discard(task)
+            if not task.cancelled():
+                task.exception()  # Observe any late failure. Never consume a late score.
+
+        check.add_done_callback(retire)
         try:
-            async with asyncio.timeout(0.42):
-                result = await super().risk(cmd, frame, context, under, targets)
-        except TimeoutError:
-            result = None
+            done, _ = await asyncio.wait({check}, timeout=0.42)
+            result = check.result() if done else None
+        finally:
+            if not check.done():
+                check.cancel()
         ms = (time.perf_counter() - started) * 1000
         if result is None or ms >= 420:
             return None, ms, "visual safety check timed out"
@@ -620,6 +631,8 @@ class WireGate(SafetyGate):
         return approved is True
 
     def ordered_verdict(self, cmd, v):
+        if v.backend == "local control" and not self.verified_control(cmd, self.held):
+            return Verdict("deny", "the verified control changed before dispatch")
         v = super().ordered_verdict(cmd, v)
         if self.direct and v.action == "confirm":
             v.action = "allow"
@@ -1514,7 +1527,13 @@ class SessionBrain(Brain):
         req = Request.parse(self.task)
         if not req:
             return self.table, []
+        start = time.perf_counter()
         table = await visible_controls(s, frame)
+        self._progress(
+            check="visible_controls",
+            controls_ms=round((time.perf_counter() - start) * 1000, 1),
+            resumed=int(chosen is not None),
+        )
         if not table or self._stopping() or self._frames_held_now():
             if chosen:
                 return None, ['say "未能重新核实刚才的目标，请确认当前窗口。"']
