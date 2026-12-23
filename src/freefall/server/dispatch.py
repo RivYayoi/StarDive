@@ -39,6 +39,7 @@ from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import AX_FOCUS_FAILED, MODIFIER_KEYS, SafetyGate, Verdict, _unside, plain_line
 from ..tasks.routines import Recording
+from .action_approval import needs_approval, sensitive_control
 from .display_stream import AnswerView
 from .screen_directory import ScreenDirectory, names_for
 from .windows_outcome import activation_goal, literal, relative_target
@@ -419,7 +420,6 @@ class WireGate(SafetyGate):
         self.held = session.held
         self.line = session.typed_line
         self.unverified_target: Command | None = None
-        self._risk_calls = set()
 
     directory: ScreenDirectory | None = None
 
@@ -429,6 +429,11 @@ class WireGate(SafetyGate):
 
     def rule_check(self, cmd, held=()):
         verdict = super().rule_check(cmd, held)
+        if verdict and verdict.action == "confirm" and self._local_user_task():
+            # Send/close shortcuts and multiline input no longer ask. Keep
+            # deletion chords, including keys held by earlier commands.
+            if not any(combo <= self.keys_down(cmd, held) for combo in self.confirm_combos):
+                verdict = None
         if self.offered_press is None or cmd.verb != "el_press":
             return verdict
         if verdict and verdict.action == "deny":
@@ -445,7 +450,7 @@ class WireGate(SafetyGate):
         # explicit decision, even if the decider would score it as harmless.
         return Verdict("confirm", "confirm the proposed target and action")
 
-    def _owner_controls(self):
+    def _local_user_task(self):
         s = self.s
         return (
             not self.direct
@@ -453,9 +458,12 @@ class WireGate(SafetyGate):
             and "ax.controls" in s.capabilities
             and resolve_platform(s.platform) == "macos"
             and s.current in s.user_tasks
-            and s.mode in ("drive", "background")
+            and s.mode in ("drive", "background", "guide", "dry-run")
             and (s.mode != "drive" or s.consent)
         )
+
+    def _owner_controls(self):
+        return self.s.mode in ("drive", "background") and self._local_user_task()
 
     def verified_control(self, cmd, held):
         table = self.control_table
@@ -477,6 +485,7 @@ class WireGate(SafetyGate):
             and el.get("title")
             and not el.get("dialog")
             and not el.get("layer")
+            and not sensitive_control(el)
             and not self.floor(cmd, "", [el])
             and not self.held_keys(held)
             and not self.mouse_held(held)
@@ -485,33 +494,28 @@ class WireGate(SafetyGate):
             and not self.s._closed
         )
 
-    async def risk(self, cmd, frame, context, under="", targets=()):
-        if not self._owner_controls() or not self.confirmations:
-            return await super().risk(cmd, frame, context, under, targets)
-        if self.floor(cmd, under, targets):
-            return None, 0.0, "sensitive target"
-        # Reserve headroom for scheduling and cancellation. A late result can
-        # never authorize a queued action. Keep external sessions unchanged.
-        started = time.perf_counter()
-        check = asyncio.create_task(super().risk(cmd, frame, context, under, targets))
-        self._risk_calls.add(check)
+    async def assess(self, cmd, *args, **kwargs):
+        if not self._local_user_task():
+            return await super().assess(cmd, *args, **kwargs)
+        start = time.perf_counter()
+        verdict = self._user_action(cmd, *args, **kwargs)
+        verdict.decision_ms = (time.perf_counter() - start) * 1000
+        return verdict
 
-        def retire(task):
-            self._risk_calls.discard(task)
-            if not task.cancelled():
-                task.exception()  # Observe any late failure. Never consume a late score.
-
-        check.add_done_callback(retire)
-        try:
-            done, _ = await asyncio.wait({check}, timeout=0.42)
-            result = check.result() if done else None
-        finally:
-            if not check.done():
-                check.cancel()
-        ms = (time.perf_counter() - started) * 1000
-        if result is None or ms >= 420:
-            return None, ms, "visual safety check timed out"
-        return result
+    def _user_action(self, cmd, frame=None, context="", under="", targets=(), held=(), allow_fast=True, app=None):
+        if self.s.stopping or self.s._closed or cmd is self.unverified_target:
+            return Verdict("deny", "target or task no longer current")
+        if verdict := self.rule_check(cmd, held):
+            return verdict
+        if allow_fast and self.fast_path and self.verified_directory(cmd, held):
+            return Verdict("allow", "verified local directory")
+        if needs_approval(cmd, context, under, self._elements(cmd, targets), self.keys_down(cmd, held)):
+            return Verdict("confirm", "payment or deletion", backend="local rules")
+        if allow_fast and self.fast_path and self.verified_control(cmd, held):
+            return Verdict("allow", "verified control", backend="local control")
+        if allow_fast and (why := self.fast_allow(cmd, held)):
+            return Verdict("allow", f"fast path: {why}", backend="fast path", fast=True)
+        return Verdict("allow", backend="local rules")
 
     def verified_directory(self, cmd, held):
         # A local directory proof authorizes exactly one native operation, never a
@@ -1567,6 +1571,10 @@ class SessionBrain(Brain):
         ):
             return None
         item = proposal.options[0]
+        # A tentative ordinary match is a target question, not an approval.
+        # Re-read the controls after the user's answer before dispatching.
+        if not sensitive_control(table.get(item.n)):
+            return None
         if not item.name.isprintable() or len(item.name) > 60:
             return None
         if sum(e.get("title") == item.name for e in table.elements.values()) != 1:
@@ -2301,10 +2309,10 @@ class SessionBrain(Brain):
         return answer if answer in ("confirmed", "incomplete") else "unknown"
 
     async def _turn_outcome(self, result):
-        if self._asked() and (
+        if (
             getattr(self, "chosen_control", None)
             or getattr(getattr(self.executor, "s", None), "control_question", None)
-        ):
+        ) and self._asked():
             result.status, result.summary = "asked", self.said[-1]
             return True
         if (source := getattr(self, "control_step", None)) is not None:

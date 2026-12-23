@@ -25,8 +25,7 @@ public struct SessionConfig {
     public var captureMode: CaptureMode = .defaultMode
     public var sharedDisplayID: UInt32?
     public var linkedDisplays: LinkedDisplays?
-    /// Ask before sending, deleting, paying or entering credentials. Off: ask
-    /// only before quitting an app or closing a window or tab.
+    /// Ask before spending money or deleting in local Mac user tasks.
     public var confirmations = true
     public var seedDirect = false
     public var seedJev = false
