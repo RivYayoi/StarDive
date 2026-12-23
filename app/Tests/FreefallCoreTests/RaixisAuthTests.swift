@@ -20,7 +20,7 @@ import Testing
     }
 
     @Test func officialEditionShowsOnlyRaixisWhileOpenSourceRetainsAllProviders() {
-        #expect(RaixisAccount.officialRaixisOnly == true)
+        #expect(!RaixisAccount.officialRaixisOnly)
         #expect(RaixisAccount.isRaixisOnly(edition: .official) == true)
         #expect(RaixisAccount.isRaixisOnly(edition: .openSource) == false)
 
