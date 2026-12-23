@@ -12,8 +12,7 @@ extension SettingsView {
             }))
             if let launchNote { PreferenceHint(launchNote) }
             PreferenceSwitch(tr("每天检查一次更新", "Check for updates daily"),
-                             tr("只检查官方镜像与 GitHub 是否有新版本。下载需要你的确认，也可以在菜单栏手动检查。",
-                                "Check Starixs mirror and GitHub for new releases. Downloads need your approval. You can also check from the menu bar."), $state.updateDaily)
+                             tr("仅检查新版本，下载前会先询问。", "Notifies on new releases; never downloads without asking."), $state.updateDaily)
         }
         .onAppear {
             guard !preview else { return }
@@ -52,8 +51,6 @@ extension SettingsView {
                 SeedKeycap(text: "Return"); SeedKeycap(text: "Esc")
             }
             if let note = state.shortcutNote { PreferenceHint(note, color: P.danger) }
-            PreferenceHint(tr("连续按两次 Esc 始终可以停止任务。系统已占用的组合键无法录入。敏感操作需点击确认。",
-                              "Press Esc twice to stop at any time. macOS reserves some key combinations. Click to approve a sensitive action."))
         }
     }
 
@@ -96,14 +93,32 @@ extension SettingsView {
             SharingControls(state: state, apps: apps) {
                 if !preview { apps = Self.appChoices(state.privateApp) }
             }
-            Label(state.sendingText, systemImage: state.captureMode == .app ? "lock" : "display")
-                .font(T.label).foregroundStyle(P.accent)
-            PreferenceHint(state.disclosureText)
-            PreferenceHint(captureNote)
-            if appNotes.answer.enabled, !appNotes.answer.apps.isEmpty { PreferenceHint(appNotesDisclosure) }
+            HStack(spacing: 12) {
+                Label(state.sendingText, systemImage: state.captureMode == .app ? "lock" : "display")
+                    .font(T.label).foregroundStyle(P.accent)
+                Spacer(minLength: 8)
+                Button(tr("数据说明…", "Data details…")) {
+                    guard !preview else { return }
+                    showSharingDetails.toggle()
+                }
+                .buttonStyle(SeedActionLink())
+                .popover(isPresented: $showSharingDetails, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(tr("数据与共享说明", "Sharing & data details"))
+                            .font(T.headline).foregroundStyle(P.ink)
+                        PreferenceHint(state.disclosureText)
+                        PreferenceHint(captureNote)
+                        if appNotes.answer.enabled, !appNotes.answer.apps.isEmpty {
+                            PreferenceHint(appNotesDisclosure)
+                        }
+                    }
+                    .padding(14)
+                    .frame(width: 380, alignment: .leading)
+                    .background(P.surface)
+                }
+            }
             PreferenceSwitch(tr("让模型看到 StarDive", "Show StarDive to the model"),
-                             tr("关闭后，模型看不到指针、提示和指令面板。系统截图仍会显示它们。",
-                                "When off, the model cannot see the pointer, notices or command panel. They still appear in macOS screenshots."), $state.letModelSeeFreefall)
+                             tr("关闭后，模型看不到浮层与指针。", "When off, the model cannot see overlays or the pointer."), $state.letModelSeeFreefall)
         }.onAppear { apps = preview ? ["Notes", "Safari"] : Self.appChoices(state.privateApp) }
         memorySection
         appNotesSection
@@ -120,15 +135,20 @@ extension SettingsView {
         return [SeedSelectOption("", title: emptyTitle)] + apps.map { SeedSelectOption($0, title: $0) }
     }
 
-    func permissionRow(_ kind: PermissionKind, _ ok: Bool, request: Bool = false, sawFrame: Bool = false, action: @escaping () -> Void) -> some View {
+    func permissionRow(_ kind: PermissionKind, _ ok: Bool, request: Bool = false, sawFrame: Bool = false, emphasized: Bool = false, action: @escaping () -> Void) -> some View {
         PermissionSettingRow(name: kind.displayName(), allowed: ok, request: request, sawFrame: sawFrame,
-                             repair: state.permissionRepairs[kind], action: action)
+                             repair: state.permissionRepairs[kind], emphasized: emphasized, action: action)
     }
 
     var permissionsSection: some View {
         PreferenceGroup(tr("系统权限", "Permissions"), icon: "hand.raised") {
             let granted = perms.grants ?? state.currentPermissions()
             let missingResettable = PermissionRecovery.missingResettablePermissions(from: granted)
+            let refused = state.screenCaptureRefused
+            let screenOK = granted.screenRecording && !refused
+            let micOK = granted.microphone == .allowed || (!preview && mic.status == .authorized)
+            let micRequest = preview ? granted.microphone == .notAsked : (perms.grants != nil ? granted.microphone == .notAsked : mic.status == .notDetermined)
+            let focus = PermissionFocus.rows([granted.accessibility, screenOK, micOK])
 
             if !preview, case .differentInstall(let peers) = runningConflict {
                 HStack(alignment: .center, spacing: 10) {
@@ -161,22 +181,46 @@ extension SettingsView {
                 }
             }
 
-            let refused = state.screenCaptureRefused
-            PermissionSettingRow(name: PermissionKind.screenRecording.displayName(),
-                                 allowed: granted.screenRecording && !refused, request: false,
-                                 sawFrame: !granted.screenRecording && InputReadiness.framesSeen(lastFrame: state.permissionFrame),
-                                 repair: refused ? .manual : state.permissionRepairs[.screenRecording]) {
-                guard !preview else { return }
-                state.openScreenRecordingSettings()
+            if !preview, let resumed = state.resumedPermissionFlow,
+               resumed.pendingKind.isGranted(in: granted, screenCaptureRefused: refused) {
+                let doneCount = [granted.accessibility, screenOK, micOK].filter { $0 }.count
+                let resumeText: String = {
+                    if let next = resumed.nextMissing(in: granted, screenCaptureRefused: refused) {
+                        return tr(
+                            "「\(resumed.pendingKind.displayName())」已生效，点击下方继续完成「\(next.displayName())」（\(doneCount)/3）",
+                            "\(resumed.pendingKind.displayName()) is active. Continue with \(next.displayName()) below (\(doneCount)/3)."
+                        )
+                    }
+                    return tr("全部 3 项系统权限已就绪。", "All 3 macOS permissions are ready.")
+                }()
+                Label(resumeText, systemImage: "checkmark.circle.fill")
+                    .font(.system(.callout, weight: .medium))
+                    .foregroundStyle(P.success)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .disabled(state.resettingPermission)
-            permissionRow(.accessibility, granted.accessibility) {
-                PermissionsModel.open("Privacy_Accessibility")
+
+            permissionRow(.accessibility, granted.accessibility, emphasized: focus[0] == .current) {
+                guard !preview else { return }
+                openSettingsPermissionWithGuide(.accessibility)
             }
             .disabled(state.resettingPermission)
             if !preview, let note = ControlPermission.displayNote() {
                 PreferenceHint(note)
             }
+            PermissionSettingRow(name: PermissionKind.screenRecording.displayName(),
+                                 allowed: screenOK, request: false,
+                                 sawFrame: !granted.screenRecording && InputReadiness.framesSeen(lastFrame: state.permissionFrame),
+                                 repair: refused ? .manual : state.permissionRepairs[.screenRecording],
+                                 emphasized: focus[1] == .current) {
+                guard !preview else { return }
+                openSettingsPermissionWithGuide(.screenRecording)
+            }
+            .disabled(state.resettingPermission)
+            permissionRow(.microphone, micOK, request: micRequest, emphasized: focus[2] == .current) {
+                guard !preview else { return }
+                openSettingsPermissionWithGuide(.microphone)
+            }
+            .disabled(mic.requesting)
             if state.canReconnectCapture(granted) {
                 PreferenceRow(tr("重新验证当前应用能否录屏", "Verify capture for this copy of StarDive")) {
                     Button(tr("验证录屏并连接", "Check and reconnect")) {
@@ -186,11 +230,6 @@ extension SettingsView {
                 }
             }
             PermissionRepairControls(state: state, missing: missingResettable)
-            permissionRow(.microphone, preview ? granted.microphone == .allowed : mic.status == .authorized,
-                          request: preview ? granted.microphone == .notAsked : mic.status == .notDetermined) {
-                Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
-            }
-            .disabled(mic.requesting)
         }
         .onAppear {
             guard !preview else { return }
@@ -202,11 +241,40 @@ extension SettingsView {
             guard !preview else { return }
             perms.stopPolling()
         }
+        .onChange(of: perms.grants?.microphone) { _, _ in
+            guard !preview else { return }
+            mic.refresh()
+        }
+        .onChange(of: perms.grants) { _, newGrants in
+            guard !preview, let newGrants else { return }
+            if newGrants.accessibility && newGrants.screenRecording && !state.screenCaptureRefused && newGrants.microphone == .allowed {
+                state.clearPersistedPermissionFlowResume()
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             guard !preview else { return }
             perms.refresh()
             mic.refresh()
             refreshInstallState()
+        }
+    }
+
+    private func openSettingsPermissionWithGuide(_ kind: PermissionKind) {
+        switch kind {
+        case .accessibility:
+            state.rememberPermissionFlowResume(surface: .settings, kind: .accessibility)
+            PermissionsModel.open(kind.settingsPane)
+            state.showPermissionGuide(.accessibility, false)
+        case .screenRecording:
+            state.rememberPermissionFlowResume(surface: .settings, kind: .screenRecording)
+            state.openScreenRecordingSettings()
+            state.showPermissionGuide(.screenRecording, false)
+        case .microphone:
+            state.resumedPermissionFlow = nil
+            Task {
+                await mic.resolve { PermissionsModel.open(kind.settingsPane) }
+                perms.refresh()
+            }
         }
     }
 
@@ -218,9 +286,7 @@ extension SettingsView {
     var memorySection: some View {
         PreferenceGroup(tr("本机记忆", "Memory"), icon: "clock.arrow.circlepath") {
             PreferenceSwitch(tr("记住最近的任务和偏好", "Remember recent tasks and preferences"),
-                             tr("保存在 ~/.stardive/memory.json。使用远程模型时，记忆摘要也会随请求发送。",
-                                "Stored in ~/.stardive/memory.json, readable by you. A short summary is included in each request to your model."), $state.companion.memoryEnabled)
-            if memoryContents.isEmpty { PreferenceHint(tr("还没有保存的记忆。", "Nothing remembered yet.")) }
+                             tr("保存在 ~/.stardive/memory.json。", "Stored locally in ~/.stardive/memory.json."), $state.companion.memoryEnabled)
             ForEach(memoryContents.preferences) { entry in
                 PreferenceRow(tr("偏好", "Preference")) {
                     Text(entry.text).font(T.callout).lineLimit(2).textSelection(.enabled)
@@ -279,8 +345,6 @@ extension SettingsView {
 
     var appNotesSection: some View {
         PreferenceGroup(tr("单个应用的备注", "Notes for one app"), icon: "note.text") {
-            PreferenceHint(tr("例如，只在邮件应用里使用指定的签名。备注无法绕过操作确认。", "For example, use a signature only in Mail. Notes cannot disable confirmations."))
-            PreferenceHint(appNotesDisclosure)
             if !appNotes.answer.enabled { PreferenceHint(tr("服务已通过 app_notes = false 停用备注，不会发送。", "Notes are off (app_notes = false). None are sent.")) }
             ForEach(appNotes.answer.appNames, id: \.self) { app in
                 PreferenceRow(app) {
@@ -307,7 +371,7 @@ extension SettingsView {
                 .frame(width: 240)
             }
             HStack {
-                TextField(tr("单行备注，最多 200 字", "One line, up to 200 characters"), text: $noteText).modifier(SeedField())
+                TextField(tr("例如：在邮件中使用指定签名（最多 200 字）", "e.g. Use a specific signature in Mail (max 200 chars)"), text: $noteText).modifier(SeedField())
                 Button(tr("添加", "Add note")) {
                     appNotes.add(app: noteApp, note: noteText) { ok in if ok { noteText = "" } }
                 }.disabled(appNotes.working || noteApp.isEmpty || noteText.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -352,10 +416,25 @@ extension SettingsView {
             }.buttonStyle(SeedActionLink())
         }
         PreferenceGroup(tr("故障诊断", "Troubleshooting"), icon: "waveform.path.ecg") {
-            PreferenceHint(tr("报告包含应用和系统版本、模式、模型名、权限和密钥是否已配置、最近任务状态以及错误日志。排除密钥内容、请求正文和屏幕画面。复制后请先检查再分享。", DiagnosticReport.contents))
-            HStack {
+            HStack(spacing: 12) {
                 Button(tr("复制诊断报告", "Copy diagnostic report")) {
                     reportNote = state.pasteboard.write(state.diagnosticReport()) ? tr("已复制", "Copied") : tr("复制失败", "Could not copy")
+                }
+                Button(tr("包含哪些内容？", "What’s included?")) {
+                    guard !preview else { return }
+                    showDiagnosticDetails.toggle()
+                }
+                .buttonStyle(SeedActionLink())
+                .popover(isPresented: $showDiagnosticDetails, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(tr("诊断报告内容", "Diagnostic report contents"))
+                            .font(T.headline).foregroundStyle(P.ink)
+                        PreferenceHint(tr("包含应用与系统版本、模式、模型名、权限与密钥配置状态、最近任务状态和错误日志；不包含密钥内容、请求正文与屏幕画面。",
+                                          DiagnosticReport.contents))
+                    }
+                    .padding(14)
+                    .frame(width: 340, alignment: .leading)
+                    .background(P.surface)
                 }
                 if let reportNote { PreferenceHint(reportNote) }
             }
@@ -369,6 +448,7 @@ struct PermissionSettingRow: View {
     let request: Bool
     var sawFrame = false
     var repair: PermissionRepair?
+    var emphasized = false
     let action: () -> Void
 
     var status: String {
@@ -379,12 +459,20 @@ struct PermissionSettingRow: View {
 
     var body: some View {
         let title = request ? tr("允许", "Allow") : tr("系统设置", "System Settings")
+        let value = sawFrame ? tr("已收到画面，权限待核实", "Frame received. Access unconfirmed.") : status
         return PreferenceRow(name) {
             StatusTag(text: status, color: allowed ? P.success : P.hold)
                 .accessibilityHidden(true)
-            Button(title, action: action)
-                .accessibilityLabel(name + " " + title)
-                .accessibilityValue(sawFrame ? tr("已收到画面，权限待核实", "Frame received. Access unconfirmed.") : status)
+            if emphasized && !allowed {
+                Button(title, action: action)
+                    .buttonStyle(SeedPrimaryButton())
+                    .accessibilityLabel(name + " " + title)
+                    .accessibilityValue(value)
+            } else {
+                Button(title, action: action)
+                    .accessibilityLabel(name + " " + title)
+                    .accessibilityValue(value)
+            }
         }
     }
 }

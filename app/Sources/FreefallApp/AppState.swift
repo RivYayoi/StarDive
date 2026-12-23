@@ -207,7 +207,7 @@ final class AppState: ObservableObject {
                 active.close()
                 session = nil
                 status = .off
-                cancelFirstLook("Stopped: the mode changed.")
+                cancelFirstLook(tr("已停止：操作模式已切换。", "Stopped: the mode changed."))
                 // Live sends no request that would reconnect: without a new
                 // session its open mic would stream to nothing.
                 if live || (usesSeedModel && onboarded && !quietSessions) { connect() }
@@ -691,6 +691,10 @@ final class AppState: ObservableObject {
     @Published var settingsPane: SettingsView.Pane? = .general
     var showSettings: (SettingsView.Pane) -> Void = { _ in }
     var showHistory: () -> Void = {}
+    var showPermissionGuide: @MainActor (PermissionKind?, Bool) -> Void = { _, _ in }
+    var dismissPermissionGuide: @MainActor () -> Void = {}
+    /// Set once on relaunch when recovering from macOS "Quit & Reopen" during permission setup.
+    @Published var resumedPermissionFlow: PermissionFlowResume?
     var quitApp: () -> Void = {}
     var releaseCommandFocus: () -> Void = {}
     var dismissIsland: () -> Void = {}
@@ -902,6 +906,13 @@ final class AppState: ObservableObject {
     var savedKeyAccounts: () -> [String] = { KeychainStore.accounts() }
     /// Is a key saved for this account (existence only); `--shot` answers without the Keychain.
     var keyIsSaved: (String) -> Bool = { AppState.keyPresence.has($0) }
+    /// Reads a saved key in memory for on-demand key verification / model discovery; replaced in tests.
+    var readSavedKey: (String) -> String? = { KeychainStore.read(account: $0) }
+    /// Ephemeral HTTP transport for key checks and model discovery; replaced in tests.
+    var performHTTPCheck: (URLRequest) async -> KeyCheck.HTTPResult = AppState.sendHTTP
+    /// Live key-check and model-discovery status per provider, shared by Onboarding and Settings.
+    @Published var modelDiscovery: [String: ModelDiscoveryState] = [:]
+    var modelDiscoveryGeneration: [String: UUID] = [:]
     /// Remembered for a few seconds: the popover's model card asks on every redraw.
     static let keyPresence = KeyPresence(lookup: { KeychainStore.has(account: $0) })
     /// This app's own grants, read without prompting; replaced in tests.
@@ -1453,7 +1464,7 @@ final class AppState: ObservableObject {
         if selfTestDemo { return nil }
         let p = BrainLaunch.provider(named: provider, edition: edition)
         guard let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
-        return "\(p.name) needs a key. Paste it in Settings > Models."
+        return tr("请先在「设置 → 模型与语音」配置 \(p.name) 密钥。", "\(p.name) needs a key. Paste it in Settings > Models.")
     }
 
     var current: TaskRecord? { TaskBook.current(status: status, session: brainSession, in: tasks) }
@@ -1536,7 +1547,7 @@ final class AppState: ObservableObject {
             openSession(at: url)
             return
         }
-        brainNote = brain.running ? nil : "Starting the brain"
+        brainNote = brain.running ? nil : tr("正在启动本机服务…", "Starting the brain")
         ensureBrain(url.absoluteString) { [weak self] outcome in
             // A newer connect() owns the session now; this completion is stale.
             guard let self, self.connectionAttempt == attempt else { return }
@@ -1583,7 +1594,7 @@ final class AppState: ObservableObject {
     private func endLiveWithoutSession() {
         guard live else { return }
         endLive(notify: false)
-        overlay.model.showError("No brain to talk to: Live is off")
+        overlay.model.showError(tr("未连接桌面服务，连续语音已关闭", "No brain to talk to: Live is off"))
     }
 
     /// A key or the model changed: restart the brain we started so it picks them up.
@@ -2293,7 +2304,7 @@ final class AppState: ObservableObject {
             guard t.task_id == firstLookTaskID, t.state == "done" || t.state == "stopped" else { return }
             firstLookMS = firstLookStarted.map { Int(((audioClock() - $0) * 1000).rounded()) }
             firstLookState = t.state == "done" ? .done(planned: 0, said: "")
-                : .failed(t.notes?.last ?? "The first look stopped before it finished.")
+                : .failed(t.notes?.last ?? tr("首次体验在完成前已停止。", "The first look stopped before it finished."))
             endFirstLook()
             return
         }
@@ -2303,7 +2314,7 @@ final class AppState: ObservableObject {
         let key = TaskBook.run(session: brainSession, task: t.task_id)
         let planned = tasks.first { $0.run == key }?.steps.count ?? 0
         demo = t.state == "done" ? .done(planned: planned, said: demoSaid)
-            : .failed(t.notes?.last ?? "The dry run stopped before it finished.")
+            : .failed(t.notes?.last ?? tr("预演在完成前已停止。", "The dry run stopped before it finished."))
         forcedMode = nil
         connect()
     }
@@ -2319,7 +2330,7 @@ final class AppState: ObservableObject {
         } else {
             session?.userStop()
         }
-        cancelFirstLook("Stopped before it finished.")
+        cancelFirstLook(tr("任务在完成前已停止。", "Stopped before it finished."))
     }
 
     /// Ends a first look that did not finish (Stop, a mode change).
@@ -2439,8 +2450,8 @@ final class AppState: ObservableObject {
     /// No PCM for this long (the warning came at `MicrophoneAudioWatch`'s
     /// 2 s, then 10 s more): the capture is stopped, with a clear message.
     static let micStopAfter: TimeInterval = MicrophoneAudioWatch.defaultTimeout + 10
-    static let liveMicStopped = "Microphone stopped: Live is off"
-    static let talkMicStopped = "Microphone stopped: no sound"
+    static let liveMicStopped = tr("麦克风已停止：连续语音已关闭", "Microphone stopped: Live is off")
+    static let talkMicStopped = tr("麦克风已停止：未检测到声音", "Microphone stopped: no sound")
 
     /// Called while capture is active: warns once no PCM arrived for the
     /// watchdog's timeout, keeps the warning on the pill while the stall goes
@@ -2713,7 +2724,7 @@ final class AppState: ObservableObject {
         }
         listeningPaused = false
         live = true
-        liveDetail = "Starting"
+        liveDetail = tr("正在启动…", "Starting")
         if let session, status == .connected { session.startLive(provider: selectedLiveProvider) } else if status != .connecting { connect() }
         overlay.model.set(state: .listening)
         return .started
@@ -2775,10 +2786,33 @@ final class AppState: ObservableObject {
         // ClientSession already showed the short error. Keep it while closing the
         // mic and offer the full reason without replacing a previous answer.
         if let reason = startupError?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
-            if answer == nil { showProblem(reason, pane: .models) }
+            if answer == nil { showProblem(Self.localizeLiveError(reason), pane: .models) }
         } else {
             overlay.model.set(state: .idle)
         }
+    }
+
+    static func localizeLiveError(_ reason: String) -> String {
+        guard SeedLanguage.chinese else { return reason }
+        let lower = reason.lowercased()
+        if lower == "live session closed" {
+            return "实时语音会话已断开。"
+        }
+        if let range = reason.range(of: #"\b([A-Z][A-Z0-9_]*_API_KEY)\b"#, options: .regularExpression),
+           lower.contains("add ") || lower.contains("missing") {
+            let keyName = String(reason[range])
+            return "请先在「设置 → 模型与语音 → API 密钥」配置 \(keyName)，再重新开启连续语音。"
+        }
+        if lower.contains("seed-realtime") && (lower.contains("timed out") || lower.contains("timeout")) {
+            return "豆包实时语音连接超时，请稍后重试。"
+        }
+        if lower.contains("seed-realtime") && (lower.contains("could not connect") || lower.contains("refused")) {
+            if let code = CompanionNotice.extractHTTPStatus(from: reason) {
+                return "豆包实时语音连接失败（HTTP \(code)），请检查网络或密钥后重试。"
+            }
+            return "无法连接豆包实时语音，请检查网络或密钥后重试。"
+        }
+        return CompanionNotice.error(code: "live", message: reason).full
     }
 
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
@@ -2927,14 +2961,14 @@ final class AppState: ObservableObject {
     func insertAnswer(after delay: TimeInterval = 0.35) {
         guard let answer else { return }
         guard let session, status == .connected else {
-            answerNote = "Not connected to the brain."
+            answerNote = tr("未连接到桌面服务。", "Not connected to the brain.")
             return
         }
         NSApp.deactivate()
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.session === session else { return }
             self.insertPending = session.insertAnswer(answer)
-            self.answerNote = self.insertPending ? "Inserting" : "Nothing to insert"
+            self.answerNote = self.insertPending ? tr("正在插入…", "Inserting") : tr("没有可插入的内容", "Nothing to insert")
         }
     }
 
@@ -2944,7 +2978,9 @@ final class AppState: ObservableObject {
     func insertFinished(ok: Bool, dryRun: Bool) {
         guard insertPending else { return }
         insertPending = false
-        answerNote = !ok ? "Insert did not run" : dryRun ? "Dry run: planned, nothing typed" : "Inserted"
+        answerNote = !ok ? tr("插入未执行", "Insert did not run")
+            : dryRun ? tr("预演模式：仅展示计划，未实际输入", "Dry run: planned, nothing typed")
+            : tr("已插入", "Inserted")
     }
 
     /// Task ids of this session already in memory (ids restart per brain session).
@@ -3521,21 +3557,77 @@ final class HistoryStore: Sendable {
 
 /// Permission checks; none of these prompt.
 final class PermissionsModel: ObservableObject {
+    static let didChangeNotification = Notification.Name("com.starixs.StarDive.permissionsDidChange")
+    private static let accessibilityChangedNotification = Notification.Name("com.apple.accessibility.api")
+
     @Published private(set) var grants: InputReadiness.Permissions?
     private weak var state: AppState?
     private var timer: Timer?
+    private var localObserver: NSObjectProtocol?
+    private var distributedObserver: NSObjectProtocol?
+    private var napActivity: NSObjectProtocol?
+    private var accessibilityFollowUp: DispatchWorkItem?
+
+    deinit {
+        stopPolling()
+    }
 
     func poll(_ state: AppState) {
         stopPolling()
         self.state = state
+        // Keep live permission checks responsive while System Settings is frontmost.
+        napActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Monitor macOS privacy permissions while setup is open"
+        )
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+        let nextTimer = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
+        RunLoop.main.add(nextTimer, forMode: .common)
+        timer = nextTimer
+
+        localObserver = NotificationCenter.default.addObserver(
+            forName: Self.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refresh()
+        }
+        distributedObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Self.accessibilityChangedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.refresh()
+            self.accessibilityFollowUp?.cancel()
+            let followUp = DispatchWorkItem { [weak self] in self?.refresh() }
+            self.accessibilityFollowUp = followUp
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: followUp)
+        }
     }
+
     func stopPolling() {
         timer?.invalidate()
         timer = nil
+        accessibilityFollowUp?.cancel()
+        accessibilityFollowUp = nil
+        if let localObserver {
+            NotificationCenter.default.removeObserver(localObserver)
+            self.localObserver = nil
+        }
+        if let distributedObserver {
+            DistributedNotificationCenter.default().removeObserver(distributedObserver)
+            self.distributedObserver = nil
+        }
+        if let napActivity {
+            ProcessInfo.processInfo.endActivity(napActivity)
+            self.napActivity = nil
+        }
         state = nil
     }
+
     func refresh() {
         guard let state else { return }
         let current = state.currentPermissions()
@@ -3543,7 +3635,9 @@ final class PermissionsModel: ObservableObject {
         // suppresses repeat requests but never confirms a saved switch.
         if current.screenRecording && !state.screenCaptureRefused { state.finishPermissionRepair(.screenRecording) }
         if current.accessibility { state.finishPermissionRepair(.accessibility) }
-        grants = current
+        if grants != current {
+            grants = current
+        }
     }
     /// This app's grants as `InputReadiness` reads them (no prompt).
     static var current: InputReadiness.Permissions {

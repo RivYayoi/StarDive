@@ -67,6 +67,7 @@ struct SettingsView: View {
     @ViewState var removeNotesApp: String?
     @ViewState var keyDraft = KeychainDraft()
     @ViewState var keyAccount = Doubao.key
+    @ViewState var keyCheckPhase: KeyCheckPhase = .idle
     @ViewState var lastOpenSourceProvider: String?
     @ViewState var microphoneList: [AudioInputDevice] = []
     @ViewState var microphonesLoaded = false
@@ -76,6 +77,8 @@ struct SettingsView: View {
     @ViewState var memoryPreferenceDraft = ""
     @ViewState var memoryDraftError: String?
     @ViewState var pendingLanguage: SeedLanguage.Choice?
+    @ViewState var showSharingDetails = false
+    @ViewState var showDiagnosticDetails = false
     @ViewState var hover: Pane?
     @ViewState var apps: [String] = []
     var selected: Pane { state.settingsPane ?? .general }
@@ -264,7 +267,6 @@ struct SettingsView: View {
                     .accessibilityLabel(tr("执行速度", "Speed"))
                 Text(tr("快速", "Fast")).font(T.caption).foregroundStyle(P.ink3)
             }
-            PreferenceHint(tr("稳妥模式会在每一步后等待画面稳定。", "Careful waits for each screen change to settle."))
         }
         PreferenceGroup(tr("界面语言", "Interface language"), icon: "globe") {
             let choice = Binding<SeedLanguage.Choice>(
@@ -273,18 +275,18 @@ struct SettingsView: View {
             )
             SetupSegments(label: tr("界面语言", "Interface language"),
                           options: SeedLanguage.Choice.allCases.map { ($0, $0.title) }, selection: choice)
-            PreferenceHint(tr("下次打开 StarDive 时生效。不会更改语音识别语言或模型设置。",
-                              "Applies at next launch. Your spoken language and model settings stay as they are."))
+            if pendingLanguage != nil {
+                PreferenceHint(tr("下次打开 StarDive 时生效。", "Applies at next launch."), color: P.accent)
+            }
         }
         PreferenceGroup(tr("桌面指示器", "Desktop pointer"), icon: "scope") {
             Toggle(tr("指导和预览时显示指针", "Show pointer for guidance and previews"), isOn: $state.showBuddy)
         }
         PreferenceGroup(tr("屏幕标注", "Screen annotations"), icon: "pencil.tip") {
             PreferenceSwitch(tr("允许屏幕标注", "Draw on screen"),
-                             tr("可显示方框、箭头、序号和答案。按 Esc 清除，点击单个标注可关闭。",
-                                "Show boxes, arrows, steps and answers. Esc clears all. Click a mark to dismiss it."), $state.drawingOn)
+                             tr("按 Esc 清除，点击单个标注可关闭。", "Esc clears all. Click a mark to dismiss."), $state.drawingOn)
             PreferenceSwitch(tr("让模型看到自己的标注", "Include annotations in captures"),
-                             tr("有助于模型检查位置。单应用共享始终排除标注。", "Helps it verify the position. One-app sharing always excludes annotations."),
+                             tr("单应用共享时自动排除标注。", "Automatically excluded in one-app sharing."),
                              $state.drawingsVisible)
         }
         startupSection
@@ -312,15 +314,15 @@ struct SettingsView: View {
                             .padding(.horizontal, 11).frame(height: 28).background(P.quiet, in: RoundedRectangle(cornerRadius: 8))
                         SeedCounter(label: tr("等待确认的秒数", "Seconds before declining"), value: $state.countdown, range: 1...10)
                     }
-                    PreferenceHint(tr("连续语音单独等待 \(AppState.liveConfirmationSeconds) 秒。超时自动拒绝，悬停可暂停本地倒计时。", "Live voice waits \(AppState.liveConfirmationSeconds) seconds. Timeout declines. Hover pauses the local timer."))
+                    PreferenceHint(tr("超时自动拒绝，悬停可暂停倒计时。", "Timeout declines. Hover pauses the timer."))
                 }
             }
             PreferenceGroup(tr("接管与停止", "Take over and stop"), icon: "hand.raised") {
                 if state.directRealtimeActions {
-                    PreferenceHint(tr("本机 Seed-Realtime 直接执行桌面动作，包括发送消息。连按两次 Esc 可立即停止。", "Local Seed-Realtime acts directly, including sending messages. Press Esc twice to stop."))
+                    PreferenceHint(tr("本机 Seed-Realtime 直接执行桌面动作，连按两次 Esc 可立即停止。", "Local Seed-Realtime acts directly. Press Esc twice to stop."))
                 }
                 PreferenceSwitch(tr("允许前台控制", "Allow Drive mode"),
-                                 tr("此模式会操作真实键盘和鼠标。授权后仍需手动切换模式。", "Drive uses the real mouse and keyboard. Select it separately after allowing it."),
+                                 tr("允许操作真实键鼠，开启后仍需手动切换模式。", "Uses real mouse and keyboard; switch mode manually after enabling."),
                                  $state.driveConsent)
                 PreferenceRow(tr("紧急停止", "Stop everything")) {
                     StopShortcutHint()
@@ -331,9 +333,6 @@ struct SettingsView: View {
                                             (.assistive, tr("辅助","Assistive"))], selection: $state.pointerTolerance)
                         .frame(width: 275)
                 }
-                PreferenceHint(tr(state.pointerTolerance == .assistive ? "忽略辅助设备的轻微漂移。仅对前台与预演生效。"
-                                  : state.pointerTolerance == .sensitive ? "轻微移动鼠标就会停止前台操作和预演。" : "短距离移动鼠标可停止前台操作和预演。",
-                                  state.pointerTolerance.note + " Applies to Drive and Dry run."))
             }
         }
     }
@@ -342,8 +341,15 @@ struct SettingsView: View {
         PreferenceGroup(tr("运行服务", "Desktop service"), icon: "network") {
             PreferenceRow(tr("连接地址", "Service address")) {
                 if state.edition == .openSource {
-                    TextField("ws://127.0.0.1:8765/v1/session", text: $state.brainURL).font(T.mono)
-                        .modifier(SeedField()).frame(width: 271).onSubmit { state.connect() }
+                    PresetURLControl(
+                        title: tr("连接地址", "Service address"),
+                        presets: ModelCatalog.brainURLPresets,
+                        value: $state.brainURL,
+                        presetSelection: ModelCatalog.brainPresetSelection,
+                        placeholder: StarDive.defaultBrainURL,
+                        width: 271,
+                        accessibilityHint: tr("选择内置本机服务端口，或切换到自定义地址。", "Choose a local service port or enter a custom WebSocket URL.")
+                    ) { state.connect() }
                 } else {
                     Text(tr("由 StarDive 自动管理本机服务", "Local service managed by StarDive"))
                 }
@@ -351,10 +357,8 @@ struct SettingsView: View {
             }
             if let note = state.brainNote { PreferenceHint(note).textSelection(.enabled) }
             if state.edition == .openSource {
-                PreferenceSwitch(tr("自动启动本机服务", "Start the local service automatically"),
-                                 tr("仅向本应用启动的本机服务提供选定的密钥。自行启动的服务需单独配置。",
-                                    "Only the local service started by this app receives the selected keys. Other services need their own credentials."),
-                                 $state.autoStartBrain)
+                Toggle(tr("自动启动本机服务", "Start the local service automatically"), isOn: $state.autoStartBrain)
+                    .help(tr("仅向本应用启动的本机服务提供选定密钥。", "Only the local service started by StarDive receives saved keys."))
             }
         }
     }
@@ -363,7 +367,60 @@ struct SettingsView: View {
         let allowed = BrainLaunch.keyAccounts(for: state.edition)
         let key = BrainLaunch.provider(named: state.provider, edition: state.edition).keyAccount ?? Doubao.key
         let resolved = allowed.contains(key) ? key : Doubao.key
-        if resolved != keyAccount { keyDraft = KeychainDraft(); keyAccount = resolved }
+        if resolved != keyAccount {
+            keyDraft = KeychainDraft()
+            keyCheckPhase = .idle
+            keyAccount = resolved
+        }
+    }
+
+    private var verifiableProviderForKeyAccount: BrainLaunch.Provider? {
+        KeyCheck.provider(forKeyAccount: keyAccount, edition: state.edition)
+    }
+
+    private func verifyAndSaveSettingsKey() {
+        guard keyDraft.canSave, keyCheckPhase != .checking else { return }
+        guard let target = verifiableProviderForKeyAccount else {
+            if keyDraft.save(using: { KeychainStore.save($0, account: keyAccount) }) {
+                state.keySaved(account: keyAccount)
+            }
+            return
+        }
+        let account = keyAccount
+        let raw = keyDraft.value
+        keyCheckPhase = .checking
+        Task { @MainActor in
+            let (inspection, saved) = await state.verifyAndSaveKey(
+                provider: target.name,
+                keyAccount: account,
+                rawKey: raw,
+                save: { _ in
+                    guard keyAccount == account, keyDraft.value == raw else { return false }
+                    return keyDraft.save(using: { KeychainStore.save($0, account: account) })
+                }
+            )
+            guard keyAccount == account else { return }
+            if saved || (!inspection.verdict.saves && keyDraft.value == raw) {
+                keyCheckPhase = .done(inspection.verdict)
+            } else if keyDraft.value == raw {
+                keyCheckPhase = .idle
+            }
+        }
+    }
+
+    private func verifySavedSettingsKey() {
+        guard let target = verifiableProviderForKeyAccount, keyCheckPhase != .checking else { return }
+        let account = keyAccount
+        keyCheckPhase = .checking
+        Task { @MainActor in
+            let inspection = await state.discoverModelsForSavedKey(provider: target.name)
+            guard keyAccount == account else { return }
+            if let inspection {
+                keyCheckPhase = .done(inspection.verdict)
+            } else {
+                keyCheckPhase = .idle
+            }
+        }
     }
     private func selectProvider(_ name: String) {
         guard state.edition.allows(providerName: name), state.provider != name else { return }
@@ -403,8 +460,6 @@ struct SettingsView: View {
         if RaixisAccount.isRaixisOnly(edition: state.edition) {
             PreferenceGroup(tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle") {
                 RaixisSignInCard(state: state)
-                PreferenceHint(tr("StarDive 统一通过星图锐识账号提供视觉规划、中文语音与桌面操作，按锐识积分计费，无需配置 API 密钥。",
-                                  "StarDive uses your Raixis account and credits for vision planning, Chinese voice and desktop actions — no API keys needed."))
             }
         } else {
             PreferenceGroup(tr("接入方式", "Connection"), icon: "square.grid.2x2") {
@@ -425,14 +480,10 @@ struct SettingsView: View {
                         }
                     )
                 )
-                PreferenceHint(tr("可在锐识账号（按积分计费，免配密钥）与自有 API 密钥 / 本地模型之间随时切换。",
-                                  "Switch freely between your Raixis account (credits, no API key) and your own API keys or local models."))
             }
             if state.usesRaixis {
                 PreferenceGroup(tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle") {
                     RaixisSignInCard(state: state)
-                    PreferenceHint(tr("通过星图锐识账号提供视觉规划、中文语音与桌面操作，无需单独配置 API 密钥。",
-                                      "Uses your Raixis account for vision planning, Chinese voice and desktop actions — no API key needed."))
                 }
             } else {
                 PreferenceGroup(tr("当前模型", "Current model"), icon: "square.stack.3d.up") {
@@ -466,25 +517,33 @@ struct SettingsView: View {
                     } else if state.missingSeedVoiceKey {
                         PreferenceHint(tr("缺少 Seed-Realtime 语音密钥", "Missing Seed-Realtime voice key"), color: P.hold)
                     }
-                    PreferenceRow(tr("模型 ID", "Model ID")) {
-                        TextField(tr("使用默认模型", "Default model"), text: $state.model)
-                            .modifier(SeedField()).frame(width: 326)
-                            .onSubmit { state.brainSettingsChanged() }
-                        Button(tr("应用", "Apply")) { state.brainSettingsChanged() }
+                    PreferenceRow(tr("模型", "Model")) {
+                        ModelSelectorControl(
+                            state: state,
+                            provider: state.provider,
+                            width: 326,
+                            onApply: { state.brainSettingsChanged() }
+                        )
                     }
                     if state.provider == "Local" {
                         PreferenceRow(tr("服务地址", "Base URL")) {
-                            TextField("http://127.0.0.1:11434/v1", text: $state.localModelBaseURL).font(T.mono)
-                                .modifier(SeedField()).frame(width: 326)
-                                .onSubmit { state.brainSettingsChanged() }
-                            Button(tr("应用", "Apply")) { state.brainSettingsChanged() }
+                            PresetURLControl(
+                                title: tr("本地模型服务地址", "Local server base URL"),
+                                presets: ModelCatalog.localEndpointPresets,
+                                value: $state.localModelBaseURL,
+                                presetSelection: ModelCatalog.localPresetSelection,
+                                placeholder: "http://127.0.0.1:11434/v1",
+                                width: 326,
+                                accessibilityHint: tr("选择常用本地模型服务地址，或填写自定义的 /v1 地址。", "Pick a local server preset or enter a custom /v1 URL.")
+                            ) {
+                                state.brainSettingsChanged()
+                                if !preview {
+                                    Task { @MainActor in await state.discoverLocalModels() }
+                                }
+                            }
                         }
-                        PreferenceHint(tr("留空默认连接本机 Ollama（http://127.0.0.1:11434/v1）。也可填写本机 llama-server、LM Studio 或 vLLM 的 /v1 地址。",
-                                          "Defaults to Ollama at http://127.0.0.1:11434/v1. You can also enter a local llama-server, LM Studio or vLLM /v1 endpoint."))
                     }
-                    if state.usesArk {
-                        PreferenceHint(tr("默认模型为 \(Doubao.model)。也可以填写火山方舟推理接入点（ep-*），用于规划与豆包连续语音。", "The default model is \(Doubao.model). Ark endpoints (ep-*) also support planning and Doubao voice clips."))
-                    } else { ModelPicksNote(provider: state.provider, model: state.model) }
+                    if !state.usesArk { ModelPicksNote(provider: state.provider, model: state.model) }
                 }
                 PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {
                     PreferenceRow(tr("密钥归属", "Key for")) {
@@ -497,29 +556,86 @@ struct SettingsView: View {
                             fallbackTitle: keyAccountLabel(keyAccount)
                         )
                         .frame(width: 242)
-                        .onChange(of: keyAccount) { _, _ in keyDraft = KeychainDraft() }
+                        .onChange(of: keyAccount) { _, _ in
+                            keyDraft = KeychainDraft()
+                            keyCheckPhase = .idle
+                        }
                     }
                     let saved = savedKeyStatus
+                    let checkProvider = verifiableProviderForKeyAccount
+                    let discovery = checkProvider.map { state.discoveryState(for: $0.name) }
                     if saved == nil {
                         PreferenceHint(tr("连接中，密钥待检查", "Connecting, key check pending"))
                     } else if saved == true && !keyDraft.replacing {
-                        HStack {
-                            StatusTag(text: tr("已存密钥，未验证", "Key saved, unverified"),color: P.success,symbol: "checkmark")
+                        HStack(spacing: 10) {
+                            if discovery?.isChecking == true || keyCheckPhase == .checking {
+                                ProgressView().controlSize(.small)
+                                Text(tr("正在检验密钥并获取可用模型…", "Checking key and available models…"))
+                                    .font(T.callout).foregroundStyle(P.ink2)
+                            } else if let discovery, case .verified(let verdict, _) = discovery.phase {
+                                let count = discovery.models.count
+                                let label = count > 0
+                                    ? tr("已验证 · \(count) 个可用模型", "Verified · \(count) models")
+                                    : tr("密钥已验证", "Key verified")
+                                StatusTag(text: label, color: verdict == .limited ? P.hold : P.success, symbol: "checkmark")
+                            } else if let discovery, case .failed(let verdict) = discovery.phase {
+                                StatusTag(text: verdict == .refused ? tr("密钥被拒绝", "Key refused") : tr("验证未通过", "Check failed"),
+                                          color: P.danger, symbol: "exclamationmark.triangle.fill")
+                            } else {
+                                StatusTag(text: tr("已存入钥匙串", "Saved in Keychain"), color: P.success, symbol: "checkmark")
+                            }
                             Spacer()
-                            Button(tr("更换密钥", "Replace")) { keyDraft.beginReplacement() }
+                            if checkProvider != nil {
+                                Button(tr("检测可用模型", "Check & list models")) {
+                                    verifySavedSettingsKey()
+                                }
+                                .disabled(keyCheckPhase == .checking || discovery?.isChecking == true)
+                            }
+                            Button(tr("更换密钥", "Replace")) {
+                                keyDraft.beginReplacement()
+                                keyCheckPhase = .idle
+                            }
                         }
                     } else {
                         HStack(spacing: 9) {
-                            SecureField(tr("粘贴密钥", "Paste an API key"), text: $keyDraft.value).modifier(SeedField())
-                            Button(tr("保存", "Save")) {
-                                if keyDraft.save(using: { KeychainStore.save($0, account: keyAccount) }) { state.keySaved(account: keyAccount) }
-                            }.buttonStyle(SeedPrimaryButton()).disabled(!keyDraft.canSave)
+                            SecureField(tr("粘贴密钥", "Paste an API key"), text: $keyDraft.value)
+                                .modifier(SeedField())
+                                .disabled(keyCheckPhase == .checking)
+                                .onSubmit { verifyAndSaveSettingsKey() }
+                            Button(keyCheckPhase == .checking
+                                   ? tr("验证中…", "Checking…")
+                                   : checkProvider != nil ? tr("验证并保存", "Check & save") : tr("保存", "Save")) {
+                                verifyAndSaveSettingsKey()
+                            }
+                            .buttonStyle(SeedPrimaryButton())
+                            .disabled(!keyDraft.canSave || keyCheckPhase == .checking)
+                            if keyDraft.replacing {
+                                Button(tr("取消", "Cancel")) {
+                                    keyDraft = KeychainDraft()
+                                    keyCheckPhase = .idle
+                                }
+                            }
+                        }
+                    }
+                    if case .done(let verdict) = keyCheckPhase {
+                        HStack(spacing: 8) {
+                            Label(verdict.message, systemImage: verdict.saves ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .font(T.callout)
+                                .foregroundStyle(verdict.saves ? P.success : P.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if verdict == .unreachable && keyDraft.canSave {
+                                Button(tr("不验证，直接保存", "Save without checking")) {
+                                    if keyDraft.save(using: { KeychainStore.save($0, account: keyAccount) }) {
+                                        state.keySaved(account: keyAccount)
+                                        keyCheckPhase = .done(.notVerified)
+                                    }
+                                }
+                                .buttonStyle(SeedActionLink())
+                            }
                         }
                     }
                     if keyDraft.saveFailed { PreferenceHint(tr("保存失败，请重试。", "Could not save the key. Try again."), color: P.danger) }
                     if keyAccount == Doubao.key { ArkKeyHelp() }
-                    PreferenceHint(tr("更换模型或密钥会重启本机服务。密钥不写入项目文件，外接服务不会从本应用取得密钥。",
-                                      "Changing the model or key restarts the local service. Keys stay out of project files and are never sent to an external service process."))
                 }
                 if state.edition.supportsChatGPTPlan {
                     PreferenceGroup(tr("订阅账号", "Account"), icon: "person.crop.circle") { ChatGPTPlanRow(state: state) }
