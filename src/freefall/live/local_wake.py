@@ -13,6 +13,12 @@ class VoiceContextChanged(Exception):
     """The desktop retired a dialog before any audio was uploaded."""
 
 
+def impulse(packet: bytes) -> bool:
+    """An isolated transient has energy in just one 5 ms slice. Keep it in pre-roll."""
+    levels = sorted(rms_dbfs(packet[i : i + PACKET // 4]) for i in range(0, PACKET, PACKET // 4))
+    return len(levels) == 4 and levels[-1] - levels[-2] > 24
+
+
 class WakeBuffer:
     """Keep half a second, including low-energy consonants before threshold crossing."""
 
@@ -36,6 +42,14 @@ class WakeBuffer:
     def feed(self, packet: bytes) -> bytes | None:
         self.recent.append(packet)
         if any(e.kind == "start" for e in self.vad.feed(packet, emit_speech=False)):
+            # Check candidate onsets only. A low, almost stationary floor can
+            # otherwise immediately reconnect after a cold start. Do not change
+            # the energy threshold or filter the PCM that is sent to ASR.
+            onset = list(self.recent)[-3:]
+            levels = [rms_dbfs(block) for block in onset]
+            if (max(levels) < -38 and max(levels) - min(levels) < 0.7) or all(map(impulse, onset)):
+                self.vad.clear_utterance()
+                return None
             # Discard only exact digital silence, never a soft or unvoiced initial.
             first = next((i for i, chunk in enumerate(self.recent) if any(chunk)), 0)
             prefix = b"".join(list(self.recent)[max(0, first - 3) :])
@@ -59,7 +73,7 @@ class WakeBuffer:
             levels = sorted(self.levels)
             if levels[-6] - levels[5] < 6:
                 self.vad.noise_db = min(-24.0, levels[len(levels) // 2])
-        return level > self.vad.threshold_db
+        return level > self.vad.threshold_db and not impulse(packet)
 
 
 class VoiceContext:
