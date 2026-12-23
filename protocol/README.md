@@ -157,6 +157,10 @@ without this capability keep the ordinary task flow.
 Only with the advertised capability, send an ax.query with
 directory_frame and either directory_names plus directory_gesture (open, double,
 shortcut) or a previous directory_token for readback. No app override.
+Only with ax.directory.window, a lookup may narrow the existing scope by
+directory_side (left/right/top/bottom) and directory_app (local application
+name, 1–100 characters). Never drop constraints on unsupported clients.
+Neither field grants access, changes the capture binding or applies to readback.
 Screen capture searches only the input display. Private capture requires the
 live capture binding and checks its process instance before any AX read. Responses
 contain directory_status and, on a unique match, an opaque dir_ token and one

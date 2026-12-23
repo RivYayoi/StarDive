@@ -606,6 +606,8 @@ impl<T: Transport> Client<T> {
                 // A directory query cannot be satisfied by a general AX tree.
                 let directory = q.directory_frame.is_some()
                     || q.directory_names.is_some()
+                    || q.directory_side.is_some()
+                    || q.directory_app.is_some()
                     || q.directory_token.is_some()
                     || q.directory_gesture.is_some();
                 if let Some(id) = &q.open_cmd_id {
