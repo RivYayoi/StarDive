@@ -76,13 +76,13 @@ final class FakeRecognizer: OnDeviceRecognizer {
 
     // MARK: - Through the session
 
-    func session(_ r: FakeRecognizer?) -> (ClientSession, () -> [Envelope], () -> [ErrorEvent]) {
+    func session(_ r: FakeRecognizer?, mode: InputMode = .dryRun) -> (ClientSession, () -> [Envelope], () -> [ErrorEvent]) {
         var cfg = SessionConfig()
-        cfg.mode = .dryRun
+        cfg.mode = mode
         cfg.inputTap = false
         cfg.captureEnabled = false
         cfg.onDeviceSpeech = r
-        let s = ClientSession(config: cfg, overlay: OverlayController())
+        let s = ClientSession(config: cfg, overlay: OverlayController(model: BuddyModel(initialPointer: CGPoint(x: 0, y: 0))))
         var sent: [Envelope] = []
         var errors: [ErrorEvent] = []
         s.connection.sentTap = { sent.append($0) }
@@ -141,16 +141,19 @@ final class FakeRecognizer: OnDeviceRecognizer {
 
     @Test func aClientWithoutTheRecognizerKeepsNoAudio() {
         let (s, _, errors) = session(nil)
+        #expect(!s.capabilities.contains("audio.fallback_id"))
         talk(s)
         #expect(s.talkPCM.isEmpty)
         audioError(s, fallback: true)
         #expect(errors().count == 1)
     }
 
-    @Test(arguments: ["stop", "restart", "new recording", "close", "Paused", "Listening", "normal"])
+    @Test(arguments: ["stop", "restart", "new recording", "close", "discard", "Live", "Paused", "Listening", "normal"])
     func fallbackBelongsToTheRecordingThatStartedIt(_ edge: String) async {
         let r = FakeRecognizer()
         let (s, sent, errors) = session(r)
+        if edge == "discard" { connected(s, echoesID: true) }
+        defer { if edge == "discard" { s.close() } }
         let started = AsyncStream<Void>.makeStream()
         let resume = AsyncStream<Void>.makeStream()
         r.beforeResult = {
@@ -171,6 +174,8 @@ final class FakeRecognizer: OnDeviceRecognizer {
             s.userStop()
             s.resumeInput()
         case "new recording": s.beginTalk()
+        case "discard": s.discardAudio()
+        case "Live": s.startLive()
         case "close": s.close()
         case "Paused", "Listening":
             s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": .string(edge)]))
@@ -183,6 +188,117 @@ final class FakeRecognizer: OnDeviceRecognizer {
         #expect(s.saidOnDeviceNotice == expected)
         #expect(errors().isEmpty)
         if edge == "stop" || edge == "close" { #expect(s.stopped) }
+    }
+
+    private func connected(_ s: ClientSession, echoesID: Bool?) {
+        var data: [String: JSONValue] = ["session": "fixture", "discard_audio": true]
+        if let echoesID { data["speech_fallback_id"] = .bool(echoesID) }
+        s.handle(Envelope(type: EventType.sessionCreated, ts: 0, data: .object(data)))
+        s.stateTimer?.invalidate()
+    }
+
+    private func fallback(_ s: ClientSession, id: String?, session: String? = "fixture") {
+        var data: [String: JSONValue] = ["code": "audio", "message": "Earlier error", "speech_fallback": true]
+        if let id { data["audio_end_id"] = .string(id) }
+        s.handle(Envelope(type: EventType.error, session: session, ts: 1, data: .object(data)))
+    }
+
+    @Test(arguments: ["echo", "legacy", "declined"])
+    func aFallbackCanTakeOnlyItsOwnCompletedRecordingOnce(_ peer: String) async throws {
+        let r = FakeRecognizer()
+        let (s, sent, errors) = session(r, mode: .guide)
+        defer { s.close() }
+        #expect(s.capabilities.contains("audio.fallback_id"))
+        let required = peer == "echo"
+        connected(s, echoesID: peer == "legacy" ? nil : required)
+        talk(s)
+        let first = try #require(sent().last { $0.type == EventType.inputAudioEnd })
+        let second = PCMChunker.littleEndian([7, 8])
+        s.beginTalk()
+        s.sendAudio(second, seq: 3)
+        let label = s.overlay?.model.labelText
+        fallback(s, id: first.id)
+        fallback(s, id: nil)
+        #expect(s.talkPCM == second)
+        #expect(s.endAudio())
+        let end = try #require(sent().last { $0.type == EventType.inputAudioEnd })
+        #expect(first.id != end.id && end.data["audio_end_id"] == nil)
+        fallback(s, id: first.id)
+        fallback(s, id: end.id, session: "other")
+        if required {
+            fallback(s, id: nil)
+            fallback(s, id: end.id, session: nil)
+        }
+        #expect(s.talkPCM == second && errors().isEmpty)
+        #expect(s.overlay?.model.labelText == label)
+
+        fallback(s, id: required ? end.id : nil)
+        #expect(s.talkPCM.isEmpty)
+        fallback(s, id: first.id)
+        fallback(s, id: end.id)
+        try await waitFor { sent().contains { $0.type == EventType.inputTextAppend } }
+        #expect(r.heard == [second] && errors().isEmpty)
+        #expect(sent().filter { $0.type == EventType.inputTextAppend }.count == 1)
+    }
+
+    @Test(arguments: ["stop", "close", "discard", "Live", "Paused", "Listening"])
+    func onlyAnUninterruptedReleaseRetainsItsFallback(_ edge: String) async throws {
+        let r = FakeRecognizer()
+        let (s, sent, errors) = session(r, mode: .guide)
+        defer { if edge != "close" { s.close() } }
+        connected(s, echoesID: true)
+        talk(s)
+        let end = try #require(sent().last { $0.type == EventType.inputAudioEnd })
+        switch edge {
+        case "stop":
+            s.userStop()
+            s.resumeInput()
+        case "close": s.close()
+        case "discard": s.discardAudio()
+        case "Live": s.startLive()
+        default: s.handle(Envelope(type: EventType.labelUpdated, ts: 1, data: ["label": .string(edge)]))
+        }
+        let valid = edge == "Listening"
+        #expect(s.talkPCM.isEmpty == !valid)
+        fallback(s, id: end.id)
+        if valid { try await waitFor { sent().contains { $0.type == EventType.inputTextAppend } } }
+        #expect(s.talkPCM.isEmpty && errors().isEmpty)
+        #expect(sent().filter { $0.type == EventType.inputTextAppend }.count == (valid ? 1 : 0))
+        #expect(r.heard.count == (valid ? 1 : 0))
+    }
+
+    @Test(arguments: ["holding", "ended", "other", "untagged", "invalid", "stopped again", "different session", "legacy"])
+    func thePauseForAnEarlierLocalStopCannotEraseTheNextPress(_ edge: String) async throws {
+        let r = FakeRecognizer()
+        let (s, sent, _) = session(r, mode: .guide)
+        defer { s.close() }
+        connected(s, echoesID: edge == "legacy" ? nil : true)
+        talk(s)
+        let previous = try #require(sent().last { $0.type == EventType.inputAudioEnd })
+        s.userStop()
+        let stop = try #require(sent().last { $0.type == EventType.inputNack })
+        s.resumeInput()
+        let next = PCMChunker.littleEndian([7, 8])
+        s.beginTalk()
+        s.sendAudio(next, seq: 3)
+        if edge != "holding" { #expect(s.endAudio()) }
+        var data: [String: JSONValue] = ["label": "Paused"]
+        if edge != "untagged" { data["nack_id"] = .string(edge == "other" ? previous.id : stop.id) }
+        if edge == "invalid" { data["nack_id"] = .bool(true) }
+        let session = edge == "different session" ? "other" : "fixture"
+        s.handle(Envelope(type: EventType.labelUpdated, session: session, ts: 1, data: .object(data)))
+        if edge == "holding" { #expect(s.endAudio()) }
+        if edge == "stopped again" {
+            s.handle(Envelope(type: EventType.labelUpdated, session: session, ts: 2, data: ["label": "Paused"]))
+        }
+        let end = try #require(sent().last { $0.type == EventType.inputAudioEnd })
+        let valid = edge == "ended" || edge == "holding"
+        fallback(s, id: previous.id)
+        #expect(s.talkPCM == (valid ? next : Data()))
+        fallback(s, id: end.id)
+        if valid { try await waitFor { sent().contains { $0.type == EventType.inputTextAppend } } }
+        #expect(r.heard == (valid ? [next] : []))
+        #expect(sent().filter { $0.type == EventType.inputTextAppend }.count == (valid ? 1 : 0))
     }
 
     @Test func eachPushToTalkStartsAFreshCopy() {
