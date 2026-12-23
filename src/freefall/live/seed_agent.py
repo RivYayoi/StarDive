@@ -34,7 +34,7 @@ from .agent import (
 )
 from .base import LiveEvent
 from .hosted_prompt import INSTRUCTIONS as HOSTED_INSTRUCTIONS, SUBMIT
-from .hosted_tasks import HostedTasks
+from .hosted_tasks import HostedTasks, interaction
 from .local_wake import IDLE_SECONDS, PACKET, VoiceContextChanged, WakeBuffer
 from .cua import RUN, SPEC, compile_calls, tool_description
 from .seed_context import INSPECT, inspect_view, session_context, shared_cursor
@@ -1168,9 +1168,21 @@ class SeedRealtimeAgent(LiveAgent):
             if ev.kind == "transcript_in" and ev.final and not is_stop(ev.text):
                 self._asr_at = time.monotonic()
                 self.hosted.heard(ev.text)
+                if local := interaction(ev.text):
+                    if local == "progress":
+                        message = (
+                            "正在等待操作回执。"
+                            if self.s.sent_cmd_id in self.s.pending
+                            else "当前任务仍在执行。"
+                            if self.s.turn_busy()
+                            else "当前没有正在执行的任务。"
+                        )
+                    else:
+                        message = "请说一下目标窗口的位置和要打开的名称。"
+                    await self.s.emit("say", text=message)
             elif ev.kind == "response_started":
                 self.hosted.begin(ev.args.get("from_speech"))
-                if ev.args.get("continuation"):
+                if ev.args.get("continuation") or (self.hosted.ready and interaction(self.hosted.ready.text)):
                     self.hosted.responding = True
             elif ev.kind in ("audio_out", "transcript_out"):
                 # Until response.done a tool can still supersede this output.
@@ -1189,6 +1201,9 @@ class SeedRealtimeAgent(LiveAgent):
                 await super()._on_event(ev)
                 return
             elif ev.kind == "turn_complete":
+                if self.hosted.ready and interaction(self.hosted.ready.text):
+                    self.hosted.ready = None
+                    self.hosted.resume.set()
                 if not self.hosted.responding:
                     if self.hosted.ready is not None:
                         timeline_mark("seed_reply_only")
@@ -1422,6 +1437,8 @@ class SeedRealtimeAgent(LiveAgent):
             outcome = result.get("error")
             if outcome not in (
                 "busy",
+                "progress",
+                "clarify_target",
                 "task_changed",
                 "unconfirmed_input",
                 "no_current_request",
@@ -1433,12 +1450,13 @@ class SeedRealtimeAgent(LiveAgent):
             timeline_mark("voice_submit_" + outcome)
             log(f"voice_submit op={operation} result={outcome} active={int(self.s.current is not None)}")
         if self.hosted and ev.name == SUBMIT.name and not result.get("ok"):
-            self.hosted.resume.set()
+            if not self.hosted.pending and not self.hosted.ready:
+                self.hosted.resume.set()
             if not self.closed and outcome == "needs_clarification":
                 await self.s.emit("say", text="请说完整的操作和目标，我还没有执行这句话。")
-            elif not self.closed and outcome != "no_current_request":
+            elif not self.closed and outcome not in ("no_current_request", "progress", "clarify_target"):
                 message = {
-                    "busy": "当前任务还在进行，请说明要补充还是改做其他任务。",
+                    "busy": "当前任务仍在执行。要切换吗？如需切换，请明确说停止当前任务并说明新目标。",
                     "unconfirmed_input": "上一步的操作结果还不确定，请先确认画面。",
                     "task_changed": "当前任务已变化，请重新说明需求。",
                 }.get(outcome, "本次请求未提交，请核对当前任务。")

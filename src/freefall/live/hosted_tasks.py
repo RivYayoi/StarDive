@@ -7,6 +7,32 @@ import re
 from dataclasses import dataclass
 
 
+def interaction(text: str) -> str:
+    """Recognise bounded read-only requests and unresolved references, never grant an action."""
+    words = re.sub(r"[，,。！？?!、…\s]", "", text)
+    if re.fullmatch(
+        r"(?:请问|告诉我)?(?:你|任务|当前任务)?(?:现在|目前)?(?:做到哪(?:里|一步)?了|进展如何|进度怎么样了?|什么进度了?|完成了吗|做完了吗)",
+        words,
+    ):
+        return "progress"
+    if re.fullmatch(
+        r"(?:(?:不是|不对|不要)(?:这个|那个)?)?(?:是|要|换成|打开|进入|帮我打开)?(?:刚才|之前|旁边|隔壁|另外|另一个)(?:的)?(?:那个|这个|一个)?(?:文件夹|目录|窗口)?",
+        words,
+    ):
+        return "clarify_target"
+    return ""
+
+
+def explicit_switch(text: str) -> bool:
+    return bool(
+        re.match(
+            r"^(?:请|帮我|麻烦|先|现在|你|[，,\s])*(?:停(?:止|下|一下)|取消|别做了|不用做了|改(?:为|成|做)|换成|stop\b|cancel\b|instead\b)",
+            text.strip(),
+            re.I,
+        )
+    )
+
+
 def standalone_request(text: str, *, scoped=False) -> bool:
     """Only reclassify an explicit, independent instruction, never an anaphoric fragment."""
     words = text.strip().rstrip("。.!！").strip()
@@ -53,12 +79,14 @@ class Utterance:
     job: object
     task_id: int | None
     owner: str | None
+    serial: int
 
 
 class HostedTasks:
     """One-shot authority created only by accepted ASR, scoped to one desktop."""
 
     def __init__(self, agent):
+        self.serial = 0
         self.agent = agent
         self.s = agent.s
         self.submitting: Utterance | None = None
@@ -87,16 +115,18 @@ class HostedTasks:
         self.audio.extend(pcm)
 
     def clear(self):
+        self.serial += 1
         self.discard_output()
         self.pending = self.ready = self.submitting = None
         self.responding = False
         self.resume.set()
 
     def heard(self, text):
+        self.serial += 1
         self.ready = None
         s = self.s
         self.pending = Utterance(
-            text, s.mode, self.agent._scope(), s._frame_generation, s.job, s.current, s.voice_context.owner
+            text, s.mode, self.agent._scope(), s._frame_generation, s.job, s.current, s.voice_context.owner, self.serial
         )
         if s.turn_busy():
             self.resume.clear()
@@ -110,7 +140,8 @@ class HostedTasks:
     def current(self, turn):
         s = self.s
         return (
-            s.live is self.agent
+            turn.serial == self.serial
+            and s.live is self.agent
             and not self.agent.closed
             and not s._closed
             and not s.guard_tripped()
@@ -124,19 +155,28 @@ class HostedTasks:
 
     async def submit(self, op: str):
         turn, self.ready = self.ready, None
-        if turn is None or op not in ("start", "supplement", "replace") or not self.current(turn):
+        if turn is None or op not in ("start", "supplement", "replace"):
             return {"ok": False, "error": "no_current_request"}
         s = self.s
         self.responding = True
         try:
+            if not self.current(turn):
+                return {"ok": False, "error": "task_changed" if turn.serial == self.serial else "no_current_request"}
+            if local := interaction(turn.text):
+                return {"ok": False, "error": local}
             revision = None
             # The UI can already show a terminal state while the final task
             # list is draining. Never cancel that job or steal another turn.
             await s.wait_finishing_job()
             if not self.current(turn):
-                return {"ok": False, "error": "no_current_request"}
+                return {"ok": False, "error": "task_changed" if turn.serial == self.serial else "no_current_request"}
             if s.turn_busy():
-                if op == "start" or turn.task_id is None or turn.task_id != s.current:
+                if (
+                    op == "start"
+                    or (op == "replace" and not explicit_switch(turn.text))
+                    or turn.task_id is None
+                    or turn.task_id != s.current
+                ):
                     return {"ok": False, "error": "busy"}
                 if op == "supplement":
                     revision = turn.task_id
@@ -162,5 +202,7 @@ class HostedTasks:
             outcome = await s.start(turn.text, key=revision, voice_turn=turn)
             return {"ok": True, "state": "submitted", "task_id": outcome["task_id"]}
         finally:
-            self.submitting = None
-            self.resume.set()
+            if self.submitting is turn:
+                self.submitting = None
+            if turn.serial == self.serial:
+                self.resume.set()
