@@ -358,6 +358,8 @@ pub struct AxElements {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct AxResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls_table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_token: Option<String>,
@@ -487,6 +489,8 @@ pub struct ErrorEvent {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct AxQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls_frame: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_frame: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

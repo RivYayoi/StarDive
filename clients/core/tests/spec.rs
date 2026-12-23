@@ -195,6 +195,7 @@ fn client_payloads_fit_the_spec() {
         &s,
         "AXResult",
         &AxResult {
+            controls_table: None,
             directory_status: None,
             directory_token: None,
             open_state: Some("foreground".into()),

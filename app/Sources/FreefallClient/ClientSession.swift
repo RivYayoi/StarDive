@@ -348,7 +348,7 @@ public final class ClientSession {
         var c = StarDive.capabilities
         if config.onDeviceSpeech != nil { c.append("audio.fallback_id") }
         if supportsSingleWindow { c.append("input.single_window") }
-        if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local"] }
+        if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local", "ax.controls"] }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
@@ -959,6 +959,8 @@ public final class ClientSession {
     }
 
     private func retireElementTables() {
+        visibleControls = nil
+        controlToken = nil
         windowProofs.removeAll()
         tableEpoch = UUID()
         tables.removeAll()
@@ -1324,7 +1326,41 @@ public final class ClientSession {
         }
     }
 
+    private var visibleControls: VisibleControls?
+    private var controlToken: String?
+
+    private func queryControls(_ q: AXQuery, seq: UInt32) {
+        func reply(_ rows: VisibleControls? = nil) {
+            var answer = AXResult(queryID: q.query_id, app: nil, elements: rows?.entries.map(\.info) ?? [],
+                                  frame: latest.map { [$0.shotW, $0.shotH] })
+            answer.controls_table = rows?.token
+            send(EventType.axResult, answer)
+        }
+        controlToken = nil
+        let bound = config.isPrivate ? capturer?.bound : nil
+        guard supportsScreenDirectory, !config.isPrivate || bound != nil,
+              userDirectoryTask, !stopped, !seedActions, !takeoverPending,
+              q.app == nil, q.directory_frame == nil, let task = activeTaskID,
+              let mapping = frames[seq], mapping == latest, framesHeld == nil,
+              invalidThrough.map({ seq > $0 }) ?? true else { reply(); return }
+        let ticket = generation, surface = surfaceEpoch, target = config.targetApp
+        let previous = visibleControls
+        axWork.async { [weak self] in
+            let app = AXSearch.app(target: target, bound: bound)
+            let result = VisibleControls.read(app, mapping: mapping, previous: previous)
+            DispatchQueue.main.async {
+                guard let self, self.activeTaskID == task, self.generation == ticket, self.surfaceEpoch == surface,
+                      self.latest == mapping, !self.stopped, self.framesHeld == nil,
+                      bound == nil || self.capturer?.bound == bound else { reply(); return }
+                self.visibleControls = result
+                self.controlToken = result?.token
+                reply(result)
+            }
+        }
+    }
+
     func answerAX(_ q: AXQuery) {
+        if let seq = q.controls_frame { queryControls(q, seq: seq); return }
         if q.directory_frame != nil || q.directory_names != nil || q.directory_token != nil || q.directory_gesture != nil {
             directoryAnswer(q)
             return
@@ -1419,6 +1455,7 @@ public final class ClientSession {
     private var activeTaskID: String? {
         didSet {
             guard activeTaskID != oldValue else { return }
+            controlToken = nil
             // Queue this with opens. A completed or stopped task cannot choose
             // a browser for a later direct command or for a resumed task.
             let opens = activeTaskID == nil ? nil : Executor.TaskOpens()
@@ -2445,6 +2482,28 @@ public final class ClientSession {
     /// `press #N` and friends: resolve N in the table the brain named, then
     /// re-read and act on the executor's queue (never on the main thread).
     func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID) {
+        if let ref = cmd.element, ref.table.hasPrefix("ui_") {
+            defer { controlToken = nil }
+            guard ref.n == command.element, controlToken == ref.table, userDirectoryTask, activeTaskID != nil,
+                  let rows = visibleControls, rows.token == ref.table, !takeoverPending, !seedActions,
+                  let row = rows.entries.first(where: { $0.info.n == ref.n }),
+                  let mapping = latest, framesHeld == nil, !stopped,
+                  !config.isPrivate || capturer?.bound?.pid == row.snapshot.pid else {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
+            let surface = surfaceEpoch
+            work.async { [weak self] in
+                guard let self, self.generation == ticket else { return }
+                let outcome = backend.executeElement(command, node: row.ref, expected: row.snapshot, mapping: mapping,
+                    axOnly: true, visibleOnly: true, isCurrent: { self.generation == ticket && self.surfaceEpoch == surface })
+                DispatchQueue.main.async {
+                    guard self.generation == ticket else { return }
+                    self.finish(cmd, outcome)
+                }
+            }
+            return
+        }
         guard let ref = cmd.element, ref.n == command.element, let entry = tables.lookup(table: ref.table, n: ref.n) else {
             // An unknown or dropped table: the brain replans on a newer one.
             finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))

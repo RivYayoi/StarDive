@@ -391,6 +391,7 @@
         "open_state": {"enum": ["foreground", "background", "hidden", "minimized", "unknown"]},
         "app": {"type": ["string", "null"]},
         "directory_token": {"type": "string", "pattern": "^dir_[a-zA-Z0-9-]{1,60}$"},
+        "controls_table": {"type": "string", "pattern": "^ui_[a-zA-Z0-9-]{1,60}$"},
         "directory_status": {"enum": ["ready", "missing", "ambiguous", "stale", "pending", "opened", "not_front", "blocked"]},
         "elements": {"type": "array", "items": {"$ref": "#/$defs/AXElement"}},
         "windows": {"type": "array", "items": {"$ref": "#/$defs/Rect"}},
@@ -623,11 +624,12 @@
       "properties": {"query_id": {"type": "string"}, "app": {"type": ["string", "null"]},
         "open_cmd_id": {"type": "string", "description": "Read only the last Windows Drive activation receipt. Never enumerate controls for this query."},
         "directory_names": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "string", "minLength": 1, "maxLength": 255}},
+        "controls_frame": {"type":"integer", "minimum":0, "maximum":4294967295},
         "directory_frame": {"type": "integer", "minimum": 0},
         "directory_gesture": {"enum": ["open","double","shortcut"]},
         "directory_token": {"type": "string", "pattern": "^dir_[a-zA-Z0-9-]{1,60}$"}
       },
-      "examples": [{"query_id": "ax_1"}, {"query_id": "ax_2", "directory_names": ["Archive"], "directory_frame": 34, "directory_gesture":"open"}]
+      "examples": [{"query_id":"ui_example", "controls_frame": 41}, {"query_id": "ax_1"}, {"query_id": "ax_2", "directory_names": ["Archive"], "directory_frame": 34, "directory_gesture":"open"}]
     }
   }
 }

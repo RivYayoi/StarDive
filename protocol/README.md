@@ -173,3 +173,12 @@ Use open_folder {table: token, n: 1} on the corresponding point, preview, double
 or select then Command-O. The client checks the process instance, window, row,
 frame and gesture again. Never replay an uncertain input. Other clients never
 advertise this capability and receive only ordinary queries.
+
+With the optional `ax.controls` capability an owner task can request
+`ax.query` with only `query_id` and `controls_frame`. The Mac answers with
+the current bound application or the frontmost application on the shared
+screen. Only visible actionable labels, roles, frame geometry and short-lived
+opaque IDs are returned. A complete result has `controls_table` for one
+existing element command. No table means no authority to act on the reply.
+Requery after clarification. Never use an old number on a new table.
+Older peers keep their existing frame and element paths.
