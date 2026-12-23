@@ -518,6 +518,7 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
             assert queries and not model.calls
             if mode in ("drive", "background") and status in ("local", "ready"):
                 assert risk.await_count == (0 if status == "local" else 1)
+            assert not s._conversation_tasks
             updates = [d for k, d in events if k == "task.updated"]
             if status == "missing_proof" and mode in ("drive", "background"):
                 visual.assert_awaited_once()
