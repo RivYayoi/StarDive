@@ -99,6 +99,8 @@ class ScreenDirectory:
 
     async def opened(self) -> bool | None:
         """Only missing evidence on the bound window permits visual verification."""
+        if trace := getattr(self.brain.executor, "voice_trace", None):
+            trace("verify")
         missing = False
         contradicted = False
         b = self.brain

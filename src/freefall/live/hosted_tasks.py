@@ -146,6 +146,8 @@ class HostedTasks:
                 if not self.current(turn) or s.current != turn.task_id:
                     return {"ok": False, "error": "task_changed"}
                 unconfirmed = s.sent_cmd_id in s.pending
+                if s.job and not s.job.done():
+                    s.job.voice_cause = op
                 await s.stop(notify=unconfirmed)
                 if unconfirmed:
                     return {"ok": False, "error": "unconfirmed_input"}

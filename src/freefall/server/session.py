@@ -1917,6 +1917,8 @@ class Session:
                     if user:
                         self.voice_context.remember("typed", text)
                     self._conversation_tasks[started["task_id"]] = self.voice_context.owner
+                if voice_turn is not None:
+                    self._trace_voice_job(started["task_id"], voice_turn)
                 return started
         await check_access(instant=False)
         validate_voice()
@@ -1995,7 +1997,41 @@ class Session:
             b.recording = Recording(t.title, self.target_app)
         job = self.plan(b, t, options=options) if options else self.plan(b, t, routine)
         self.job = asyncio.create_task(job)
+        self._trace_voice_job(t.id, voice_turn)
         return self.describe(t)
+
+    def _trace_voice_job(self, task_id, voice_turn):
+        if voice_turn is not None and isinstance(self.live, SeedRealtimeAgent):
+            voice = self.live
+            started = time.monotonic()
+            if voice._asr_at is not None:
+                voice.timing.sample("asr_to_task", started - voice._asr_at)
+                voice._asr_at = None
+
+            feedback_at = None
+
+            def trace(phase, **fields):
+                nonlocal feedback_at
+                if phase == "feedback":
+                    feedback_at = time.monotonic()
+                if phase == "published" and feedback_at is not None:
+                    voice.timing.sample("task_to_feedback", time.monotonic() - feedback_at)
+                voice._record(
+                    "voice_task",
+                    task_id=task_id,
+                    phase=phase,
+                    elapsed_ms=round((time.monotonic() - started) * 1000),
+                    **fields,
+                )
+
+            def finished(job):
+                cause = getattr(job, "voice_cause", "cancelled" if job.cancelled() else "error")
+                trace("terminal", cause=cause)
+
+            self.job.voice_trace = trace
+            trace("created")
+            # Also fires when cancellation precedes the first coroutine step.
+            self.job.add_done_callback(finished)
 
     async def display_context(self, request=NO_REQUEST, *, sink=None):
         inbox = self.display_inbox
@@ -2230,6 +2266,11 @@ class Session:
         mark("task_plan", request=run_id)
         outcome = "error"
         candidate = None
+        job = asyncio.current_task()
+        trace = getattr(job, "voice_trace", None)
+        if trace:
+            b.executor.voice_trace = trace
+            trace("frames")
         try:
             await self.publish_tasks()
             await self.label("Thinking")
@@ -2243,6 +2284,8 @@ class Session:
                     and not b.executor.display_request.unresolved
                 ):
                     await self.display_inbox.wait_for_references(b.executor.display_request)
+                if trace:
+                    trace("planning")
                 self.planning = b
                 try:
                     if options:
@@ -2285,6 +2328,11 @@ class Session:
                     )
                 result = replace(result, status="asked", summary=question)
                 await self.emit("say", text=question)
+            if trace:
+                job.voice_cause = (
+                    (b.killswitch.reason or result.status) if result.status == "stopped" else result.status
+                )
+                trace("feedback", cause=job.voice_cause)
             if t.id in self._conversation_tasks and self._conversation_tasks[t.id] == self.voice_context.owner:
                 summary = (result.summary or "").strip()
                 self.voice_context.remember("task", f"{t.title[:300]} — {result.status} {summary[:400]}")
@@ -2363,6 +2411,8 @@ class Session:
             outcome = result.status
         except TimeoutError:
             outcome = "timeout"
+            if trace:
+                job.voice_cause = "timeout"
             message = with_hint("Task exceeded its time limit", slow_local_hint(self.cfg, self.platform))
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
@@ -2374,6 +2424,8 @@ class Session:
             raise
         except AgentActing as exc:
             outcome = acting_code(exc)
+            if trace:
+                job.voice_cause = "refused"
             # Another run acts on this computer (safety/acting.py).
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
@@ -2392,6 +2444,8 @@ class Session:
         # instead of staying active with nothing running it.
         self.tasks.requeue_active()
         await self.publish_tasks(t.id, candidate)
+        if trace:
+            trace("published")
         await self.label("Listening")
 
     async def task_crashed(self, t, exc: Exception) -> None:
@@ -2466,10 +2520,17 @@ class Session:
         b = None
         status = "stopped"
         reason = "instant operation was not confirmed"
+        job = asyncio.current_task()
+        trace = getattr(job, "voice_trace", None)
+        if trace:
+            trace("frames")
         try:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 b = self.brain(decider=decider, model=NoModel())
+                if trace:
+                    b.executor.voice_trace = trace
+                    trace("planning")
                 b.user_instant = t.id in self.user_tasks
                 # Frames held by the app: the newest is from before the hold.
                 if (why := await b._wait_frames()) is not None:
@@ -2607,6 +2668,9 @@ class Session:
             status = "error"
             await self.task_crashed(t, exc)
         finally:
+            if trace and not hasattr(job, "voice_cause"):
+                job.voice_cause = status
+                trace("feedback", cause=status)
             if self._conversation_tasks.pop(t.id, None) == self.voice_context.owner and self.voice_context.owner:
                 self.voice_context.remember("task", f"{t.title[:300]} — {status}")
             if self.telemetry:
@@ -2620,6 +2684,8 @@ class Session:
         self.current = None
         self.finishing_job = asyncio.current_task()
         await self.publish_tasks()
+        if trace:
+            trace("published")
         await self.label("Listening")
 
     def _log_instant(self, kind, status, timings):
@@ -3036,6 +3102,8 @@ class Session:
                 self.fresh_after = self.clock.now()
                 for job in (self.transcription, self.job):
                     if job and not job.done() and job != asyncio.current_task():
+                        if job is self.job and not hasattr(job, "voice_cause"):
+                            job.voice_cause = "closed" if self._closed else "stop"
                         job.cancel()
                         cancelled.append(job)
                 # Cancel all before waiting so the planner cannot send another
