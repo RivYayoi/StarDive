@@ -87,6 +87,7 @@ def test_control_roundtrip(monkeypatch, scope, mode, source, reply):
             assert len(actions) == 1
             assert actions[0]["line"].startswith("point " if mode == "guide" else "press #3" if reply else "press #1")
             if mode in ("drive", "background"):
+                assert risk.await_count == 0
                 assert actions[0]["element"] == {"table": "ui_fixture", "n": 3 if reply else 1}
 
     asyncio.run(run())

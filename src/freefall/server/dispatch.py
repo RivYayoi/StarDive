@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import time
 import unicodedata
 import uuid
 from asyncio import CancelledError, current_task
@@ -421,6 +422,67 @@ class WireGate(SafetyGate):
 
     directory: ScreenDirectory | None = None
 
+    control_table = None
+    control_command = None
+
+    def _owner_controls(self):
+        s = self.s
+        return (
+            not self.direct
+            and s.owner
+            and "ax.controls" in s.capabilities
+            and resolve_platform(s.platform) == "macos"
+            and s.current in s.user_tasks
+            and s.mode in ("drive", "background")
+            and (s.mode != "drive" or s.consent)
+        )
+
+    def verified_control(self, cmd, held):
+        table = self.control_table
+        el = cmd.args.get("element")
+        # A successful press consumes the one-use native reference. Do not
+        # classify a general button or a web link as harmless by its caption.
+        return (
+            table is not None
+            and self._owner_controls()
+            and not table.truncated
+            and table.table.startswith("ui_")
+            and table.table == cmd.args.get("table")
+            and el
+            and table.get(cmd.args.get("el")) is el
+            and self.control_command == cmd.raw
+            and cmd.verb == "el_press"
+            and el.get("role") in {"AXTab", "AXDisclosureTriangle", "AXMenuButton", "AXPopUpButton"}
+            and el.get("enabled") is not False
+            and el.get("title")
+            and not el.get("dialog")
+            and not el.get("layer")
+            and not self.floor(cmd, "", [el])
+            and not self.held_keys(held)
+            and not self.mouse_held(held)
+            and cmd is not self.unverified_target
+            and not self.s.stopping
+            and not self.s._closed
+        )
+
+    async def risk(self, cmd, frame, context, under="", targets=()):
+        if not self._owner_controls():
+            return await super().risk(cmd, frame, context, under, targets)
+        if self.floor(cmd, under, targets):
+            return None, 0.0, "sensitive target"
+        # Reserve headroom for scheduling and cancellation. A late result can
+        # never authorize a queued action. Keep external sessions unchanged.
+        started = time.perf_counter()
+        try:
+            async with asyncio.timeout(0.42):
+                result = await super().risk(cmd, frame, context, under, targets)
+        except TimeoutError:
+            result = None
+        ms = (time.perf_counter() - started) * 1000
+        if result is None or ms >= 420:
+            return None, ms, "visual safety check timed out"
+        return result
+
     def verified_directory(self, cmd, held):
         # A local directory proof authorizes exactly one native operation, never a
         # raw pixel click. Keep ordered_verdict, confirmation floors and Stop.
@@ -503,6 +565,10 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        if self._owner_controls() and (el := cmd.args.get("element")) and cmd.verb == "el_press":
+            name = str(el.get("title") or el.get("label") or "")[:80]
+            if name and name.isprintable():
+                what = f"确认点击「{name}」？请核对实际操作和目标。"
         current = None
         if _windows_desktop(s):
             current = s.ring.newest()
@@ -1436,6 +1502,8 @@ class SessionBrain(Brain):
         proposal = resolve(req, table, chosen=chosen)
         if line := proposal.line(self.cfg.guide):
             self.control_step = frame
+            self.gate.control_table = table
+            self.gate.control_command = line
             return table, [line]
         if chosen:
             return None, ['say "刚才的目标已变化，请重新指定。"']

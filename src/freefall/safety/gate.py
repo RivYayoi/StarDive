@@ -2086,6 +2086,9 @@ class SafetyGate:
         names = element_names(el)
         return bool(names) and all(fast_name_ok(n) for n in names)
 
+    def verified_control(self, cmd: Command, held: Iterable[str]) -> bool:
+        return False
+
     def verified_directory(self, cmd: Command, held: Iterable[str]) -> bool:
         """Only a desktop with a one-use native directory proof can opt in."""
         return False
@@ -2208,6 +2211,14 @@ class SafetyGate:
             ):
                 # Do not set fast=True: that flag enables field-focus retry.
                 return Verdict("allow", "verified local directory")
+            if (
+                allow_fast
+                and self.fast_path
+                and cmd.verb == "el_press"
+                and self.verified_control(cmd, held)
+                and not self.floor(cmd, under, targets)
+            ):
+                return Verdict("allow", "verified control", decision_ms=0, backend="local control")
             why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
