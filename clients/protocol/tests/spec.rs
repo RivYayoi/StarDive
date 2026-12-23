@@ -203,6 +203,18 @@ fn brain_payloads_round_trip_with_every_field() {
 }
 
 #[test]
+fn speech_fallback_correlation_is_optional() {
+    check::<freefall_protocol::ErrorEvent>(&spec(), "Error");
+    check::<freefall_protocol::LabelUpdated>(&spec(), "LabelUpdated");
+    let created = r#"{"type":"session.created","data":{"session":"s","brain":"fixture","speech_fallback_id":true}}"#;
+    assert!(
+        matches!(BrainEvent::parse(created), Ok(BrainEvent::SessionCreated(v)) if v.speech_fallback_id == Some(true))
+    );
+    let old = r#"{"type":"error","data":{"code":"audio","message":"fixture","speech_fallback":true}}"#;
+    assert!(matches!(BrainEvent::parse(old), Ok(BrainEvent::Error(e)) if e.audio_end_id.is_none()));
+}
+
+#[test]
 fn client_envelope_must_be_an_object() {
     assert!(Incoming::parse(r#"  {"type":"live.stop","data":{}}"#).is_ok());
     assert!(Incoming::parse(r#"  ["live.stop",null,null,0,{}]"#).is_err());

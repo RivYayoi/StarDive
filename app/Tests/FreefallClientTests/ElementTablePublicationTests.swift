@@ -4,6 +4,22 @@ import Testing
 @testable import FreefallCore
 
 @MainActor @Suite struct ElementTablePublicationTests {
+    @Test func fullTableMatchesTheWireEnvelope() throws {
+        var field = AXElementInfo(role: "AXTextField", title: "目录/One", x: 2, y: 3, w: 60, h: 20, n: 1, enabled: false)
+        field.can_type = false
+        let button = AXElementInfo(role: "AXButton", x: 2, y: 30, w: 60, h: 20, n: 2, help: "Next")
+        for session in [nil, "fixture"] {
+            let table = AXElements(table: "e1", frameSeq: 1, frame: [640, 480], elements: [field, button],
+                                   truncated: session == nil ? nil : true)
+            let actual = try Envelope.encodedElements(table, session: session, ts: 1.25)
+            let id = try Envelope.decode(actual).id
+            #expect(id.hasPrefix("evt_"))
+            let expected = try Envelope(type: EventType.axElements, id: id, session: session, ts: 1.25,
+                                        data: JSONValue.from(table)).encoded()
+            #expect(actual.utf8.elementsEqual(expected.utf8))
+        }
+    }
+
     @Test(arguments: [false, true])
     func changingOnlyTruncationPublishesANewTable(initiallyCut: Bool) throws {
         var config = SessionConfig()

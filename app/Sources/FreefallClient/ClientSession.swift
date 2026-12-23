@@ -111,6 +111,8 @@ public struct SessionEvents {
     public var clock: (ClockReport) -> Void = { _ in }
     public var say: (String) -> Void = { _ in }
     public var error: (ErrorEvent) -> Void = { _ in }
+    /// Local capture only. A remote error message is never permission evidence.
+    public var captureInterrupted: (ScreenCaptureInterruption) -> Void = { _ in }
     // Local overlay only. Policy replies never represent a user decision.
     public var confirmationShown: (ConfirmRequest) -> Void = { _ in }
     public var confirmationAnswered: (String, Bool) -> Void = { _, _ in }
@@ -342,8 +344,9 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = StarDive.capabilities
+        if config.onDeviceSpeech != nil { c.append("audio.fallback_id") }
         if supportsSingleWindow { c.append("input.single_window") }
-        if supportsScreenDirectory { c.append("ax.directory") }
+        if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local"] }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
@@ -441,7 +444,7 @@ public final class ClientSession {
         captureEpoch = UUID()
         tableEpoch = UUID()
         stopped = true
-        speechGeneration = UUID()
+        invalidateTalk()
         linkedCapture?.stop()
         linkedCapture = nil
         Self.clearCurrentIf(self)
@@ -456,11 +459,8 @@ public final class ClientSession {
         connection.onOpen = nil
         connection.onClose = nil
         halt(nack: nil)
-        (appObservers + screenObservers).forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
-        appObservers.removeAll()
-        screenObservers.removeAll()
+        stopCaptureRetries()
         capturing = true  // no more retries
-        cancelCaptureRestart()
         capturer?.stop()
         // Electron apps and browsers asked for their accessibility tree go
         // back as they were: here, not on a capture restart inside the session.
@@ -536,6 +536,7 @@ public final class ClientSession {
         brainVerified = true
         guidePointsEnabled = c.guide_points == true && config.mode == .guide
         canDiscardAudio = c.discard_audio == true
+        requiresAudioEndID = c.speech_fallback_id == true
         if let selected = linkedSelection {
             startLinkedCapture(selected)
             guard linkedCapture != nil else { return false }
@@ -611,6 +612,8 @@ public final class ClientSession {
     private var captureEpoch = UUID()
     private var guidePointsEnabled = false
     private var canDiscardAudio = false
+    private var requiresAudioEndID = false
+    private var pendingEscapeID: String?
     private var _surfaceEpoch = UUID()
     private var invalidThrough: UInt32?
     private var surfaceEpoch: UUID { generationLock.withLock { _surfaceEpoch } }
@@ -727,10 +730,10 @@ public final class ClientSession {
                 }
             }
         }
-        c.onStop = { [weak self, weak c] _ in
+        c.onStop = { [weak self, weak c] error in
             DispatchQueue.main.async {
                 guard let self, let c else { return }
-                self.captureStopped(c)
+                self.captureStopped(c, error: error)
             }
         }
         cancelCaptureRestart()  // this start replaces it (Private mode's own retry)
@@ -739,7 +742,7 @@ public final class ClientSession {
         Task {
             do { try await c.start() } catch {
                 await MainActor.run {
-                    self.captureStartFailed(c, error: error, permitted: ScreenCapturer.hasPermission)
+                    self.captureStartFailed(c, error: error, permitted: c.options.preflight())
                 }
             }
         }
@@ -769,8 +772,13 @@ public final class ClientSession {
     /// place of a sleeping monitor). Without a restart the brain keeps the
     /// last frame for good and the model acts on a picture of the lock
     /// screen.
-    func captureStopped(_ source: ScreenCapturer) {
-        guard restartsCapture(source), captureRestart == nil else { return }
+    func captureStopped(_ source: ScreenCapturer, error: Error? = nil) {
+        guard restartsCapture(source) else { return }
+        if let error, ScreenCaptureInterruption.reason(for: error) != nil {
+            captureStartFailed(source, error: error, permitted: false)
+            return
+        }
+        guard captureRestart == nil else { return }
         scheduleCaptureRestart(of: source, why: "capture: stopped by the system")
     }
 
@@ -785,6 +793,13 @@ public final class ClientSession {
     func cancelCaptureRestart() {
         captureRestart?.cancel()
         captureRestart = nil
+    }
+
+    private func stopCaptureRetries() {
+        cancelCaptureRestart()
+        (appObservers + screenObservers).forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        appObservers.removeAll()
+        screenObservers.removeAll()
     }
 
     /// A frame got through: the last interruption is over, and the next one
@@ -850,11 +865,17 @@ public final class ClientSession {
         capturing = false
         let cause = error as NSError
         let message: String
-        if !permitted {
-            // A later wake must not retry a stream that no longer has permission.
-            cancelCaptureRestart()
+        let interruption = ScreenCaptureInterruption.reason(for: error) ?? (permitted ? nil : .permission)
+        if let interruption {
+            // Opening System Settings itself can trigger a private-app retry.
+            // Wait for an explicit reconnect, even if preflight still says yes.
+            stopCaptureRetries()
             captureRestarts = 0
-            message = "Check Screen Recording permission"
+            captureEpoch = UUID()
+            source.stop()
+            lastScreenFrameAt = nil
+            clearLinkedHistory()
+            message = interruption.message
         } else if cause.domain == "StarDive", cause.code == 2 {
             message = source.options.targetApp == nil ? "Choose an app to share" : "Show the shared app's window"
         } else {
@@ -877,6 +898,7 @@ public final class ClientSession {
         lastCaptureFailure = message
         overlay?.model.showError(message)
         events.error(ErrorEvent(code: "capture_start", message: message))
+        if let interruption { events.captureInterrupted(interruption) }
     }
 
     /// False when target-app capture refused (app not on screen yet) or the
@@ -892,7 +914,7 @@ public final class ClientSession {
         let ws = NSWorkspace.shared.notificationCenter
         let retry: (Notification) -> Void = { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                guard let self, self.connection.isOpen, !self.capturing else { return }
+                guard let self, !self.appObservers.isEmpty, self.connection.isOpen, !self.capturing else { return }
                 self.capturer?.stop()
                 self.events.log("capture: retrying target app")
                 self.startCapture()
@@ -918,9 +940,9 @@ public final class ClientSession {
 
     // MARK: - Outgoing
 
-    func send<T: Encodable>(_ type: String, _ payload: T) {
+    func send<T: Encodable>(_ type: String, _ payload: T, id: String = Envelope.newID()) {
         guard mayTalk, let data = try? JSONValue.from(payload) else { return }
-        connection.send(Envelope(type: type, session: sessionID, ts: clock.now(), data: data))
+        connection.send(Envelope(type: type, id: id, session: sessionID, ts: clock.now(), data: data))
     }
 
     /// Keep the upstream in-place stream retarget. Retire the audio, commands,
@@ -1033,16 +1055,36 @@ public final class ClientSession {
         private let lock = NSLock()
         private var pcm = Data()
         private var keeping = false
+        private var endID: String?
 
-        func begin(keeping on: Bool) { lock.withLock { pcm = Data(); keeping = on } }
-        func end() { lock.withLock { keeping = false } }
+        func begin(keeping on: Bool) {
+            lock.withLock {
+                pcm = Data()
+                keeping = on
+                endID = nil
+            }
+        }
+
+        func end(id: String) {
+            lock.withLock {
+                if keeping { endID = id }
+                keeping = false
+            }
+        }
         func keep(_ chunk: Data) {
             lock.withLock {
                 if keeping, pcm.count + chunk.count <= SpeechFallback.maxBytes { pcm.append(chunk) }
             }
         }
-        /// The recording, emptied: used once.
-        func take() -> Data { lock.withLock { defer { pcm = Data() }; return pcm } }
+        /// Only the matching release can consume this recording. Older brains omit the ID.
+        func take(id: String?, required: Bool) -> Data? {
+            lock.withLock {
+                guard let endID, id == endID || (!required && id == nil) else { return nil }
+                self.endID = nil
+                defer { pcm = Data() }
+                return pcm
+            }
+        }
         var copy: Data { lock.withLock { pcm } }
     }
 
@@ -1072,7 +1114,7 @@ public final class ClientSession {
     }
 
     func finishOnDevice(_ text: String, after e: ErrorEvent, token: UUID) {
-        guard speechGeneration == token, !stopped else { return }
+        guard speechGeneration == token, !closed, !stopped else { return }
         guard !text.isEmpty else {
             overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
             events.error(e)
@@ -1095,10 +1137,15 @@ public final class ClientSession {
         talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
+    private func invalidateTalk() {
+        speechGeneration = UUID()
+        talk.begin(keeping: false)
+    }
+
     /// Cancel just this recording if an approval intervenes. Older brains
     /// cannot discard an utterance separately, so use their safe stop path.
     public func discardAudio() {
-        talk.begin(keeping: false)
+        invalidateTalk()
         if canDiscardAudio {
             send(EventType.inputAudioEnd, ["discard": true])
         } else {
@@ -1111,8 +1158,8 @@ public final class ClientSession {
     /// carries none: the pointer is then on the popover, not on the app.
     @discardableResult
     public func endAudio(references: GuidePoints? = nil) -> Bool {
-        talk.end()
-        let p = Displays.pointer
+        let id = Envelope.newID()
+        talk.end(id: id)
         struct End: Encodable {
             let pointer: ClientState.Point?
             let guide_points: GuidePoints?
@@ -1123,8 +1170,14 @@ public final class ClientSession {
         }
         // A Guide question has no instant click. In particular, never attach
         // a global cursor outside a privately shared window as a fallback.
-        let pointer: ClientState.Point? = config.mode == .guide ? nil : .init(x: p.x.rounded(), y: p.y.rounded())
-        send(EventType.inputAudioEnd, End(pointer: pointer, guide_points: references))
+        let pointer: ClientState.Point?
+        if config.mode == .guide {
+            pointer = nil
+        } else {
+            let p = Displays.pointer
+            pointer = .init(x: p.x.rounded(), y: p.y.rounded())
+        }
+        send(EventType.inputAudioEnd, End(pointer: pointer, guide_points: references), id: id)
         return true
     }
 
@@ -1170,6 +1223,8 @@ public final class ClientSession {
 
     /// Start Live. Send audio to the brain with `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil) {
+        // Switching to continuous audio retires a delayed push-to-talk retry.
+        invalidateTalk()
         resumeInput()
         if mayTalk, LiveProviders.isDoubao(provider) || LiveProviders.isSeedStream(provider) {
             requestedDoubaoProvider = provider
@@ -1200,7 +1255,12 @@ public final class ClientSession {
         flushVoice()
     }
 
-    private var screenDirectory: ScreenDirectory?
+    private var userDirectoryTask = false
+    private var directoryHint: String?
+    private var screenDirectory: ScreenDirectory? {
+        // Invalidate a queued gesture or focus wait as soon as its proof is retired.
+        didSet { if oldValue !== screenDirectory { oldValue?.backend.cancel() } }
+    }
     private var supportsScreenDirectory: Bool {
         guard config.captureEnabled, config.linkedDisplays == nil else { return false }
         switch config.captureMode {
@@ -1238,18 +1298,25 @@ public final class ClientSession {
         let prior = screenDirectory
         let backend = executor
         let readback = q.directory_token != nil
+        let allowLocal = userDirectoryTask
         axWork.async { [weak self] in
+            var hint: String?
             let found: (ScreenDirectory?, String)
             if let token = q.directory_token, let prior, token == prior.token, prior.mapping == mapping,
                q.directory_names == nil, q.directory_gesture == nil {
                 found = (prior, prior.readback())
             } else if !readback, let names = q.directory_names, let gesture = q.directory_gesture {
-                found = ScreenDirectory.find(names, gesture: gesture, mapping: mapping, backend: backend, bound: bound, valid: valid)
+                found = ScreenDirectory.find(names, gesture: gesture, mapping: mapping, backend: backend,
+                                             bound: bound, allowLocal: allowLocal, hint: { hint = $0 }, valid: valid)
             } else { found = (nil, "stale") }
+            let localHint = hint
             DispatchQueue.main.async {
                 guard let self, valid(), !self.stopped, self.activeTaskID == task,
                       self.framesHeld == nil, self.latest == mapping else { reply("stale"); return }
-                if !readback { self.screenDirectory = found.0 }
+                if !readback {
+                    self.screenDirectory = found.0
+                    self.directoryHint = localHint
+                }
                 reply(found.1, found.0)
             }
         }
@@ -1433,8 +1500,10 @@ public final class ClientSession {
         }
         let id = tables.add(entries)
         lastTable = (id, entries, size, truncated)
-        send(EventType.axElements, AXElements(table: id, frameSeq: seq, frame: size, elements: entries.map(\.info),
-                                              truncated: truncated ? true : nil))
+        guard mayTalk else { return }
+        let table = AXElements(table: id, frameSeq: seq, frame: size, elements: entries.map(\.info),
+                               truncated: truncated ? true : nil)
+        connection.send(elements: table, session: sessionID, ts: clock.now())
     }
 
     /// The label the overlay shows for the brain's `label`. "Listening" is
@@ -1622,7 +1691,17 @@ public final class ClientSession {
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
                 if l.label == "Paused" || l.label == "Listening" {
-                    if l.label == "Paused" { speechGeneration = UUID() }
+                    if l.label == "Paused" {
+                        // A local stop already discarded its recording. Its acknowledgement
+                        // may arrive after a fresh press. Other pauses still revoke the copy.
+                        let acknowledged = pendingEscapeID != nil && l.nack_id?.string == pendingEscapeID
+                        pendingEscapeID = nil
+                        if !acknowledged || stopped || env.session != sessionID || sessionID == nil {
+                            invalidateTalk()
+                        } else {
+                            speechGeneration = UUID()
+                        }
+                    }
                     ordinaryTakeover = false
                     halt(nack: nil)
                 }
@@ -1684,14 +1763,18 @@ public final class ClientSession {
                 if t.state == "active" {
                     if t.task_id != activeTaskID {
                         screenDirectory = nil
+                        directoryHint = nil
                         if t.startedByUser { linkedCapture?.beginQuestion(t.title) }
                         else { linkedCapture?.endQuestion() }
                     }
+                    userDirectoryTask = t.startedByUser
                     activeTaskID = t.task_id
                 } else if activeTaskID == t.task_id {
                     linkedCapture?.endQuestion()
                     activeTaskID = nil
+                    userDirectoryTask = false
                     screenDirectory = nil
+                    directoryHint = nil
                     if skipsElementTables { retireElementTables() }
                 }
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
@@ -1781,8 +1864,9 @@ public final class ClientSession {
         case EventType.error:
             if let e = try? env.payload(ErrorEvent.self) {
                 if e.code == "audio", e.speech_fallback == true, config.onDeviceSpeech != nil {
-                    let pcm = talk.take()
-                    if stopped { return }
+                    guard !closed, !stopped,
+                          env.session == nil ? !requiresAudioEndID : env.session == sessionID,
+                          let pcm = talk.take(id: e.audio_end_id, required: requiresAudioEndID) else { return }
                     if !pcm.isEmpty {
                         let token = UUID()
                         speechGeneration = token
@@ -1872,7 +1956,9 @@ public final class ClientSession {
 
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
     func say(_ text: String) {
-        overlay?.model.say(text)
+        let clarification = text.hasPrefix("找到多个匹配项") || text.hasPrefix("没有找到匹配的可见文件夹")
+        overlay?.model.say(clarification ? (directoryHint ?? text) : text)
+        directoryHint = nil
         // Doubao Live returns text. Use only the opted-in local voice here.
         // Keep a late line out of the new voice until the old run acknowledges Stop.
         let ordinary = live == nil && requestedDoubaoProvider == nil && pendingDoubaoStops.isEmpty
@@ -2461,8 +2547,7 @@ public final class ClientSession {
                 clearLinkedHistory()
             }
             events.stoppedInput()
-            speechGeneration = UUID()
-            talk.begin(keeping: false)
+            invalidateTalk()
             flushVoice()
             escapePressed()
         }
@@ -2472,8 +2557,8 @@ public final class ClientSession {
         windowProofs.removeAll()
         readingAnswerID = nil
         reports.discardRead()
-        screenDirectory?.backend.cancel()
         screenDirectory = nil
+        directoryHint = nil
         simulation.cancel()
         executor.cancel()
         let sem = DispatchSemaphore(value: 0)
@@ -2506,7 +2591,9 @@ public final class ClientSession {
                     ordinaryTakeover = true
                 }
             }
-            send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released))
+            let id = Envelope.newID()
+            if scope == .escape && requiresAudioEndID { pendingEscapeID = id }
+            send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released), id: id)
             events.log("nack \(scope.rawValue) cmds=\(ids) released=\(released)")
         }
     }

@@ -64,6 +64,30 @@ checks all passed. The brain may inspect the new frame and decide again.
 A missing receipt, timeout, takeover or any other refusal does not establish
 that condition. Never replay a previous key on the strength of this code.
 
+## Matching push-to-talk fallback requests
+
+A client that keeps a recording for on-device transcription can advertise
+`audio.fallback_id`. A supporting brain replies with `speech_fallback_id: true`
+in `session.created`. For each press the client uses a fresh, opaque envelope
+`id` on `input.audio.end` (1–128 ASCII letters, digits or `_.:-`). No new
+identifier is added to the audio. Only an `audio` error requesting
+`speech_fallback` echoes that ID in `audio_end_id`.
+
+After negotiation, only a request for the same completed recording can consume
+the local copy, once. A missing or stale ID must not start recognition or
+discard a newer recording. Keep IDs session-local and out of logs. They do not
+grant consent. With an older peer there is no acknowledgement and the existing
+untagged fallback remains available.
+
+Starting Live discards a pending push-to-talk retry.
+
+A negotiated brain sends a Paused label for each stop, even if it was already
+paused. For an Escape stop, it can include the corresponding computer.input.nack
+envelope ID as nack_id. The client has already discarded the stopped recording.
+Only its matching acknowledgement in the same session may preserve the copy
+from a later press. Every pause still cancels recognition in progress and
+releases held input. An unrelated stop must discard any new recording too.
+
 ## Who checks it
 
 | Implementation | Test |
@@ -137,6 +161,14 @@ Screen capture searches only the input display. Private capture requires the
 live capture binding and checks its process instance before any AX read. Responses
 contain directory_status and, on a unique match, an opaque dir_ token and one
 numbered rectangle. No URL or other window's text crosses the wire.
+A Mac advertising ax.directory.local may mint a dir_local-<UUID> token for a verified ordinary local
+directory in the system file browser. This is a narrower contract within
+ax.directory. The client must revalidate that proof at action time and fail
+closed on changes. Other dir_ tokens retain normal risk assessment.
+Only for a user-started task, Drive may first activate the matched window.
+Background can open that local folder without activation for an open gesture.
+A newly opened window must be on the input display and in the bound process,
+with matching directory evidence. Explicit double-clicks stay double-clicks.
 Use open_folder {table: token, n: 1} on the corresponding point, preview, double,
 or select then Command-O. The client checks the process instance, window, row,
 frame and gesture again. Never replay an uncertain input. Other clients never
